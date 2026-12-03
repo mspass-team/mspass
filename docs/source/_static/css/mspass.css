@@ -171,44 +171,70 @@ html[data-theme="dark"] img.mspass-doxygen-graph {
   filter: invert(0.94) hue-rotate(180deg) saturate(0.8) brightness(1.08) contrast(0.96) !important;
 }
 
-/* Keep the original artwork legible on both theme backgrounds. */
+/* Institutional marks sit directly on the theme's footer background. */
+.mspass-footer-credits {
+  display: grid;
+  gap: 1.25rem;
+  margin-bottom: 1rem;
+}
+
 .mspass-institution-logos {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.75rem;
-}
-
-.mspass-institution-logo {
-  display: inline-flex;
-  justify-content: center;
-  align-items: center;
-  min-height: calc(60px + 1.5rem + 2px);
-  padding: 0.75rem;
-  background: #fff;
-  border: 1px solid var(--pst-color-border);
-  border-radius: 0.375rem;
+  gap: 1.25rem;
 }
 
 .mspass-institution-logo img {
-  display: block;
-  width: auto;
-  height: 2.75rem;
+  height: auto;
   max-width: 100%;
-  object-fit: contain;
 }
 
-/* NSF specifies a 60px minimum for its full-color digital logo. */
-.mspass-institution-logo--nsf img {
-  height: 60px;
+.mspass-institution-logo--iu img {
+  width: clamp(9rem, 23vw, 13rem);
 }
 
-html[data-theme="dark"] .mspass-institution-logo img {
-  filter: none;
+html[data-theme="dark"] .mspass-institution-logo--iu img {
+  filter: brightness(0) invert(1);
 }
 
-.mspass-funding-acknowledgment {
-  margin: 0.5rem 0;
-  max-width: 74ch;
+.mspass-institution-logo--tacc img {
+  width: clamp(5rem, 13vw, 7rem);
+}
+
+.mspass-footer-funding {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem;
+  border-block-start: 1px solid var(--pst-color-border);
+  padding-block-start: 1rem;
+}
+
+.mspass-funding-acknowledgment,
+.mspass-funding-disclaimer {
+  margin: 0;
+  max-width: 68ch;
   font-size: 0.875rem;
+}
+
+.mspass-funding-disclaimer {
+  grid-column: 1 / -1;
+  color: var(--pst-color-text-muted);
+  font-size: 0.8125rem;
+}
+
+@media (min-width: 768px) {
+  .mspass-footer-credits {
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: center;
+    gap: 2rem;
+  }
+
+  .mspass-footer-funding {
+    border-block-start: 0;
+    border-inline-start: 1px solid var(--pst-color-border);
+    padding-block-start: 0;
+    padding-inline-start: 2rem;
+  }
 }

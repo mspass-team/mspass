@@ -1,23 +1,32 @@
 {# Artwork sources
-   IU: https://brand.iu.edu/images/brand/brand-expression/iu-trident-promo.jpg
-       Cropped the white margin only.
-   TACC: https://ckan.tacc.utexas.edu/dataset/38105e59-2b2c-4e26-9210-36c4d4de4e64/resource/029cf855-f0d2-4e5c-9ac8-4296d38e82a7/download/tacc-formal-black-1c.png
+   IU signature: https://assets.iu.edu/brand/3.x/iu-sig-formal.svg
+   TACC black acronym (cropped from the formal lockup):
+   https://ckan.tacc.utexas.edu/dataset/38105e59-2b2c-4e26-9210-36c4d4de4e64/resource/029cf855-f0d2-4e5c-9ac8-4296d38e82a7/download/tacc-formal-black-1c.png
+   TACC white acronym: https://raw.githubusercontent.com/TACC/Core-CMS-Custom/main/tup/img/logo-white.svg
    NSF: https://www.nsf.gov/themes/custom/nsf_theme/logo-200x200.png
    Award acknowledgment: https://par.nsf.gov/servlets/purl/10391685
 #}
-<div class="mspass-institution-logos" role="group" aria-label="Project institutions and funding">
-  <a class="mspass-institution-logo" href="https://www.iu.edu/">
-    <img src="{{ pathto('_static/images/logos/indiana-university.png', 1) }}" alt="Indiana University">
-  </a>
-  <a class="mspass-institution-logo" href="https://tacc.utexas.edu/">
-    <img src="{{ pathto('_static/images/logos/tacc.png', 1) }}" alt="Texas Advanced Computing Center">
-  </a>
-  <span class="mspass-institution-logo mspass-institution-logo--nsf">
-    <img src="{{ pathto('_static/images/logos/nsf.png', 1) }}" alt="U.S. National Science Foundation">
-  </span>
+<div class="mspass-footer-credits">
+  <div class="mspass-institution-logos" role="group" aria-label="Project institutions">
+    <a class="mspass-institution-logo mspass-institution-logo--iu" href="https://www.iu.edu/">
+      <img class="dark-light" src="{{ pathto('_static/images/logos/indiana-university.svg', 1) }}"
+           alt="Indiana University">
+    </a>
+    <a class="mspass-institution-logo mspass-institution-logo--tacc" href="https://tacc.utexas.edu/"
+       aria-label="Texas Advanced Computing Center">
+      <img class="only-light" src="{{ pathto('_static/images/logos/tacc.png', 1) }}" alt="">
+      <img class="only-dark" src="{{ pathto('_static/images/logos/tacc-white.svg', 1) }}" alt="">
+    </a>
+  </div>
+  <div class="mspass-footer-funding" role="group" aria-label="Funding acknowledgment">
+    <img class="dark-light" src="{{ pathto('_static/images/logos/nsf.png', 1) }}"
+         width="60" height="60" alt="U.S. National Science Foundation">
+    <p class="mspass-funding-acknowledgment">
+      This material is based upon work supported by the U.S. National Science Foundation under award OAC-1931352.
+    </p>
+    <p class="mspass-funding-disclaimer">
+      Any opinions, findings, and conclusions or recommendations expressed in this material are those of the authors
+      and do not necessarily reflect the views of the U.S. National Science Foundation.
+    </p>
+  </div>
 </div>
-<p class="mspass-funding-acknowledgment">
-  This material is based upon work supported by the U.S. National Science Foundation under award OAC-1931352.
-  Any opinions, findings, and conclusions or recommendations expressed in this material are those of the authors
-  and do not necessarily reflect the views of the U.S. National Science Foundation.
-</p>
