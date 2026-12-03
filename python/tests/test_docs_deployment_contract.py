@@ -316,7 +316,13 @@ def test_every_pages_writer_uses_the_shared_queued_lock_and_clean_deploy():
             REPOSITORY_ROOT / ".github" / "workflows" / "publish-documentation.yml"
         ).read_text(encoding="utf-8")
     )
-    normal = normal_workflow["jobs"]["build"]
+    normal = normal_workflow["jobs"]["build-docs"]
+    assert "needs" not in normal
+    assert "strategy" not in normal
+    python_build = normal_workflow["jobs"]["build"]
+    assert not any(
+        step.get("name") == "Build Documentation" for step in python_build["steps"]
+    )
     backfill = backfill_workflow["jobs"]["publish-docs"]
     publisher = publisher_workflow["jobs"]["publish-docs"]
 
@@ -370,9 +376,8 @@ def test_every_pages_writer_uses_the_shared_queued_lock_and_clean_deploy():
     )
     assert upload["uses"] == "actions/upload-artifact@v4"
     assert upload["if"] == (
-        "${{ (github.ref == 'refs/heads/master' || "
-        "startsWith(github.ref, 'refs/tags/v')) && "
-        "matrix.python-version == '3.10' }}"
+        "${{ github.ref == 'refs/heads/master' || "
+        "startsWith(github.ref, 'refs/tags/v') }}"
     )
     assert upload["with"] == {
         "name": "documentation-html",
@@ -387,7 +392,7 @@ def test_every_pages_writer_uses_the_shared_queued_lock_and_clean_deploy():
         "${{ github.ref == 'refs/heads/master' || "
         "startsWith(github.ref, 'refs/tags/v') }}"
     )
-    assert publish_call["needs"] == "build"
+    assert publish_call["needs"] == ["build", "build-docs"]
     assert publish_call["uses"] == "./.github/workflows/publish-documentation.yml"
     assert publish_call["permissions"] == {"contents": "write"}
     assert publish_call["with"]["version_match"] == (
