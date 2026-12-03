@@ -170,3 +170,45 @@ html[data-theme="dark"] img.mspass-doxygen-graph {
   background: transparent !important;
   filter: invert(0.94) hue-rotate(180deg) saturate(0.8) brightness(1.08) contrast(0.96) !important;
 }
+
+/* Keep the original artwork legible on both theme backgrounds. */
+.mspass-institution-logos {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.mspass-institution-logo {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: calc(60px + 1.5rem + 2px);
+  padding: 0.75rem;
+  background: #fff;
+  border: 1px solid var(--pst-color-border);
+  border-radius: 0.375rem;
+}
+
+.mspass-institution-logo img {
+  display: block;
+  width: auto;
+  height: 2.75rem;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+/* NSF specifies a 60px minimum for its full-color digital logo. */
+.mspass-institution-logo--nsf img {
+  height: 60px;
+}
+
+html[data-theme="dark"] .mspass-institution-logo img {
+  filter: none;
+}
+
+.mspass-funding-acknowledgment {
+  margin: 0.5rem 0;
+  max-width: 74ch;
+  font-size: 0.875rem;
+}
