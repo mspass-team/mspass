@@ -219,9 +219,17 @@ html[data-theme="dark"] .mspass-institution-logo--iu img {
 }
 
 .mspass-funding-disclaimer {
-  grid-column: 1 / -1;
+  margin-top: 0.25rem;
   color: var(--pst-color-text-muted);
   font-size: 0.8125rem;
+}
+
+.mspass-funding-disclaimer summary {
+  cursor: pointer;
+}
+
+.mspass-funding-disclaimer p {
+  margin: 0.25rem 0 0;
 }
 
 @media (min-width: 768px) {
