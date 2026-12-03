@@ -209,6 +209,7 @@ html_theme_options = {
     "navbar_persistent": ["search-button-field"],
     "search_bar_text": "Search MsPASS docs...",
     "primary_sidebar_end": [],
+    "footer_start": ["institutional-logos.html", "copyright"],
     "footer_end": [],
     "switcher": {
         "json_url": docs_switcher_json_url,
