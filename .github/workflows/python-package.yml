@@ -95,20 +95,55 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }} # required
         env_vars: OS,PYTHON
         verbose: true
-    - name: Build Documentation
-      if: ${{ matrix.python-version == '3.10' }}
+
+  build-docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Cache Boost 1.86
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/mspass-boost-1.86.0
+        key: mspass-boost-1.86.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/boost-download.cmake') }}
+    - name: Configure Boost 1.86 cache
+      shell: bash
+      run: echo "MSPASS_BOOST_ROOT=${RUNNER_TEMP}/mspass-boost-1.86.0" >> "$GITHUB_ENV"
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+        cache: pip
+        cache-dependency-path: |
+          pyproject.toml
+          docs/requirements.txt
+          .github/workflows/python-package.yml
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -yq cmake doxygen gfortran graphviz libgsl-dev liblapack-dev libyaml-cpp-dev pandoc
+    - name: Install package and documentation dependencies
       env:
+        MSPASS_CMAKE_BUILD_TYPE: Debug
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install setuptools setuptools_scm wheel numpy poetry-core
+        python -m pip install --no-build-isolation -v '.[seisbench]'
+        python -m pip install -r docs/requirements.txt
+    - name: Build Documentation
+      working-directory: docs
+      env:
+        MSPASS_HOME: ${{ github.workspace }}
         MSPASS_DOCS_SITE_URL: https://www.mspass.org
         MSPASS_DOCS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         MSPASS_DOCS_VERSION_MATCH: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
-      run: |
-        export MSPASS_HOME=$(pwd)
-        sudo apt-get update && sudo apt-get install -yq doxygen graphviz pandoc
-        pip install -r docs/requirements.txt
-        cd docs
-        SPHINXOPTS="-W --keep-going" MPLCONFIGDIR=/tmp/mspass-matplotlib make html
+        MPLCONFIGDIR: /tmp/mspass-matplotlib
+      run: SPHINXOPTS="-W --keep-going" make html
     - name: Upload documentation for publication
-      if: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && matrix.python-version == '3.10' }}
+      if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
       uses: actions/upload-artifact@v4
       with:
         name: documentation-html
@@ -117,7 +152,7 @@ jobs:
 
   publish-docs:
     if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') }}
-    needs: build
+    needs: [build, build-docs]
     permissions:
       contents: write
     uses: ./.github/workflows/publish-documentation.yml

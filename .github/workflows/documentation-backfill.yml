@@ -99,6 +99,8 @@ jobs:
         cp -R support/docs/source/that_style source/docs/source/that_style
         mkdir -p source/docs/source/_static/css
         cp support/docs/source/_static/css/mspass.css source/docs/source/_static/css/mspass.css
+        mkdir -p source/docs/source/_static/images/logos
+        cp support/docs/source/_static/images/logos/* source/docs/source/_static/images/logos/
 
     - name: Build documentation
       working-directory: source/docs
