@@ -2525,42 +2525,43 @@ def build_day_processing_blocks(
     maxdays=2,
     collection="wf_s3",
     auxkeys=["source_id"],
+    flatten=True,
+    arrival_time_key="time",
 ) -> list:
     """
     This function takes a (potentially large) DataFrame df of arrival
     time data and returns a grouped list of documents that can be used to
     efficiently extract waveform data segments containing those arrival
     times.
-
-    The data structure returned is a bit complex because it provides a
-    clean, if not obvious, way to work efficiently within constraints of
-    GeoLab and the current implementation of the MsPASS Database.
-    That is, the only scalable method of output on GeoLab at present is to
-    push data to an output s3 bucket on their scratch bucket.   The only
-    way we have a present to do that is to serialize data with pickle and
-    push the bits to s3 objects.   The idea of the output of this function
-    is to organize the processing to produce ensembles that are essentially
-    segmented day files.   i.e. the groupings define all data that have a
-    starttime on a particular day.   A subtle element of this approach is
-    that some events will be split across day volumes in the rare situation
-    where the set of arrival times for that event cross a day boundary.
-
-    To handle the complexity of day volume groupings the output is a list of lists.   The
-    outer list of the return is of the form:
-        [data_list, error_list]
-    The content of "data_list" is itself a list of pairs (2 element array/list)
-    with conetent:
-        [yearday_string,document_list]
-    where "yearday_string" is a like it sound (e.g. 2004122 for julian
-    day 122 of 2004).  document_list is a list of dictionaries that are used
-    downstream in parallel by a function called `get_s3_segments`.
-
-    The complexity of the outer list component I called `error_list` above is
-    needed as a necessary evil as an error return.   Because the input to
-    this function is normally huge the list of failures can also be huge.
-    Simply printing every failure can overwhelm the jupyter server when this
-    is run on GeoLab (the norm).   The list is a list of MongoDB
-    queries that yielded no data.  The caller should handle it appropriately.
+    
+    The data structure returned depends upon the setting of the `flatten`
+    argument. When True (default) the function returns a list of python 
+    dictionaries that define the data needed to efficiently extract 
+    all waveform segments for one day for one station.   That is, each 
+    document defines a list of time intervals derived from the input 
+    DataFrame arrival times as a set of time intervals relative to 
+    those arrival times.  The required `start` and `end` arguments define
+    the time range relative to each arrival of the intervals that are to be 
+    cut from continuous data s3 objects.   The point of this function is 
+    that for a given list of arrivals it only loads s3 objects once 
+    for each station-day.   That is known to improve performance as 
+    time to move the large continous data objects into processor memory 
+    is always a limiting step no matter how remote or local the data storage
+    is.   
+    
+    When `flatten` is set False the data structure is different and 
+    more complex.  The return is then a list of it is a list of tuples.  
+    Each tuple contains all the dictionaries defining the data for one 
+    day for all stations the database believes have data based on the 
+    content of the collection defined by the collection object.  The 
+    concept that should be used to exploit output in that form is that 
+    each tuple should be handled as an ensemble.   That was found to be 
+    useful on GeoLab, for example, to allow dumping data by julian day 
+    into pickle files on GeoLab's scratch bucket.  That can be a useful 
+    way to transport data extracted on GeoLab to another site.  It has, 
+    however, been largely superceded by the new `mspasspy.io.archive` module
+    that produces a more stable format that can also be archived.  
+    In short, setting flatten False is not normally recommended.
 
     This function uses the DataFrame api in combination with pymongo
     to build the output.  It assumes an index to the earthscope s3
@@ -2588,10 +2589,8 @@ def build_day_processing_blocks(
 
     A perspective on this function is it takes an input DataFrame with
     the required metadata listed above and convert to an input that
-    can be used to implement processing by day groups.   The day groups
-    provide a reasonably managable size package to push data as pickled
-    objects to an output s3 bucket.   The primary content of each document
-    in the output structure is:
+    can be used to implement processing in station-day chunks.   The primary 
+    content of each document in the output structure is:
 
         's3objects' - list of s3 object name to be retrieved as an atomic operation
            Note when more than 1 reader needs to assume the pieces
@@ -2608,7 +2607,7 @@ def build_day_processing_blocks(
     As noted any valid data match key defined by "auxdata" will also be
     posted to those documents.
 
-    Finally, note the 'arrivals' dictionaries must each contain a 'time' attribute
+    Finally, note the input dictionaries must each contain a 'time' attribute
     that defines the arrival time from which a window is computed.
     Any other data in tha dictionary is treated as auxiliary Metadata that
     is to be copied to the output.  Note downstream uses of that aux
@@ -2652,20 +2651,44 @@ def build_day_processing_blocks(
       documents.  As noted above use this list to push metadata not in standard miniseed files to
       be associated with output waveform segment that are derived from the output of this function.
     :type auxkeys:  list of str values defining df keys to copy (default ["source_id"])
+    :param flatten:   boolean controling structure of what is returned.
+    :param arrival_time_key:   DataFrame column name of data that is contains
+      times to use for building window definitions.  i.e. the values used 
+      to define the time windows with relative start time start end end time end. 
+      If the value given is does not exist as a column name for the 
+      input DataFrame the function will throw a KeyError exception.
+    :type arrival_time_key:  str  Default is generic value "time".   A 
+      typical override would be a tag denoting a specific phase like "Ptime"
+      or "Stime" but that is a user choice.  
+    :return:  when flatten is true (default) the tuple returned is a pair with 
+      0 containing a list of documents that can be used for a stateless extraction 
+      with get_s3_segments.   1 is a list documents that failed for some reason.
+      When False 0 contains a list of lists.  The list returned in 0 in that 
+      situation is a list of pairs with 0 of that pair being a string defining 
+      the year-day of the group and 1 containing a list of documents for just 
+      the day defined by the tag.   The False option is most useful when you 
+      need to organize the output into common source files for efficiency. 
+      That approach, however, can be a memory pig so compute the expected 
+      memory footprint if you enable that option. 
     """
+    alg = "build_day_processing_blocks"
     db = fetch_dbhandle(dbname_or_handle)
-    df = df.sort_values("time")
+    if arrival_time_key not in df:
+        message = f'{alg}: attribute defined for arrival_time_key={arrival_time_key} is not defined in input DataFrame\n'
+        message = 'Check input and change key value set by arrival_time_key argument'
+        raise KeyError(message)
+    df = df.sort_values(arrival_time_key)
     # Add two columns to the DataFrame that are used below to generate
     # dayfiles to load to handle which arrivals.
     yrdaylists = list()
     yrdaystr = list()  # string version to be hashable - needed by groupby below
-    for row in df.itertuples():
-        ydlist = days_needed(row.time, start, end, pad=pad)
+    for atime in df[arrival_time_key]:
+        ydlist = days_needed(atime, start, end, pad=pad)
         if len(ydlist) > maxdays:
             # this should only happen if the user makes an input error for start and/or end
             message = (
                 "Number of days for time={} and range={}-{} is too large\n".format(
-                    row.time, start, end
+                    atime, start, end
                 )
             )
             message += (
@@ -2723,11 +2746,15 @@ def build_day_processing_blocks(
                     continue
                 # An arrival appears once, even when it needs two day objects.
                 # A DataFrame join with the holdings would multiply arrivals.
-                arrival = {"time": row["time"]}
+                # note output always tags the arrival time with the generic 
+                # key "time" to match s3 segment reader.  Should perhaps be 
+                # possible to change that
+                atime = row[arrival_time_key]
+                arrival =- {"time" : atime}
                 arrival.update({key: row[key] for key in auxkeys if key in row})
                 arrivals.append(arrival)
-                starts.append(row["time"] + start - pad)
-                ends.append(row["time"] + end + pad)
+                starts.append(atime + start - pad)
+                ends.append(atime + end + pad)
                 objects.update(h["s3key"] for h in matching)
             if arrivals:
                 daylist.append(
@@ -2744,7 +2771,14 @@ def build_day_processing_blocks(
                 )
         if daylist:
             result.append([jday_tag, daylist])
-    return [result, fail_list]
+    if flatten:
+        alldocs=list()
+        for jt,dl in result:
+            for doc in dl:
+                alldocs.append(doc)
+        return [alldocs, fail_list]
+    else:
+        return [result, fail_list]
 
 
 class SelectionMethod(Enum):
@@ -3172,9 +3206,9 @@ def get_s3_segments(
             s3key,
         )
         if elog.size() > 0:
-            # if the log is empty it means the function above failed.
+            # if elog has data it means the method above failed.  If so 
             # push the entires there to the empty, dead ensemble and
-            # return that in this condition
+            # return the dead ensemble with the error log 
             result.elog += elog
             continue
         daydata = provider.decode_waveform_data(
@@ -3184,10 +3218,12 @@ def get_s3_segments(
             preferences=preferences,
             obspy_select_string=obspy_select_string,
         )
-        # if decode_waveform_data fails it returns a data with no useful data
-        # but messages in elog we need to preserve.  Because both ensembles
+        # if decode_waveform_data fails, it returns no useful data
+        # but messages in elog we need to preserve.  An oddity of 
+        # decide_waveform_data is it will return either a TimeSeriesEnsemble 
+        # for station payloads or a TimeSeries for channel payloads. Because both ensembles
         # and TimeSeries have an elog container and the live concept we don't
-        # need to handle the distinction for dead data.
+        # need to handle the distinction for dead data.  
         if daydata.elog.size() > 0:
             result.elog += daydata.elog
         if daydata.live:
