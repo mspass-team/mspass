@@ -7,17 +7,12 @@ the mongodb worker plugin.
 
 @author: pavlis
 """
-
-import os
 import boto3
 from contextlib import ExitStack
 from botocore.config import Config
 from botocore import UNSIGNED
 from functools import lru_cache
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from earthscope_sdk import EarthScopeClient
-from earthscope_sdk.config.models import AuthFlowSettings
 from earthscope_sdk.config.settings import SdkSettings
 from dask.distributed import WorkerPlugin, get_worker
 
@@ -172,50 +167,28 @@ class EarthscopeS3Worker(WorkerPlugin):
     SDK's default public OAuth application. A driver SDK profile can supply
     public OAuth settings for refreshing its tokens on workers.
     """
-
     def __init__(self, key="earthscope_s3client", profile_name=None):
-        self.worker_key = key
-        self.s3_client = None
-        self._cleanup = None
+     self.worker_key = key
+     self.s3_client = None
+     self._cleanup = None
 
-        self._oauth2_options = {}
-        refresh_token = os.environ.get("ES_OAUTH2__REFRESH_TOKEN", "").strip()
-        if refresh_token:
-            # Never combine an explicit refresh token with a stale access
-            # token from another identity in the driver's SDK profile.
-            access_token = os.environ.get("ES_OAUTH2__ACCESS_TOKEN", "").strip()
-            self.profile_name = (
-                profile_name or os.environ.get("ES_PROFILE") or "default"
-            )
-        else:
-            settings = (
-                SdkSettings(profile_name=profile_name)
-                if profile_name is not None
-                else SdkSettings()
-            )
-            self.profile_name = settings.profile_name
-            oauth2 = settings.oauth2
-            # Refresh tokens are bound to the issuing OAuth application.
-            self._oauth2_options = {
-                "client_id": oauth2.client_id,
-                "domain": str(oauth2.domain),
-                "scope": oauth2.scope,
-                "audience": oauth2.audience,
-                "allowed_hosts": oauth2.allowed_hosts,
-            }
-            sdk_refresh = oauth2.refresh_token
-            sdk_access = oauth2.access_token
-            refresh_token = (
-                sdk_refresh.get_secret_value().strip() if sdk_refresh else ""
-            )
-            access_token = sdk_access.get_secret_value().strip() if sdk_access else ""
-        if not refresh_token:
-            raise RuntimeError(
-                "No EarthScope refresh token found. Set ES_OAUTH2__REFRESH_TOKEN "
-                "or run `es login` before registering EarthscopeS3Worker with Dask."
-            )
-        self._refresh_token = refresh_token
-        self._access_token = access_token or None
+     settings = (
+         SdkSettings(profile_name=profile_name)
+         if profile_name is not None
+         else SdkSettings()
+     )
+     esclient = EarthScopeClient(settings=settings)
+     try:
+         session = esclient.user.get_boto3_session()
+         frozen = session.get_credentials().get_frozen_credentials()
+         self.creds = {
+             "aws_access_key_id": frozen.access_key,
+             "aws_secret_access_key": frozen.secret_key,
+             "aws_session_token": frozen.token,
+         }
+         self.region_name = session.region_name
+     finally:
+         esclient.close()
 
     def setup(self, worker):
         """
@@ -235,33 +208,19 @@ class EarthscopeS3Worker(WorkerPlugin):
         workers data area.
         """
         with ExitStack() as cleanup:
-            # Copy resolved driver settings without loading worker-local settings.
-            # Separate SDK token and AWS grant caches for each plugin instance.
-            profile_dir = Path(
-                cleanup.enter_context(TemporaryDirectory(prefix="mspass-earthscope-"))
+            session = boto3.Session(
+                aws_access_key_id=self.creds["aws_access_key_id"],
+                aws_secret_access_key=self.creds["aws_secret_access_key"],
+                aws_session_token=self.creds["aws_session_token"],
+                region_name=getattr(self, "region_name", None),
             )
-            worker_settings = SdkSettings.model_construct(
-                profile_name=self.profile_name,
-                oauth2=AuthFlowSettings(
-                    refresh_token=self._refresh_token,
-                    access_token=self._access_token,
-                    **self._oauth2_options,
-                ),
-            ).model_copy(
-                update={
-                    "profile_dir": profile_dir,
-                    "tokens_file": profile_dir / "tokens.json",
-                }
-            )
-            esclient = EarthScopeClient(settings=worker_settings)
-            cleanup.callback(esclient.close)
-            session = esclient.user.get_boto3_session()
             s3_client = _create_s3_client(session=session)
             cleanup.callback(s3_client.close)
 
             worker.data[self.worker_key] = s3_client
             self.s3_client = s3_client
             self._cleanup = cleanup.pop_all()
+
 
     def teardown(self, worker):
         """
