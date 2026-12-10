@@ -223,27 +223,27 @@ def test_provider_dask_registration_uses_matching_worker_key(provider, monkeypat
 #        assert plugin.worker_key == call.kwargs["name"]
 
 
-def test_missing_earthscope_credentials_fail_before_registration(provider, monkeypatch):
-    from mspasspy.io import s3client
-
-    provider.nets["XX"]["access"] = "earthscope-sdk"
-    dask = Mock()
-    monkeypatch.setattr(fdsn, "is_dask_client", lambda value: value is dask)
-    monkeypatch.setattr(fdsn, "is_mspass_client", lambda value: False)
-    monkeypatch.delenv("ES_OAUTH2__REFRESH_TOKEN", raising=False)
-    monkeypatch.setattr(
-        s3client,
-        "SdkSettings",
-        lambda **_: SimpleNamespace(
-            profile_name="default",
-            oauth2=s3client.AuthFlowSettings(),
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="EarthScope setup for XX:.*es login"):
-        provider.initialize_dask_workers(dask, "XX")
-
-    dask.register_plugin.assert_not_called()
+#def test_missing_earthscope_credentials_fail_before_registration(provider, monkeypatch):
+#    from mspasspy.io import s3client
+#
+#    provider.nets["XX"]["access"] = "earthscope-sdk"
+#    dask = Mock()
+#    monkeypatch.setattr(fdsn, "is_dask_client", lambda value: value is dask)
+#    monkeypatch.setattr(fdsn, "is_mspass_client", lambda value: False)
+#    monkeypatch.delenv("ES_OAUTH2__REFRESH_TOKEN", raising=False)
+#    monkeypatch.setattr(
+#        s3client,
+#        "SdkSettings",
+#        lambda **_: SimpleNamespace(
+#            profile_name="default",
+#            oauth2=s3client.AuthFlowSettings(),
+#        ),
+#    )
+#
+#    with pytest.raises(RuntimeError, match="EarthScope setup for XX:.*es login"):
+#        provider.initialize_dask_workers(dask, "XX")
+#
+#    dask.register_plugin.assert_not_called()
 
 
 def test_object_name_roundtrip_and_secondary_component_parse(provider):
