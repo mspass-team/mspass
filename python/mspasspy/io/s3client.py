@@ -232,6 +232,7 @@ class EarthscopeS3Worker(WorkerPlugin):
             worker.data.pop(self.worker_key, None)
         cleanup = self._cleanup
         self._cleanup = None
+        self.s3_client.close()
         self.s3_client = None
         if cleanup is not None:
             cleanup.close()
