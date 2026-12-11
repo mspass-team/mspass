@@ -7,12 +7,19 @@ the mongodb worker plugin.
 
 @author: pavlis
 """
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
+
 import boto3
 from contextlib import ExitStack
 from botocore.config import Config
 from botocore import UNSIGNED
 from functools import lru_cache
 from earthscope_sdk import EarthScopeClient
+from earthscope_sdk.config.models import AuthFlowSettings, Tokens
 from earthscope_sdk.config.settings import SdkSettings
 from dask.distributed import WorkerPlugin, get_worker
 
@@ -136,103 +143,130 @@ fetch_s3_client.cache_clear = _serial_s3_client.cache_clear
 fetch_s3_client.cache_info = _serial_s3_client.cache_info
 
 
+_earthscope_grant_lock = Lock()
+# Keep the latest rotated credentials for the active environment identity.
+# Never share this state with the scheduler or workers.
+_earthscope_env_identity = None
+_earthscope_env_tokens = None
+
+
+def _environment_aws_grant(profile, refresh, access):
+    global _earthscope_env_identity, _earthscope_env_tokens
+    identity = (profile, refresh, access)
+    if identity != _earthscope_env_identity:
+        _earthscope_env_identity = identity
+        _earthscope_env_tokens = Tokens(refresh_token=refresh, access_token=access)
+    tokens = _earthscope_env_tokens
+
+    # Keep SDK token writes separate from any login profile on the driver.
+    with TemporaryDirectory(prefix="mspass-earthscope-driver-") as temp:
+        profile_dir = Path(temp)
+        tokens_file = profile_dir / "tokens.json"
+        settings = SdkSettings.model_construct(
+            profile_name=profile,
+            oauth2=AuthFlowSettings(
+                refresh_token=tokens.refresh_token,
+                access_token=tokens.access_token,
+            ),
+        ).model_copy(update={"profile_dir": profile_dir, "tokens_file": tokens_file})
+        try:
+            return _request_aws_grant(settings)
+        finally:
+            if tokens_file.is_file():
+                _earthscope_env_tokens = Tokens.model_validate_json(
+                    tokens_file.read_bytes()
+                )
+
+
+def _request_aws_grant(settings):
+    client = EarthScopeClient(settings=settings)
+    try:
+        return client.user.get_aws_credentials(
+            role="s3-miniseed", force=True
+        ).boto_metadata
+    finally:
+        client.close()
+
+
 class EarthscopeS3Worker(WorkerPlugin):
-    """
-    Dask worker plugin to create a worker resident client on each dask worker.
-    This version is used for access to Earthscope S3 archives outside the
-    open data collection.  Use it to access any earthscope data via their
-    SDK that is not open data.  It handles credentials with the special
-    earthscope mechanism.
+    """Create an S3 client per worker using a temporary AWS grant.
 
-    An S3 client requires significant time to construct for a variety of reasons.
-    It is known to be a really serious bottleneck if s3 clients are instantiated
-    inside a parallel workflow to access s3.   This class can be used to
-    create what is called a worker plugin for dask.   The standard use in a
-    python script is:
-    ```
-        dask_client = mspass_client.get_scheduler()
-        s3plugin = EarthscopeS3Worker()
-        dask_client.register_plugin(s3plugin)
-    ```
-    That creates and loads a memory resident s3 client in each worker's memory space.
-    Processing functions that need access to s3 should then use the function
-    `fetch_s3_client` to get a reference to the memory resident s3 client.
-    That produces near zero overhead in a worker process compared to
-    the time needed to instantiate a new instance of an s3 client.
+    The driver acquires the grant through the EarthScope SDK. Dask sends
+    only the AWS grant and its expiration to workers, so workers never
+    compete to rotate OAuth tokens. Register only with a trusted cluster.
 
-    Resolve credentials on the driver before registration. Dask serializes the
-    resolved credentials to its scheduler and workers, so register this plugin
-    only with a trusted cluster. Log in again and re-register the plugin when
-    the driver's credentials need to be replaced. Environment tokens use the
-    SDK's default public OAuth application. A driver SDK profile can supply
-    public OAuth settings for refreshing its tokens on workers.
+    This grant does not renew automatically. Between batches, before
+    expires_at, create a new plugin on the driver and register it with the
+    same plugin name and worker key. The driver reuses rotated environment
+    tokens while the same environment identity is active. Supply current
+    tokens when restarting the driver. A login profile lets the SDK load
+    and save rotated tokens on the driver.
     """
+
     def __init__(self, key="earthscope_s3client", profile_name=None):
-     self.worker_key = key
-     self.s3_client = None
-     self._cleanup = None
+        self.worker_key = key
+        self.s3_client = None
+        self._cleanup = None
 
-     settings = (
-         SdkSettings(profile_name=profile_name)
-         if profile_name is not None
-         else SdkSettings()
-     )
-     esclient = EarthScopeClient(settings=settings)
-     try:
-         session = esclient.user.get_boto3_session()
-         frozen = session.get_credentials().get_frozen_credentials()
-         self.creds = {
-             "aws_access_key_id": frozen.access_key,
-             "aws_secret_access_key": frozen.secret_key,
-             "aws_session_token": frozen.token,
-         }
-         self.region_name = session.region_name
-     finally:
-         esclient.close()
+        with _earthscope_grant_lock:
+            refresh = os.environ.get("ES_OAUTH2__REFRESH_TOKEN", "").strip()
+            if refresh:
+                metadata = _environment_aws_grant(
+                    profile_name or os.environ.get("ES_PROFILE") or "default",
+                    refresh,
+                    os.environ.get("ES_OAUTH2__ACCESS_TOKEN", "").strip() or None,
+                )
+            else:
+                settings = (
+                    SdkSettings(profile_name=profile_name)
+                    if profile_name is not None
+                    else SdkSettings()
+                )
+                token = settings.oauth2.refresh_token
+                if not token or not token.get_secret_value().strip():
+                    raise RuntimeError(
+                        "No EarthScope refresh token found. Set ES_OAUTH2__REFRESH_TOKEN "
+                        "or run es login before registering EarthscopeS3Worker with Dask."
+                    )
+
+                metadata = _request_aws_grant(settings)
+
+        self._aws_credentials = {
+            "aws_access_key_id": metadata["access_key"],
+            "aws_secret_access_key": metadata["secret_key"],
+            "aws_session_token": metadata["token"],
+        }
+        self.expires_at = datetime.fromisoformat(
+            metadata["expiry_time"].replace("Z", "+00:00")
+        )
+        self._check_expiration()
+
+    def _check_expiration(self, **kwargs):
+        if datetime.now(timezone.utc) >= self.expires_at:
+            raise RuntimeError(
+                "EarthScope AWS credentials expired. Create a new EarthscopeS3Worker "
+                "on the driver and re-register it before submitting more work."
+            )
 
     def setup(self, worker):
-        """
-        Secondary constructor for Earthscope client setup.
-
-        A dask worker plugin requires this method.  It acts as a
-        secondary constructor which in this case actually instantiates
-        an instance of an EarthscopeClient which is pushed to the
-        workers.
-
-        Extra complexity enters in this plugin to handle the special
-        way Earthscope handles access credentials.   See the user manual
-        and online sources to understand that complex process.
-        To understand this code you need to realize the incantations
-        here load the two keys called "access_token" and "refresh_token"
-        in a way that they can be serialized and loaded into the
-        workers data area.
-        """
+        self._check_expiration()
         with ExitStack() as cleanup:
-            session = boto3.Session(
-                aws_access_key_id=self.creds["aws_access_key_id"],
-                aws_secret_access_key=self.creds["aws_secret_access_key"],
-                aws_session_token=self.creds["aws_session_token"],
-                region_name=getattr(self, "region_name", None),
-            )
+            session = boto3.Session(**self._aws_credentials)
             s3_client = _create_s3_client(session=session)
             cleanup.callback(s3_client.close)
-
+            s3_client.meta.events.register("before-sign.s3", self._check_expiration)
             worker.data[self.worker_key] = s3_client
             self.s3_client = s3_client
             self._cleanup = cleanup.pop_all()
 
-
     def teardown(self, worker):
-        """
-        This method acts like a destructor for the class.
-        It is nontrivial as it has to close up any active AWS connections
-        and clear the worker data area where the plugin was loaded.
-        """
-        if worker.data.get(self.worker_key) is self.s3_client:
+        if (
+            self.s3_client is not None
+            and worker.data.get(self.worker_key) is self.s3_client
+        ):
             worker.data.pop(self.worker_key, None)
         cleanup = self._cleanup
         self._cleanup = None
-        self.s3_client.close()
         self.s3_client = None
         if cleanup is not None:
             cleanup.close()
