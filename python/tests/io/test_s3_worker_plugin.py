@@ -1,5 +1,6 @@
 """Offline S3 worker lifecycle tests; no AWS credentials or network are used."""
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -133,77 +134,79 @@ def test_standard_plugin_setup_failures(monkeypatch, plugin_type):
 
 
 def earthscope_mocks(monkeypatch):
+    from earthscope_sdk.client.user.models import AwsTemporaryCredentials
+
     sdk = Mock()
-    session = sdk.user.get_boto3_session.return_value
-    client = session.client.return_value
-    monkeypatch.setattr(s3, "EarthScopeClient", Mock(return_value=sdk))
-    return sdk, session, client
+    sdk.user.get_aws_credentials.return_value = AwsTemporaryCredentials(
+        aws_access_key_id="synthetic-key",
+        aws_secret_access_key="synthetic-secret",
+        aws_session_token="synthetic-session",
+        expiration=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    factory = Mock(return_value=sdk)
+    monkeypatch.setattr(s3, "EarthScopeClient", factory)
+    session_factory = Mock()
+    monkeypatch.setattr(s3.boto3, "Session", session_factory)
+    return sdk, session_factory
 
 
-def test_earthscope_lifecycle_and_refresh_provider(monkeypatch):
-    sdk, session, client = earthscope_mocks(monkeypatch)
+def test_earthscope_snapshot_serializes_to_multiple_workers(monkeypatch):
+    import cloudpickle
+
+    sdk, session_factory = earthscope_mocks(monkeypatch)
     plugin = s3.EarthscopeS3Worker(key="custom")
-    worker = SimpleNamespace(data={})
-    plugin.teardown(worker)
-    plugin.setup(worker)
-    assert worker.data["custom"] is client
-    sdk.user.get_boto3_session.assert_called_once_with()
-    session.client.assert_called_once()
-    sdk.close.assert_not_called()
-    client.close.assert_not_called()
-    plugin.teardown(worker)
-    plugin.teardown(worker)
-    sdk.close.assert_called_once_with()
-    client.close.assert_called_once_with()
-    assert "custom" not in worker.data
-
-
-@pytest.mark.parametrize("stage", ["session", "client", "registration"])
-def test_earthscope_setup_failure_releases_acquired_resources(monkeypatch, stage):
-    sdk, session, client = earthscope_mocks(monkeypatch)
-    worker = SimpleNamespace(data=RejectWrites() if stage == "registration" else {})
-    if stage == "session":
-        sdk.user.get_boto3_session.side_effect = RuntimeError("failed")
-    elif stage == "client":
-        session.client.side_effect = RuntimeError("failed")
-    plugin = s3.EarthscopeS3Worker()
-    with pytest.raises(RuntimeError):
-        plugin.setup(worker)
-    sdk.close.assert_called_once_with()
-    if stage == "registration":
+    payload = cloudpickle.dumps(plugin)
+    assert b"synthetic-refresh" not in payload
+    for _ in range(2):
+        copy = cloudpickle.loads(payload)
+        worker = SimpleNamespace(data={})
+        copy.teardown(worker)
+        copy.setup(worker)
+        session_factory.assert_called_with(
+            aws_access_key_id="synthetic-key",
+            aws_secret_access_key="synthetic-secret",
+            aws_session_token="synthetic-session",
+        )
+        client = worker.data["custom"]
+        client.reset_mock()
+        copy.teardown(worker)
+        copy.teardown(worker)
         client.close.assert_called_once_with()
-    else:
-        client.close.assert_not_called()
-    plugin.teardown(worker)
-    assert not worker.data
-
-
-def test_earthscope_cleanup_continues_when_s3_close_fails(monkeypatch):
-    sdk, session, client = earthscope_mocks(monkeypatch)
-    plugin = s3.EarthscopeS3Worker()
-    worker = SimpleNamespace(data={})
-    plugin.setup(worker)
-    client.close.side_effect = RuntimeError("close failed")
-    with pytest.raises(RuntimeError, match="close failed"):
-        plugin.teardown(worker)
+        assert not worker.data
+    sdk.user.get_aws_credentials.assert_called_once_with(role="s3-miniseed", force=True)
     sdk.close.assert_called_once_with()
+
+
+def test_earthscope_grant_failure_closes_driver_sdk(monkeypatch):
+    sdk, session_factory = earthscope_mocks(monkeypatch)
+    sdk.user.get_aws_credentials.side_effect = RuntimeError("grant failed")
+    with pytest.raises(RuntimeError, match="grant failed"):
+        s3.EarthscopeS3Worker()
+    sdk.close.assert_called_once_with()
+    session_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["client", "registration", "close"])
+def test_earthscope_worker_releases_resources_on_failure(monkeypatch, stage):
+    _, factory = earthscope_mocks(monkeypatch)
+    plugin = s3.EarthscopeS3Worker()
+    worker = SimpleNamespace(data=RejectWrites() if stage == "registration" else {})
+    client = factory.return_value.client.return_value
+    if stage == "client":
+        factory.return_value.client.side_effect = RuntimeError("failed")
+    elif stage == "close":
+        client.close.side_effect = RuntimeError("failed")
+
+    with pytest.raises(RuntimeError, match="failed"):
+        plugin.setup(worker)
+        plugin.teardown(worker)
+
+    if stage == "client":
+        client.close.assert_not_called()
+    else:
+        client.close.assert_called_once_with()
     plugin.teardown(worker)
     assert not worker.data
-
-
-def test_earthscope_does_not_reuse_closed_serial_cached_client(monkeypatch):
-    sdk, session, client = earthscope_mocks(monkeypatch)
-    closed = s3.fetch_s3_client(False, session)
-    closed.close()
-    fresh = Mock()
-    session.client.return_value = fresh
-    plugin = s3.EarthscopeS3Worker()
-    worker = SimpleNamespace(data={})
-    plugin.setup(worker)
-    assert worker.data["earthscope_s3client"] is fresh
-    plugin.teardown(worker)
-    fresh.close.assert_called_once_with()
-    assert session.client.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -211,7 +214,8 @@ def test_earthscope_does_not_reuse_closed_serial_cached_client(monkeypatch):
 )
 def test_teardown_preserves_replacement_client(monkeypatch, plugin_type):
     if plugin_type is s3.EarthscopeS3Worker:
-        _, _, client = earthscope_mocks(monkeypatch)
+        _, factory = earthscope_mocks(monkeypatch)
+        client = factory.return_value.client.return_value
     else:
         client = Mock()
         monkeypatch.setattr(s3.boto3, "client", Mock(return_value=client))
@@ -224,6 +228,30 @@ def test_teardown_preserves_replacement_client(monkeypatch, plugin_type):
     assert worker.data[plugin.worker_key] is replacement
     replacement.close.assert_not_called()
     client.close.assert_called_once_with()
+
+
+def test_earthscope_expiry_rejects_requests_and_late_workers(monkeypatch):
+    from boto3.session import Session
+
+    sdk, _ = earthscope_mocks(monkeypatch)
+    monkeypatch.setattr(s3.boto3, "Session", Session)
+    original = s3.EarthscopeS3Worker()
+    worker = SimpleNamespace(data={})
+    original.setup(worker)
+    client = worker.data[original.worker_key]
+    params = {"Bucket": "synthetic-seismic-data", "Key": "waveform.mseed"}
+    assert client.generate_presigned_url("get_object", Params=params)
+    original.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    with pytest.raises(RuntimeError, match="re-register"):
+        client.generate_presigned_url("get_object", Params=params)
+    with pytest.raises(RuntimeError, match="re-register"):
+        original.setup(SimpleNamespace(data={}))
+    original.teardown(worker)
+    replacement = s3.EarthscopeS3Worker()
+    replacement.setup(worker)
+    assert replacement.expires_at > original.expires_at
+    assert sdk.user.get_aws_credentials.call_count == 2
+    replacement.teardown(worker)
 
 
 def test_serial_client_reads_existing_miniseed_via_stubbed_s3(monkeypatch):
@@ -266,96 +294,39 @@ def test_serial_client_reads_existing_miniseed_via_stubbed_s3(monkeypatch):
         np.testing.assert_array_equal(result.data, reference.data)
 
 
-def test_env_tokens_bypass_stale_driver_and_worker_settings(monkeypatch, tmp_path):
-    import cloudpickle
+def test_explicit_refresh_token_ignores_cached_access_token(monkeypatch, tmp_path):
     from earthscope_sdk.config import settings
 
-    monkeypatch.setenv("ES_OAUTH2__REFRESH_TOKEN", "  synthetic-frontend  ")
-    monkeypatch.setenv("ES_OAUTH2__ACCESS_TOKEN", "  ")
-    driver_dir = tmp_path / "driver"
-    driver_dir.mkdir()
-    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", driver_dir)
-    plugin = cloudpickle.loads(
-        cloudpickle.dumps(s3.EarthscopeS3Worker(profile_name="frontend"))
-    )
-
-    worker_dir = tmp_path / "worker"
-    stale_dir = worker_dir / "frontend"
-    stale_dir.mkdir(parents=True)
-    (stale_dir / "tokens.json").write_text('{"access_token": "stale-on-disk"}')
-    cached_grant = stale_dir / "aws.default.json"
-    cached_grant.write_text('{"synthetic": "cached grant"}')
-    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", worker_dir)
-    monkeypatch.setenv("ES_OAUTH2__REFRESH_TOKEN", "worker-refresh")
-    monkeypatch.setenv("ES_OAUTH2__ACCESS_TOKEN", "worker-access")
+    profile = tmp_path / "default"
+    profile.mkdir()
+    (profile / "tokens.json").write_text('{"access_token": "stale-on-disk"}')
+    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", tmp_path)
     earthscope_mocks(monkeypatch)
-    worker = SimpleNamespace(data={})
-    try:
-        plugin.setup(worker)
-        resolved = s3.EarthScopeClient.call_args.kwargs["settings"]
-        assert resolved.profile_name == "frontend"
-        assert resolved.oauth2.refresh_token.get_secret_value() == "synthetic-frontend"
-        assert resolved.oauth2.access_token is None
-        assert resolved.profile_dir.is_dir()
-        assert resolved.tokens_file.parent == resolved.profile_dir
-        assert not (resolved.profile_dir / cached_grant.name).exists()
-    finally:
-        plugin.teardown(worker)
-    assert not resolved.profile_dir.exists()
-    assert cached_grant.exists()
+    s3.EarthscopeS3Worker()
+    resolved = s3.EarthScopeClient.call_args.kwargs["settings"]
+    assert resolved.oauth2.refresh_token.get_secret_value() == "synthetic-refresh"
+    assert resolved.oauth2.access_token is None
 
 
-def test_local_profile_survives_serialization_to_worker(monkeypatch, tmp_path):
-    import cloudpickle
+def test_driver_reads_rotated_tokens_from_named_profile(monkeypatch, tmp_path):
     from earthscope_sdk.config import settings
 
     monkeypatch.delenv("ES_OAUTH2__REFRESH_TOKEN")
     monkeypatch.chdir(tmp_path)
-    driver = tmp_path / "driver"
-    profile_dir = driver / "science"
-    profile_dir.mkdir(parents=True)
-    (driver / "config.toml").write_text(
-        '[profile.science.http.extra_headers]\nExample = "synthetic-unrelated-header"\n'
+    profile = tmp_path / "science"
+    profile.mkdir()
+    (tmp_path / "config.toml").write_text(
         '[profile.science.oauth2]\nclient_id = "synthetic-public-client"\n'
-        'client_secret = "synthetic-unrelated-secret"\n'
-        'domain = "https://login.example.org"\n'
-        'allowed_hosts = ["example.org"]\n'
     )
-    (profile_dir / "tokens.json").write_text(
-        '{"refresh_token": "synthetic-local-refresh", "access_token": "synthetic-local-access", "id_token": "synthetic-unrelated-id"}'
-    )
-    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", driver)
-    local = settings.SdkSettings(profile_name="science")
-    assert local.http.extra_headers["Example"] == "synthetic-unrelated-header"
-    assert local.oauth2.id_token.get_secret_value() == "synthetic-unrelated-id"
-    payload = cloudpickle.dumps(s3.EarthscopeS3Worker(profile_name="science"))
-    assert b"synthetic-unrelated-header" not in payload
-    assert b"synthetic-unrelated-id" not in payload
-    assert b"synthetic-unrelated-secret" not in payload
-    plugin = cloudpickle.loads(payload)
-
-    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", tmp_path / "blank-worker")
+    tokens = profile / "tokens.json"
+    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", tmp_path)
     earthscope_mocks(monkeypatch)
-    worker = SimpleNamespace(data={})
-    try:
-        plugin.setup(worker)
+    for token in ("original", "rotated"):
+        tokens.write_text('{"refresh_token": "' + token + '"}')
+        s3.EarthscopeS3Worker(profile_name="science")
         resolved = s3.EarthScopeClient.call_args.kwargs["settings"]
-        assert resolved.profile_name == "science"
-        assert not resolved.http.extra_headers
-        assert resolved.oauth2.id_token is None
-        assert resolved.oauth2.client_secret is None
         assert resolved.oauth2.client_id == "synthetic-public-client"
-        assert str(resolved.oauth2.domain) == "https://login.example.org/"
-        assert resolved.oauth2.allowed_hosts == {"example.org"}
-        assert (
-            resolved.oauth2.refresh_token.get_secret_value()
-            == "synthetic-local-refresh"
-        )
-        assert (
-            resolved.oauth2.access_token.get_secret_value() == "synthetic-local-access"
-        )
-    finally:
-        plugin.teardown(worker)
+        assert resolved.oauth2.refresh_token.get_secret_value() == token
 
 
 def test_missing_refresh_token_fails_before_worker_setup(monkeypatch, tmp_path):
@@ -367,3 +338,48 @@ def test_missing_refresh_token_fails_before_worker_setup(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="No EarthScope refresh token found"):
         s3.EarthscopeS3Worker()
     s3.EarthScopeClient.assert_not_called()
+
+
+def test_driver_reuses_rotated_environment_token_without_mixing_identities(
+    monkeypatch, tmp_path
+):
+    from earthscope_sdk.config.models import Tokens
+    from earthscope_sdk.config import settings
+
+    monkeypatch.setattr(s3, "_earthscope_env_identity", None)
+    monkeypatch.setattr(s3, "_earthscope_env_tokens", None)
+    monkeypatch.setattr(settings, "_LOCAL_APP_DIR", tmp_path)
+    sdk, _ = earthscope_mocks(monkeypatch)
+    grant = sdk.user.get_aws_credentials.return_value
+    used = []
+
+    def acquire(**kwargs):
+        resolved = s3.EarthScopeClient.call_args.kwargs["settings"]
+        token = resolved.oauth2.refresh_token.get_secret_value()
+        used.append(token)
+        if len(used) == 1:
+            resolved.write_tokens(Tokens(refresh_token="rotated-first-token"))
+        return grant
+
+    sdk.user.get_aws_credentials.side_effect = acquire
+    s3.EarthscopeS3Worker(key="first-network")
+    s3.EarthscopeS3Worker(key="second-network")
+    monkeypatch.setenv("ES_OAUTH2__REFRESH_TOKEN", "new-identity")
+    s3.EarthscopeS3Worker(key="third-network")
+    assert used == ["synthetic-refresh", "rotated-first-token", "new-identity"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_snapshot_does_not_reuse_closed_serial_cached_client(monkeypatch):
+    _, factory = earthscope_mocks(monkeypatch)
+    session = factory.return_value
+    closed = s3.fetch_s3_client(False, session)
+    closed.close()
+    fresh = Mock()
+    session.client.return_value = fresh
+    plugin = s3.EarthscopeS3Worker()
+    worker = SimpleNamespace(data={})
+    plugin.setup(worker)
+    assert worker.data[plugin.worker_key] is fresh
+    plugin.teardown(worker)
+    fresh.close.assert_called_once_with()

@@ -208,6 +208,18 @@ def test_provider_registers_protected_plugins_by_network(provider, monkeypatch):
     monkeypatch.setattr(fdsn, "is_mspass_client", lambda value: False)
     monkeypatch.setenv("ES_OAUTH2__REFRESH_TOKEN", "synthetic-refresh-token")
 
+    from datetime import datetime, timedelta, timezone
+    from mspasspy.io import s3client
+
+    sdk = Mock()
+    sdk.user.get_aws_credentials.return_value.boto_metadata = {
+        "access_key": "synthetic-key",
+        "secret_key": "synthetic-secret",
+        "token": "synthetic-token",
+        "expiry_time": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+    }
+    monkeypatch.setattr(s3client, "EarthScopeClient", Mock(return_value=sdk))
+
     for net in ("XX", "YY", "XX"):
         provider.initialize_dask_workers(dask, net)
 
