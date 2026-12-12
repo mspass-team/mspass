@@ -41,5 +41,6 @@ if [[ "$python_version" == "3.13" ]]; then
   labels=(--label main "${labels[@]}")
 fi
 
-"$anaconda_command" upload "${packages[0]}" \
+exec python3 "$(dirname -- "${BASH_SOURCE[0]}")/retry_registry.py" \
+  --timeout 300 "Anaconda upload" -- "$anaconda_command" upload "${packages[0]}" \
   "${labels[@]}" --force
