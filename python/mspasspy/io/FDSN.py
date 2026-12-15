@@ -1662,7 +1662,9 @@ class S3SeismicProvider(BasicProvider):
         # may need to be added to with experience
         chan_to_always_delete = ["LOG"]
         # make sure all the select options are turned off or only one
-        # of the options is enabled.
+        # of the options is enabled.  This function will throw an exception 
+        # if there are any problems - we let it abort the workflow if that happens
+        # intentionally ignore boolean return
         _validate_selection_method(alg, chanlist, preferences, obspy_select_string)
         ptype = self.payload_type(net)
         pfmt = self.payload_format(net)
