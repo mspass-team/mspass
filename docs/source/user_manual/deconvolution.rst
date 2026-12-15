@@ -1942,6 +1942,14 @@ from before deconvolution, including the SV coda to be fitted. The method
 models that SV as convolution of the station's L source wavelet with its
 SV reflectivity.
 
+For either array inverse, inspect the direct L source window for a
+constant offset. As a preprocessing comparison, remove the mean of each
+station's L source window, SV window, and independent pre-P noise
+segment separately before fitting and calibrating on the comparably
+processed data. Both solvers use the supplied samples directly.
+Window-specific demeaning changes the wavelet and fitted data, so compare
+the resulting fits and injection recovery under the same window choices.
+
 The input SV and source wavelets may have different sample counts but use
 the same sample interval ``dt``. Supply one P-relative SV start time per
 station, or a scalar for a shared start time. Cut the source wavelets so
@@ -2067,6 +2075,80 @@ scales, and native support before changing penalties. Validate inferred
 structure on held-out events with the applicable forward imaging
 geometry, including nearby background, coverage, and independent
 waveform or imaging baselines.
+
+
+Unthresholded array inversion in a station subspace
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The experimental ``array_subspace_deconvolution`` provides a smooth,
+unthresholded comparison for ``array_deconvolution``. Supply an
+orthonormal station-by-mode basis :math:`U` in the same station order as
+the waveform rows. For each shared conversion coordinate, the solver fits
+signed mode amplitudes :math:`Z`. The station reflectivity is
+:math:`X=M\odot(UZ)`, where :math:`M` combines native temporal support
+with an optional Boolean physical mask. As in the sparse array inverse,
+the fit uses the station source wavelets and P-relative delays, with each
+station's source and observations normalized by its source wavelet L2
+norm. The objective is the weighted data misfit plus
+:math:`\text{ridge}\,\lVert Z\rVert_F^2/2`. Specify a positive
+``ridge`` coefficient explicitly. The function uses LSMR, a matrix-free
+least-squares method, and returns the unshaped original-grid RF,
+original-unit SV prediction and residual, signed station reflectivity,
+and latent mode coefficients.
+
+For example, a graph Laplacian on station coordinates can supply the
+basis. Choose the graph and rank before inspecting the desired arrivals.
+The following example uses synthetic coordinates in a planar local
+kilometer system. The eigenvalue cutoff keeps whole tied eigenspaces.
+An orthogonal change of basis in the retained subspace leaves the
+modeled waveforms invariant up to numerical tolerance.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_subspace import array_subspace_deconvolution
+
+   # Same row order for coordinates, SV, L wavelets, and modeled delays.
+   xy_km = np.array([[0.0, 0.0], [25.0, 0.0], [50.0, 0.0], [75.0, 0.0]])
+   distance = np.linalg.norm(xy_km[:, None] - xy_km[None, :], axis=-1)
+   adjacency = np.exp(-0.5 * (distance / 35.0) ** 2)
+   adjacency[distance > 70.0] = 0.0
+   np.fill_diagonal(adjacency, 0.0)
+   laplacian = np.diag(adjacency.sum(axis=1)) - adjacency
+   values, vectors = np.linalg.eigh(laplacian)
+   rank = 2
+   tie_tolerance = 1e-12 * max(1.0, np.max(np.abs(values)))
+   basis = vectors[:, values <= values[rank - 1] + tie_tolerance]
+
+   dt, t0 = 0.25, -5.0
+   delays = np.tile([10.0, 12.0, 15.0], (4, 1))
+   wavelets = np.ones((4, 1))  # Unit impulse sources for this synthetic case.
+   sv = np.zeros((4, 121))
+   sv[:, 60] = 0.15
+   sv[0, 80] = -0.55
+   result = array_subspace_deconvolution(
+       sv, wavelets, dt, t0, 0, delays, basis, ridge=0.1
+   )
+   assert result["converged"]
+
+Use a distance measure appropriate to the array footprint. Station
+geometry controls the retained modes. Graph disconnection and tied or
+near-tied eigenvalues can make an exact-rank truncation sensitive to
+station order or numerical perturbations. Include the full tied
+eigenspace, and keep all row indices aligned if stations are reordered.
+A low-rank basis may attenuate or spread laterally rough or local
+conversions. Independent events and waveform injections at different
+spatial scales can test that limitation.
+
+Inspect ``converged``, ``stop_reason``, and ``optimality`` together.
+``optimality`` is the relative normal-equation residual, while the
+``tolerance`` input controls the solver's residual stopping criteria.
+An iteration or conditioning limit needs a convergence check before the
+fit is interpreted. Compare the solution and objective under a tighter
+tolerance, especially when weakly constrained coefficients affect a
+downstream image. Dense nonzero coefficients occur with this objective,
+so nonzero support describes the solution numerically. It does not
+identify the presence of a conversion.
 
 
 Implementation and compatibility notes
