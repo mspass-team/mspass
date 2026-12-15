@@ -72,15 +72,51 @@ def test_signed_coherence_agrees_with_leave_one_out_reference():
     assert result["coda_valid"].all()
 
 
-def test_only_broad_coda_and_not_an_outside_peak_enters_the_weight():
+def test_outside_window_amplitude_does_not_change_well_supported_coherence():
     sv = np.stack([waveform(), waveform(), -waveform()])
     expected = score(sv)
     changed = sv.copy()
-    changed[1, TIMES < 10.0] *= 1e12
-    changed[2, TIMES > 105.0] *= 1e12
+    changed[1, TIMES < 10.0] *= 1e4
+    changed[2, TIMES > 105.0] *= 1e4
     actual = score(changed)
     for key in ("weights", "coherence", "shrunk_coherence", "effective_neighbors"):
         np.testing.assert_allclose(actual[key], expected[key])
+
+
+def test_relative_floor_neutralizes_roundoff_coda_and_preserves_coverage():
+    direct = waveform()
+    floor_case = direct.copy()
+    floor_case[(TIMES >= 30) & (TIMES <= 100)] *= 1e-13
+    sv = np.stack([direct, floor_case, -direct])
+    kwargs = {"illumination": [1.0, 4.0, 1.0]}
+    result = score(sv, **kwargs)
+    legacy = score(sv, **kwargs, config=replace(CONFIG, min_coda_relative_rms=0.0))
+    assert result["coda_valid"].tolist() == [True, False, True]
+    assert legacy["coda_valid"].all()
+    assert result["valid"].all()
+    assert result["coverage"].all()
+    assert result["coherence_factor"][1] == pytest.approx(1.0)
+    assert result["weights"][1] == pytest.approx(result["illumination_factor"][1])
+    np.testing.assert_allclose(result["effective_neighbors"], [1.0, 0.0, 1.0])
+    np.testing.assert_allclose(legacy["effective_neighbors"], [2.0, 2.0, 2.0])
+    np.testing.assert_array_equal(
+        result["illumination_factor"], legacy["illumination_factor"]
+    )
+    rescaled = score(sv * np.array([1e-100, 1e100, 1e-50])[:, None], **kwargs)
+    for field in ("weights", "coherence", "coda_valid"):
+        np.testing.assert_allclose(rescaled[field], result[field])
+
+
+def test_relative_floor_uses_sparsity_safe_reference():
+    tiny_coda = np.zeros_like(TIMES)
+    tiny_coda[np.isclose(TIMES, 0.0)] = 1.0
+    tiny_coda[np.isclose(TIMES, 0.1)] = -1.0
+    tiny_coda[np.isclose(TIMES, 42.0)] = 1e-12
+    appreciable_coda = tiny_coda.copy()
+    appreciable_coda[np.isclose(TIMES, 42.0)] = 0.2
+    result = score(np.stack([tiny_coda, appreciable_coda]))
+    assert result["coda_valid"].tolist() == [False, True]
+    assert np.all(result["coverage"])
 
 
 def test_geometry_uses_short_arc_across_international_date_line():

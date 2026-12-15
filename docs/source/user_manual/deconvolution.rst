@@ -1835,6 +1835,17 @@ less influence on the weight. Inspect the effective neighbor count and
 coherence before interpreting the feature. An isolated station has no
 measured neighborhood agreement.
 
+Before normalization, the demeaned coda RMS must reach
+``min_coda_relative_rms`` times a robust amplitude of the full SV trace.
+The default relative floor is 1e-8. The reference is the nearest-rank
+95th percentile of absolute amplitudes, capped at the second-largest
+value. A zero reference falls back to the second-largest value, then
+to the largest value for a trace with a single nonzero sample. This
+prevents numerical tails from generating apparent coherence. Such
+traces have ``coda_valid=False`` with a neutral coherence factor and
+remain eligible for illumination weighting. Set the floor to zero to
+disable this relative amplitude check.
+
 An optional ``illumination`` vector supplies nonnegative relative coverage
 predicted for the same event, station order, and configuration by the
 imaging operator. Supply it only if it measures the sampling or sensitivity

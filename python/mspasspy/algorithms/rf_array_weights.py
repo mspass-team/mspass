@@ -38,6 +38,7 @@ class RFArrayWeightConfig:
     max_illumination_factor: float = 2.0
     block_size: int = 128
     max_grid_samples: int = 20000
+    min_coda_relative_rms: float = 1e-8
 
     def __post_init__(self):
         try:
@@ -54,6 +55,7 @@ class RFArrayWeightConfig:
             "coherence_strength",
             "min_illumination_factor",
             "max_illumination_factor",
+            "min_coda_relative_rms",
         ):
             value = getattr(self, name)
             if not _finite_real(value):
@@ -71,6 +73,8 @@ class RFArrayWeightConfig:
             raise ValueError(
                 "illumination factor limits must enclose 1 and be positive"
             )
+        if not 0 <= self.min_coda_relative_rms <= 1:
+            raise ValueError("min_coda_relative_rms must lie in [0, 1]")
         for name, minimum in (("block_size", 1), ("max_grid_samples", 3)):
             value = getattr(self, name)
             if (
@@ -131,11 +135,28 @@ def _common_grid(config, sample_intervals):
     return interval, first + interval * np.arange(count)
 
 
-def _normalized_codas(sv, active_indices, starts, intervals, grid):
+def _reference_amplitude(trace):
+    """Return a robust positive full-trace scale for a nonzero SV trace."""
+    amplitude = np.abs(trace)
+    if amplitude.size < 2:
+        return float(amplitude[0])
+    second_largest = amplitude.size - 2
+    rank_95 = (95 * amplitude.size + 99) // 100 - 1
+    rank = min(second_largest, rank_95)
+    partitioned = np.partition(amplitude, (rank, second_largest))
+    # Sparse traces can have a zero 95th percentile. Retain a positive
+    # scale while ignoring a single extreme sample whenever possible.
+    return float(
+        partitioned[rank] or partitioned[second_largest] or np.max(partitioned)
+    )
+
+
+def _normalized_codas(sv, active_indices, starts, intervals, grid, min_relative_rms):
     codas = np.zeros((active_indices.size, grid.size))
     have_coda = np.zeros(active_indices.size, dtype=bool)
     tolerance = 32 * np.finfo(float).eps * max(1, sv.shape[1])
-    minimum_norm = 64 * np.finfo(float).eps * np.sqrt(grid.size)
+    root_sample_count = np.sqrt(grid.size)
+    minimum_norm = 64 * np.finfo(float).eps * root_sample_count
     for local, index in enumerate(active_indices):
         position = (grid - starts[index]) / intervals[index]
         if position[0] < -tolerance or position[-1] > sv.shape[1] - 1 + tolerance:
@@ -153,9 +174,18 @@ def _normalized_codas(sv, active_indices, starts, intervals, grid):
         coda = before + (position - left) * (after / scale - before)
         coda -= np.mean(coda)
         norm = np.linalg.norm(coda)
-        if norm > minimum_norm:
-            codas[local] = coda / norm
-            have_coda[local] = True
+        if norm <= minimum_norm:
+            continue
+        if min_relative_rms:
+            reference = _reference_amplitude(sv[index])
+            # Compare normalized quantities to avoid squaring tiny amplitudes.
+            common_scale = max(reference, scale)
+            coda_rms = (norm / root_sample_count) * (scale / common_scale)
+            floor = min_relative_rms * (reference / common_scale)
+            if coda_rms < floor:
+                continue
+        codas[local] = coda / norm
+        have_coda[local] = True
     return codas, have_coda
 
 
@@ -247,7 +277,9 @@ def rf_array_weights(
     t0 in seconds. dt and t0 may be scalar or per trace. Intervals must agree
     to 1 ppm. Resample with an antialias filter beforehand if needed. A trace
     without full coda-grid support receives neutral coherence and can still
-    contribute to migration. Invalid traces receive zero weight.
+    contribute to migration. The same applies when coda RMS is below
+    min_coda_relative_rms times a robust amplitude of the full SV trace.
+    Invalid traces receive zero weight.
 
     Optionally supply depth-integrated predicted illumination per trace.
     Nonfinite or nonpositive predicted illumination indicates no coverage.
@@ -302,7 +334,7 @@ def rf_array_weights(
     neighbors = np.zeros(count)
     if active.size:
         codas, coherent_coda[active] = _normalized_codas(
-            sv, active, starts, intervals, grid
+            sv, active, starts, intervals, grid, config.min_coda_relative_rms
         )
         xyz = _unit_xyz(lats[active], lons[active])
         density, coherence[active], neighbors[active] = _spatial_statistics(
