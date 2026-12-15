@@ -1,0 +1,579 @@
+"""Public receiver-function QC contract and physical invariance tests."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from mspasspy.algorithms.RFdeconProcessor import RFdecon
+from mspasspy.algorithms.rf_quality import (
+    RFQualityConfig,
+    rf_quality,
+    rf_stability,
+    score_rf,
+    select_receiver_functions,
+)
+from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
+from test_TimeDomainGIDDecon import _make_external_wavelet_3c_data
+
+
+DT = 0.05
+T0 = -10.0
+TIMES = T0 + DT * np.arange(2601)
+
+
+def pulse(center, width=0.20):
+    return np.exp(-(((TIMES - center) / width) ** 2))
+
+
+def clean_rf():
+    """With clear direct P and both polarities of radial crustal phases."""
+    return np.vstack(
+        (
+            0.04 * pulse(5.5),
+            0.36 * pulse(5) - 0.22 * pulse(13) + 0.003 * pulse(-4),
+            pulse(0),
+        )
+    )
+
+
+def make_seismogram(samples, station, tref=TimeReferenceType.Relative):
+    seis = Seismogram(samples.shape[1])
+    seis.set_t0(T0)
+    seis.set_dt(DT)
+    seis.set_live()
+    seis.tref = tref
+    seis["sta"] = station
+    np.asarray(seis.data)[:] = samples
+    return seis
+
+
+def assert_serializable(result):
+    json.dumps(result, allow_nan=False)
+    assert 0.0 <= result["score"] <= 1.0
+
+
+def test_clean_rf_matches_archive_and_seismogram_paths():
+    samples = clean_rf()
+    result = score_rf(samples, DT, T0)
+    assert result == rf_quality(make_seismogram(samples, "CLEAN"))
+    assert result["decision"] == "accept"
+    assert result["reasons"] == []
+    assert result["metrics"]["longitudinal_p_lag_s"] == pytest.approx(0.0)
+    assert result["metrics"]["sv_negative_energy_fraction"] < 0.001
+    assert_serializable(result)
+
+
+@pytest.mark.parametrize("factor", [-100.0, 0.001, -1e-180, 1e180])
+def test_common_gain_and_polarity_invariance(factor):
+    samples = clean_rf()
+    expected = score_rf(samples, DT, T0)
+    result = score_rf(samples * factor, DT, T0)
+    assert result["decision"] == expected["decision"]
+    assert result["reasons"] == expected["reasons"]
+    assert result["score"] == pytest.approx(expected["score"])
+    assert_serializable(result)
+
+
+def test_crustal_multiples_do_not_raise_quality_score():
+    samples = clean_rf()
+    larger_multiples = samples.copy()
+    larger_multiples[1] += 9 * pulse(11) - 14 * pulse(15)
+    expected = score_rf(samples, DT, T0)
+    result = score_rf(larger_multiples, DT, T0)
+    assert result["score"] <= expected["score"] + 1e-12
+    assert result["decision"] == expected["decision"]
+
+
+def test_timing_failure_is_reviewable():
+    samples = clean_rf()
+    samples[2] = pulse(1.4)
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "review"
+    assert "misaligned_p_peak" in result["reasons"]
+    assert result["metrics"]["longitudinal_p_lag_s"] == pytest.approx(1.4)
+    assert_serializable(result)
+
+
+def test_prearrival_leakage_is_reviewable():
+    samples = clean_rf()
+    samples[1] += 15.0 * pulse(-4)
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "review"
+    assert "pre_event_sv_leakage" in result["reasons"]
+    assert result["metrics"]["sv_negative_energy_fraction"] > 0.9
+    assert_serializable(result)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_sample_is_rejected_even_late_in_record(value):
+    samples = clean_rf()
+    samples[0, -1] = value
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "reject"
+    assert result["reasons"]
+    assert_serializable(result)
+
+
+def test_masked_sample_is_rejected_even_when_underlying_value_is_finite():
+    samples = np.ma.array(clean_rf(), mask=False)
+    samples.mask[2, 198] = True
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "reject"
+    assert "masked_waveform" in result["reasons"]
+    assert_serializable(result)
+
+
+def test_unmasked_array_works_like_an_ordinary_array():
+    samples = clean_rf()
+    masked_view = np.ma.array(samples, mask=False)
+    assert score_rf(masked_view, DT, T0) == score_rf(samples, DT, T0)
+
+
+@pytest.mark.parametrize(
+    "samples, dt, t0",
+    [
+        (np.zeros(50), DT, T0),
+        (np.zeros((2, 251)), DT, T0),
+        (np.empty((3, 0)), DT, T0),
+        (np.full((3, 251), "missing"), DT, T0),
+        (np.ones((3, 251), dtype=complex), DT, T0),
+        (clean_rf(), 0, T0),
+        (clean_rf(), -DT, T0),
+        (clean_rf(), np.nan, T0),
+        (clean_rf(), DT, np.nan),
+        (clean_rf(), DT, 2.0),
+    ],
+)
+def test_bad_shape_type_or_grid_returns_serializable_rejection(samples, dt, t0):
+    result = score_rf(samples, dt, t0)
+    assert result["decision"] == "reject"
+    assert result["reasons"]
+    assert_serializable(result)
+
+
+def test_zero_radial_rejected_even_with_clear_direct_p():
+    samples = clean_rf()
+    samples[1] = 0
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "reject"
+    assert "zero_radial" in result["reasons"]
+
+
+def test_required_windows_use_sample_support():
+    samples = clean_rf()
+    start = np.flatnonzero(TIMES >= -7.0)[0]
+    cropped = score_rf(samples[:, start:], DT, TIMES[start])
+    assert cropped["decision"] == "reject"
+    assert "insufficient_time_support" in cropped["reasons"]
+
+    stop = np.flatnonzero(TIMES >= 1.5)[0]
+    cropped = score_rf(samples[:, :stop], DT, T0)
+    assert cropped["decision"] == "reject"
+    assert "insufficient_time_support" in cropped["reasons"]
+
+
+def test_thresholds_are_explicit_and_can_change_decision():
+    samples = clean_rf()
+    samples[2] = pulse(0.65)
+    assert score_rf(samples, DT, T0)["decision"] == "accept"
+    result = score_rf(samples, DT, T0, config=RFQualityConfig(p_lag_max_s=0.5))
+    assert result["decision"] == "review"
+    assert result["configuration"]["p_lag_max_s"] == 0.5
+
+
+def test_default_pre_event_test_is_independent_of_late_radial_scale():
+    samples = clean_rf()
+    samples[1] += 15.0 * pulse(-4)
+    expected = score_rf(samples, DT, T0)
+    samples[1] += 80.0 * pulse(13)
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == expected["decision"] == "review"
+    assert result["metrics"]["sv_pre_event_rms_over_p_peak"] == pytest.approx(
+        expected["metrics"]["sv_pre_event_rms_over_p_peak"]
+    )
+
+
+@pytest.mark.parametrize("cap_reason", ["max_iterations", "iteration_cap"])
+def test_native_solver_diagnostics_are_visible(cap_reason):
+    metrics = {
+        "residual_energy_fraction": 0.99,
+        "ns_gid_stop_reason": cap_reason,
+        "ns_gid_converged": False,
+    }
+    result = score_rf(clean_rf(), DT, T0, solver_qc=metrics)
+    assert result["decision"] == "review"
+    assert result["reasons"]
+    assert result["metrics"]["residual_energy_fraction"] == pytest.approx(0.99)
+    assert result["metrics"]["solver_stop_reason"] == cap_reason
+    assert result["metrics"]["solver_converged"] is False
+    assert_serializable(result)
+
+
+def test_missing_residual_is_optional():
+    expected = score_rf(clean_rf(), DT, T0)
+    assert expected["metrics"]["residual_energy_fraction"] is None
+    assert score_rf(clean_rf(), DT, T0, solver_qc={}) == expected
+
+
+@pytest.mark.parametrize("residual", [np.nan, np.inf, -1, False, "unknown"])
+def test_invalid_provided_residual_is_flagged_for_review(residual):
+    bad_qc = {"residual_energy_final_fraction": residual}
+    result = score_rf(clean_rf(), DT, T0, solver_qc=bad_qc)
+    assert result["metrics"]["residual_energy_fraction"] is None
+    assert result["decision"] == "review"
+    assert "invalid_solver_residual" in result["reasons"]
+    assert_serializable(result)
+
+
+def test_residual_qc_can_be_disabled_explicitly():
+    result = score_rf(
+        clean_rf(),
+        DT,
+        T0,
+        solver_qc={"residual_energy_final_fraction": np.nan},
+        config=RFQualityConfig(max_residual_energy_fraction=None),
+    )
+    assert result["decision"] == "accept"
+    assert result["metrics"]["residual_energy_fraction"] is None
+
+
+def test_native_solver_keys_take_priority_over_archive_aliases():
+    result = score_rf(
+        clean_rf(),
+        DT,
+        T0,
+        solver_qc={
+            "gid_stop_reason": "max_iterations",
+            "stop_reason": "candidate_not_significant",
+            "gid_converged": False,
+            "converged": True,
+            "residual_energy_final_fraction": 0.94,
+            "residual_energy_fraction": 0.6,
+        },
+    )
+    assert result["decision"] == "review"
+    assert "solver_nonconvergence" in result["reasons"]
+    assert "high_solver_residual" in result["reasons"]
+    assert result["metrics"]["solver_stop_reason"] == "max_iterations"
+
+
+def test_custom_solver_metadata_key_and_config_are_passed_through():
+    data = make_seismogram(clean_rf(), "CUSTOM")
+    metrics = {"residual_energy_fraction": 0.97}
+    data["custom_solver_qc"] = metrics
+    explicit = RFQualityConfig()
+    result = rf_quality(data, solver_qc_key="custom_solver_qc", config=explicit)
+    assert result == score_rf(clean_rf(), DT, T0, solver_qc=metrics, config=explicit)
+    assert "RF_quality" not in data
+    assert rf_quality(data)["metrics"]["residual_energy_fraction"] is None
+
+
+@pytest.mark.parametrize("algorithm", ["ns_gid", "group_sparse"])
+def test_archive_and_native_solver_qc_produce_equivalent_decision(algorithm):
+    data = make_seismogram(clean_rf(), "NATIVE")
+    data["RFdecon_properties"] = {
+        "deconvolution_type": algorithm,
+        "gid_stop_reason": "max_iterations",
+        "gid_converged": False,
+        "residual_energy_final_fraction": 0.94,
+    }
+    result = rf_quality(data)
+    archive = score_rf(
+        clean_rf(),
+        DT,
+        T0,
+        solver_qc={
+            "stop_reason": "max_iterations",
+            "converged": False,
+            "residual_energy_fraction": 0.94,
+        },
+    )
+    assert result["decision"] == archive["decision"] == "review"
+    assert result["reasons"] == archive["reasons"]
+    for metric in (
+        "residual_energy_fraction",
+        "solver_stop_reason",
+        "solver_converged",
+    ):
+        assert result["metrics"][metric] == archive["metrics"][metric]
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_rfdecon_output_passes_through_the_qc_entry_point(mode):
+    data, wavelet, _ = _make_external_wavelet_3c_data(noise_level=0.002)
+    # The external-wavelet fixture has no longitudinal direct P by default.
+    samples = np.asarray(data.data)
+    direct_p_index = int(round(-data.t0 / data.dt))
+    wavelet_start = int(round(wavelet.t0 / wavelet.dt)) + direct_p_index
+    samples[2, wavelet_start : wavelet_start + wavelet.npts] += np.asarray(wavelet.data)
+    config = RFQualityConfig(pre_event_window=(-4.8, -2.5))
+    pf = Path(__file__).resolve().parents[3] / "data/pf/FrequencyDomainGIDDecon.pf"
+    receiver_function = RFdecon(
+        data,
+        alg="FrequencyDomainGID",
+        pf=str(pf),
+        deconvolution_type=mode,
+        wavelet=wavelet,
+    )
+    assert receiver_function.live, [
+        e.message for e in receiver_function.elog.get_error_log()
+    ]
+    native_qc = receiver_function["RFdecon_properties"]
+    expected = score_rf(
+        np.asarray(receiver_function.data),
+        receiver_function.dt,
+        receiver_function.t0,
+        solver_qc=native_qc,
+        config=config,
+    )
+    actual = rf_quality(receiver_function, config=config)
+    assert actual == expected
+    assert actual["decision"] in {"accept", "review"}
+    assert actual["metrics"]["solver_stop_reason"] == native_qc["gid_stop_reason"]
+    assert actual["metrics"]["residual_energy_fraction"] == pytest.approx(
+        native_qc["residual_energy_final_fraction"]
+    )
+    assert_serializable(actual)
+    ensemble = SeismogramEnsemble()
+    ensemble.member.append(receiver_function)
+    ensemble.set_live()
+    selected = select_receiver_functions(
+        ensemble, include=(actual["decision"],), config=config
+    )
+    assert len(selected.member) == 1
+    assert selected.member[0]["RF_quality"] == actual
+    assert "RF_quality" not in ensemble.member[0]
+
+
+def test_dead_and_absolute_time_handled():
+    data = make_seismogram(clean_rf(), "ABSOLUTE", TimeReferenceType.UTC)
+    result = rf_quality(data)
+    assert result["decision"] == "reject"
+    assert result["reasons"]
+    data = make_seismogram(clean_rf(), "DEAD")
+    data.kill()
+    result = rf_quality(data)
+    assert result["decision"] == "reject"
+    assert result["reasons"]
+    assert_serializable(result)
+
+
+def test_ensemble_selection_preserves_input_metadata_order_and_samples():
+    clean = clean_rf()
+    late = clean.copy()
+    late[2] = pulse(1.4)
+    zero = clean.copy()
+    zero[1] = 0
+    ensemble = SeismogramEnsemble()
+    for samples, station in [
+        (clean, "A"),
+        (late, "R"),
+        (zero, "B"),
+        (clean, "C"),
+    ]:
+        ensemble.member.append(make_seismogram(samples, station))
+    ensemble["collection"] = "keep"
+    ensemble.set_live()
+    selected = select_receiver_functions(ensemble)
+    assert selected["collection"] == "keep"
+    assert [data["sta"] for data in selected.member] == ["A", "C"]
+    assert selected.live
+    assert all(data["RF_quality"]["decision"] == "accept" for data in selected.member)
+    assert all("RF_quality" not in data and data.live for data in ensemble.member)
+    np.testing.assert_array_equal(np.asarray(selected.member[0].data), clean)
+    np.asarray(selected.member[0].data)[:] = 0
+    np.testing.assert_array_equal(np.asarray(ensemble.member[0].data), clean)
+
+    audited = select_receiver_functions(
+        ensemble, include=("reject", "review"), output_key="alternate_qc"
+    )
+    assert [data["sta"] for data in audited.member] == ["R", "B"]
+    assert [data["alternate_qc"]["decision"] for data in audited.member] == [
+        "review",
+        "reject",
+    ]
+    assert all("alternate_qc" not in data for data in ensemble.member)
+
+
+def test_empty_selection_and_invalid_include():
+    ensemble = SeismogramEnsemble()
+    ensemble.member.append(make_seismogram(clean_rf(), "A"))
+    ensemble.set_live()
+    selected = select_receiver_functions(ensemble, include=("reject",))
+    assert len(selected.member) == 0
+    assert not selected.live
+    with pytest.raises(ValueError):
+        select_receiver_functions(ensemble, include=("bad_value",))
+
+
+def test_empty_ensemble_still_validates_solver_metadata_key():
+    with pytest.raises(ValueError, match="solver_qc_key"):
+        select_receiver_functions(SeismogramEnsemble(), solver_qc_key="")
+
+
+def test_dead_ensemble_stays_dead_when_retaining_live_members():
+    ensemble = SeismogramEnsemble()
+    ensemble.member.append(make_seismogram(clean_rf(), "A"))
+    ensemble.kill()
+    selected = select_receiver_functions(ensemble)
+    assert not selected.live
+    assert len(selected.member) == 1
+    assert selected.member[0].live
+    assert selected.member[0]["RF_quality"]["decision"] == "accept"
+    assert len(ensemble.member) == 1
+    assert ensemble.member[0].live
+
+
+def test_stability_distance_matches_independent_formula_and_threshold():
+    a = np.array([0.23, -1.12, 0.0, 0.16, 0.8])
+    b = np.array([0.12, -0.9, 0.24, 0.0, 0.6])
+    expected = np.linalg.norm(a - b) / np.sqrt(
+        (np.linalg.norm(a) ** 2 + np.linalg.norm(b) ** 2) / 2
+    )
+    result = rf_stability(a, b, max_distance=float(expected) + 0.01)
+    assert result["distance"] == pytest.approx(expected)
+    assert result["decision"] == "pass"
+    assert result["reason"] is None
+    reversed_result = rf_stability(b, a, max_distance=float(expected) - 0.01)
+    assert reversed_result["distance"] == pytest.approx(expected)
+    assert reversed_result["decision"] == "review"
+    assert reversed_result["reason"] == "unstable_replicates"
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("gain", [-5, 1e180, 1e-180])
+def test_stability_distance_is_invariant_under_common_gain(gain):
+    a = np.array([1.0, -2.0, 2.5])
+    b = np.array([-0.1, -0.7, 3.2])
+    assert rf_stability(gain * a, gain * b)["distance"] == pytest.approx(
+        rf_stability(a, b)["distance"]
+    )
+
+
+def test_stability_compares_signed_amplitudes_without_tracewise_normalization():
+    a = np.array([1.0, -2.0, 1.0, 0.0])
+    assert rf_stability(a, a, max_distance=0.0)["decision"] == "pass"
+    inverted = rf_stability(a, -a)
+    assert inverted["distance"] == pytest.approx(2.0)
+    assert inverted["decision"] == "review"
+    assert rf_stability(a, -a, max_distance=2.0)["decision"] == "pass"
+    assert rf_stability(a, 3 * a)["distance"] == pytest.approx(2 / np.sqrt(5))
+    assert rf_stability(a, np.roll(a, 1))["distance"] > 0
+
+
+@pytest.mark.parametrize(
+    "a, b, reason",
+    [
+        ([1, 2, 3], [1, 2], "replicate_length_mismatch"),
+        ([[1, 2]], [1, 2], "invalid_replicate_shape"),
+        ([], [], "invalid_replicate_shape"),
+        ([1j, 2j], [1, 2], "invalid_replicate_shape"),
+        ([1, 2], [np.nan, 1], "nonfinite_replicate"),
+        ([1, np.inf], [1, 2], "nonfinite_replicate"),
+        ([1, 2], [0, 0], "zero_replicate"),
+        ([0, 0], [0, 0], "zero_replicate"),
+        (
+            np.ma.array([1, 2], mask=[False, True]),
+            [1, 2],
+            "masked_replicate",
+        ),
+    ],
+)
+def test_stability_mark_unavailable_replicates_for_review(a, b, reason):
+    result = rf_stability(a, b)
+    assert result["decision"] == "review"
+    assert result["distance"] is None
+    assert result["reason"] == reason
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("threshold", [-0.1, 2.1, np.nan, np.inf, True])
+def test_stability_threshold_requires_a_finite_number_between_zero_and_two(threshold):
+    with pytest.raises(ValueError):
+        rf_stability([1, 2], [1, 2], max_distance=threshold)
+
+
+def test_stability_upgrades_clean_rf_to_review_without_changing_waveform_score():
+    samples = clean_rf()
+    a = samples[1]
+    expected = score_rf(samples, DT, T0)
+    assert "stability" not in expected
+    array_qc = score_rf(samples, DT, T0, replicates=(a, -a))
+    native_qc = rf_quality(make_seismogram(samples, "STABILITY"), replicates=(a, -a))
+    assert array_qc == native_qc
+    assert array_qc["decision"] == "review"
+    assert "unstable_replicates" in array_qc["reasons"]
+    assert array_qc["score"] == expected["score"]
+    assert array_qc["stability"] == rf_stability(a, -a)
+    pass_qc = rf_quality(
+        make_seismogram(samples, "STABILITY"),
+        replicates=(a, a),
+        max_stability_distance=0.0,
+    )
+    assert pass_qc["decision"] == expected["decision"]
+    assert pass_qc["stability"]["distance"] == 0.0
+
+
+def test_stability_cannot_restore_a_structurally_invalid_receiver_function():
+    samples = clean_rf()
+    result = score_rf(samples[:2], DT, T0, replicates=(samples[1], samples[1]))
+    assert result["decision"] == "reject"
+    assert "invalid_shape" in result["reasons"]
+
+
+def add_coda(samples, amplitude):
+    angles = (2.0 * np.pi / 4.0) * TIMES
+    samples += (
+        np.vstack((0.18 * np.cos(angles), 0.22 * np.cos(angles), 0.05 * np.sin(angles)))
+        * amplitude
+    )
+    return samples
+
+
+def test_abrupt_internal_three_component_zero_fill_is_reviewable():
+    has_coda = add_coda(clean_rf(), (TIMES > 6).astype(float))
+    filled = has_coda.copy()
+    filled[:, (48.0 < TIMES) & (TIMES < 52.0)] = 0.0
+    assert "possible_zero_fill" not in score_rf(has_coda, DT, T0)["reasons"]
+    result = score_rf(filled, DT, T0)
+    assert result["decision"] == "review"
+    assert "possible_zero_fill" in result["reasons"]
+
+
+def test_smooth_taper_over_internal_zero_gap_is_not_flagged():
+    lower = np.clip((48.0 - TIMES) / 3.0, 0, 1)
+    upper = np.clip((TIMES - 52.0) / 3.0, 0, 1)
+    ramp = (1.0 - np.cos(np.pi * np.maximum(lower, upper))) / 2.0
+    smooth = add_coda(clean_rf(), ramp * (TIMES > 6.0))
+    result = score_rf(smooth, DT, T0)
+    assert "possible_zero_fill" not in result["reasons"]
+    assert result["decision"] == "accept"
+
+
+def test_zero_fill_check_requires_a_long_simultaneous_gap():
+    has_coda = add_coda(clean_rf(), (TIMES > 6).astype(float))
+    one_component = has_coda.copy()
+    one_component[0, (48.0 < TIMES) & (TIMES < 52.0)] = 0.0
+    short_gap = has_coda.copy()
+    short_gap[:, (48.0 < TIMES) & (TIMES < 48.5)] = 0.0
+    for samples in (one_component, short_gap):
+        result = score_rf(samples, DT, T0)
+        assert result["decision"] == "accept"
+        assert "possible_zero_fill" not in result["reasons"]
+
+
+def test_isolated_causal_pulses_and_outer_padding_are_not_flagged():
+    clean = clean_rf()
+    extra = (TIMES > 72.0) & (TIMES < 74.0)
+    clean[1, extra] = 0.83 * np.sin(np.pi * (TIMES[extra] - 72.0) / 2.0)
+    clean[:, TIMES > 74] = 0.0
+    assert "possible_zero_fill" not in score_rf(clean, DT, T0)["reasons"]
+
+    taper = add_coda(clean_rf(), (TIMES > 6).astype(float))
+    taper[:, TIMES > 90.0] = 0.0
+    taper = np.pad(taper, ((0, 0), (20, 20)))
+    result = score_rf(taper, DT, T0 - 20 * DT)
+    assert "possible_zero_fill" not in result["reasons"]
+    assert result["decision"] == "accept"

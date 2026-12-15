@@ -97,6 +97,12 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_quality
+----------
+
+.. automodule:: mspasspy.algorithms.rf_quality
+    :members:
+
 signals
 -------
 

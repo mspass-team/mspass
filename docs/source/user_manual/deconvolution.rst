@@ -1615,6 +1615,169 @@ Useful first-pass fields are:
   inverse branch used internally by ``deconvolution_type group_sparse``.  These
   fields are absent for other GID modes.
 
+Automatic screening of receiver functions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Run receiver-function screening after deconvolution and before stacking or
+migration. The screen expects a P-relative three-component receiver function
+with transverse, SV, and longitudinal (P) components in that order. Use the
+same preprocessing, sampling, and output shaping across records intended for
+the same image.
+
+Inspect a single ``Seismogram`` using ``rf_quality`` and select from a
+``SeismogramEnsemble`` using ``select_receiver_functions``. The ensemble
+selector preserves the input order and returns copies of the selected members.
+Use ``include=("accept", "review")`` to keep borderline members for inspection,
+or ``include=("accept", "review", "reject")`` to retain a complete annotated
+audit. The result is marked dead if the input ensemble is dead or if no live
+member remains. Selection preserves member live states.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import (
+       rf_quality,
+       select_receiver_functions,
+   )
+
+   # rf is one deconvolved Seismogram. rf_ensemble contains deconvolved members.
+   assessment = rf_quality(rf)
+   print(assessment["decision"], assessment["reasons"])
+   selected = select_receiver_functions(rf_ensemble)
+   review_set = select_receiver_functions(rf_ensemble, include=("review",))
+   for member in selected.member:
+       print(member["RF_quality"]["score"])
+
+Available solver diagnostics are read from ``RFdecon_properties``. Pass
+``solver_qc_key="FrequencyDomainGIDDecon_properties"`` when using the direct
+frequency-domain GID wrapper with its default metadata key. Specify the custom
+solver key if the deconvolution used one. The waveform checks also work
+without solver metadata. Use ``score_rf`` to assess a three-by-N NumPy array
+with a known P-relative time origin and sample interval.
+
+The report contains a schema version, decision, a score between zero and one,
+reason codes, measured diagnostics, and the configuration used. Keep the
+metrics and reasons with the score when auditing selections. The score is the
+mean of three terms. With absolute P lag :math:`a`, lag limit including the
+half-sample tolerance :math:`a_0`, longitudinal energy concentration
+:math:`c`, pre-event SV leakage :math:`r`, and leakage limit :math:`r_0`, the
+terms are :math:`1/(1 + a/a_0)`, :math:`c`, and :math:`1/(1 + r/r_0)`.
+The score ranks these waveform diagnostics. Decisions come from individual
+checks, and solver flags can send a record to review at any score.
+
+The default checks use these measurements.
+
+* The direct-P lag is the time of the largest absolute longitudinal sample
+  within ±2 s of zero. A lag more than 0.75 s from zero, with a half-sample
+  tolerance, calls for review.
+* The longitudinal energy concentration is the energy within ±0.80 s of zero
+  divided by the energy within the ±2 s search window. An energy fraction
+  below 0.55 calls for review.
+* The pre-event SV leakage is the RMS amplitude from −8 to −2.5 s divided by
+  the absolute longitudinal peak in the P search window. A ratio above 1.0
+  calls for review. The report also gives the pre-zero fraction of total SV
+  energy for inspection.
+* Solver metadata, when available, adds fit and convergence diagnostics.
+  Residual energy above 0.90 of the starting energy or a solver that stops
+  at its iteration limit calls for review. Reported nonconvergence also
+  calls for review. A supplied residual fraction that is nonfinite, negative,
+  or otherwise invalid also calls for review when the residual check is
+  enabled. An absent optional residual field leaves the waveform checks
+  active. Set ``max_residual_energy_fraction=None`` in ``RFQualityConfig`` to
+  disable residual flags. Fit fractions depend on the operator and its
+  windows, so compare them within a common setup.
+* Three consecutive identical samples with the largest absolute amplitude in the
+  direct-P search can indicate clipping.
+  Inspect the traces flagged by this check, particularly when acquisition or
+  export quantizes amplitudes.
+* ``possible_zero_fill`` calls for review when all three components are
+  exactly zero for at least one second in the interior of the record, with
+  abrupt edges on both sides in at least two of the same components.
+  Each edge sample next to the zero run must reach 30% of the peak amplitude
+  in its local context and exceed six times that context's median absolute
+  first difference. Each context spans about half a second and uses at least
+  three samples. The flag leaves the waveform score unchanged. Edge padding,
+  tapered gaps, and gaps with residual values can escape detection.
+  A valid sparse result can also meet the rule. Consult source gap
+  information before discarding a flagged trace.
+
+The direct-P measurement uses absolute amplitude and supports either
+longitudinal polarity. The screen requires usable longitudinal and SV data
+on a valid time grid with enough samples for both windows. If output windows
+or shaping change, check the effect of window sizes and thresholds on real
+and controlled test data. Use an ``RFQualityConfig`` instance to customize the
+configuration and record those settings with the selection.
+
+* ``accept`` indicates that the available checks passed.
+* ``review`` flags measurements that warrant inspection before deciding how to
+  use the record.
+* ``reject`` marks unusable input, such as a dead or nonfinite waveform, a
+  NumPy array with masked samples, too little time support, or missing
+  longitudinal P or SV signal. Rejected traces receive a score of zero.
+  Check gap and padding information upstream. A zero-filled gap in a
+  ``Seismogram`` can resemble valid sparse output.
+
+Optional stability check with repeated solves
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To test sensitivity to noise selection, solve a candidate record twice using
+disjoint noise segments for inverse estimation. Keep the same station, event,
+input waveform, source wavelet, solver settings, and stopping noise wherever
+the workflow permits. Retain the P reference, sample grid, gain convention,
+and polarity. Pair results by validated record identity, and verify the
+start time, sample interval, and sample count before comparing. Waveform
+array order by itself conveys no identity or timing.
+
+Pass the two one-dimensional SV output arrays as ``replicates`` to
+``rf_quality`` or ``score_rf``. For standalone comparison, call
+``rf_stability`` with those arrays.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_quality, rf_stability
+
+   # sv_a and sv_b are verified same-grid outputs from the same record.
+   stability = rf_stability(sv_a, sv_b)
+   assessment = rf_quality(rf, replicates=(sv_a, sv_b))
+   print(stability["decision"], assessment["reasons"])
+
+The comparison uses the L2 norm of the difference divided by the root mean
+square of the two L2 norms. It ranges from zero for identical nonzero
+waveforms to two for equal and opposite waveforms. The calculation uses
+the supplied samples without time shifts, gain adjustment, or polarity
+flips.
+
+The default maximum distance is 1.0. Use ``max_distance`` in ``rf_stability``
+or ``max_stability_distance`` in the single-record QC call to change it.
+The nested ``stability`` result records the distance, the threshold used,
+and, when applicable, a reason for review. Preserve it with the report
+version for an auditable decision. A distance above the threshold
+or an unusable pair calls for review of an otherwise accepted record.
+The waveform score and any rejection are preserved. Review reasons for
+unusable pairs include invalid shape, masked or nonfinite samples,
+zero output, and differing lengths.
+
+Repeats require extra solves. Apply them where the added cost is warranted,
+such as borderline records or a validation sample. The ensemble selector
+uses the single-record waveform screen. Compute and store repeated-solve
+diagnostics separately when assembling an ensemble audit. Agreement measures
+sensitivity to the tested perturbation. Systematic errors or coherent
+multiples can persist in both repeats.
+
+Verify the selection at the scale of the downstream analysis. Track the
+events, stations, back azimuths, and ray parameters retained by the filter
+and inspect groups with substantial losses. Compare against a baseline
+selection using the same preprocessing. Tightening thresholds can reduce
+spatial or directional coverage.
+
+For a crustal check, form H–κ stacks by station with documented P velocity,
+phase weights, and polarity. Check stability across independent events and
+compare the combined Ps and multiples stack with a Ps-only result. A sharp
+H–κ maximum can reflect strong reverberations or assumptions of the crustal
+model. Use H–κ as a station-level diagnostic. For d410 and d660, compare
+independent migrated images and nearby background windows under comparable
+coverage. An individual positive-lag pulse cannot establish a mantle
+conversion.
+
 Implementation and compatibility notes
 --------------------------------------
 
