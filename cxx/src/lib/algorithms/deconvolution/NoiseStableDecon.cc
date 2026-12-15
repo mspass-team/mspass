@@ -4,6 +4,7 @@
 #include "mspass/utility/MsPASSError.h"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace mspass::algorithms::deconvolution {
 using namespace std;
@@ -109,6 +110,7 @@ void NoiseStableDecon::loadnoise(const std::vector<double> &noise) {
                       "empty",
                       ErrorSeverity::Invalid);
   this->noise = noise;
+  cached_noise_power.clear();
   noise_vector_loaded = true;
   noise_spectrum_loaded = false;
   result.clear();
@@ -124,11 +126,83 @@ void NoiseStableDecon::loadnoise(const PowerSpectrum &noise_spectrum_in) {
   ValidatePowerSpectrumCoversDC(noise_spectrum_in,
                                 "NoiseStableDecon::loadnoise");
   noise_spectrum = noise_spectrum_in;
+  cached_noise_power.clear();
   noise_spectrum_loaded = true;
   noise_vector_loaded = false;
   result.clear();
   winv = ComplexArray();
   processed = false;
+}
+
+int NoiseStableDecon::load_wavelet_welch_noise(
+    const vector<double> &noise_samples, const int wavelet_samples) {
+  if (noise_samples.empty() || wavelet_samples <= 0 || wavelet_samples > nfft)
+    throw MsPASSError("NoiseStableDecon::load_wavelet_welch_noise: invalid "
+                      "noise length or wavelet aperture for the FFT grid",
+                      ErrorSeverity::Invalid);
+  if (!all_of(noise_samples.begin(), noise_samples.end(), [](const double value) {
+        return isfinite(value);
+      }))
+    throw MsPASSError("NoiseStableDecon::load_wavelet_welch_noise: nonfinite "
+                      "noise sample",
+                      ErrorSeverity::Invalid);
+  const size_t aperture =
+      min(noise_samples.size(), static_cast<size_t>(wavelet_samples));
+  const size_t last_start = noise_samples.size() - aperture;
+  const size_t stride = max<size_t>(1, aperture / 2);
+  // Equal spacing places the last segment at the end without adding a
+  // nearly duplicate terminal segment. The spacing is approximately 50%.
+  const size_t intervals =
+      last_start > 0 ? max<size_t>(1, (last_start + stride / 2) / stride) : 0;
+  const size_t segments = intervals + 1;
+  const double scale = static_cast<double>(wavelet_samples) /
+                       (aperture * static_cast<double>(segments));
+  vector<double> power(nfft, 0.0);
+  vector<double> fft_input(nfft, 0.0);
+  if (segments > 1 && aperture * aperture <= static_cast<size_t>(nfft)) {
+    // For very short apertures the FFT of the summed autocorrelations is
+    // equivalent and avoids one large FFT per handful of input samples.
+    for (size_t i = 0; i < segments; ++i) {
+      const size_t start = i * last_start / intervals;
+      for (size_t lag = 0; lag < aperture; ++lag)
+        for (size_t j = 0; j < aperture - lag; ++j)
+          fft_input[lag] +=
+              noise_samples[start + j] * noise_samples[start + j + lag];
+    }
+    for (size_t lag = 1; lag < aperture; ++lag)
+      fft_input[nfft - lag] = fft_input[lag];
+    ComplexArray spectrum(nfft, fft_input.data());
+    gsl_fft_complex_forward(spectrum.ptr(), 1, nfft, wavetable, workspace);
+    for (int k = 0; k < nfft; ++k) {
+      const double real = spectrum[k].real();
+      power[k] = isfinite(real) ? max(0.0, real) * scale : real;
+    }
+  } else {
+    for (size_t i = 0; i < segments; ++i) {
+      const size_t start = intervals > 0 ? i * last_start / intervals : 0;
+      copy_n(noise_samples.data() + start, aperture, fft_input.data());
+      ComplexArray spectrum(nfft, fft_input.data());
+      gsl_fft_complex_forward(spectrum.ptr(), 1, nfft, wavetable, workspace);
+      for (int k = 0; k < nfft; ++k)
+        power[k] += norm(spectrum[k]);
+    }
+    if (scale != 1.0)
+      for (auto &value : power)
+        value *= scale;
+  }
+  if (!all_of(power.begin(), power.end(), [](const double value) {
+        return isfinite(value);
+      }))
+    throw MsPASSError("NoiseStableDecon::load_wavelet_welch_noise: nonfinite "
+                      "noise power",
+                      ErrorSeverity::Invalid);
+  noise_vector_loaded = false;
+  noise_spectrum_loaded = false;
+  cached_noise_power = std::move(power);
+  result.clear();
+  winv = ComplexArray();
+  processed = false;
+  return static_cast<int>(segments);
 }
 
 double NoiseStableDecon::reliability_taper(const double snr) const {
@@ -143,6 +217,13 @@ double NoiseStableDecon::reliability_taper(const double snr) const {
 }
 
 vector<double> NoiseStableDecon::noise_power_spectrum(const double dt) {
+  if (!cached_noise_power.empty()) {
+    if (cached_noise_power.size() != static_cast<size_t>(nfft))
+      throw MsPASSError("NoiseStableDecon::noise_power_spectrum: reload the "
+                        "wavelet-length noise spectrum after resizing the FFT",
+                        ErrorSeverity::Invalid);
+    return cached_noise_power;
+  }
   vector<double> pn(nfft, 0.0);
   if (noise_spectrum_loaded) {
     for (int k = 0; k < nfft; ++k) {
