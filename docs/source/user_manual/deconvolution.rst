@@ -1778,6 +1778,108 @@ independent migrated images and nearby background windows under comparable
 coverage. An individual positive-lag pulse cannot establish a mantle
 conversion.
 
+Array weights for a single-event receiver-function gather
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``rf_array_weights`` to compute optional station weights for one event
+after screening the individual receiver functions. The input is an array of
+SV waveforms, with one row per retained station. Nearby stations contribute
+to each row's measurement of signed waveform coherence in the coda. A
+station's own waveform is excluded from its neighborhood average. The
+calculation interpolates recorded P-relative times onto a common grid.
+Rows without usable support across the configured coda receive a neutral
+coherence factor. They can still receive an illumination adjustment. Use
+a common sample interval, output shaping, gain convention, and SV polarity.
+The sampling intervals of usable rows must agree to within one part per
+million relative to the largest interval.
+
+For example, start with a ``SeismogramEnsemble`` of receiver functions queried
+for one ``source_id``. Resolve station coordinates with MsPASS site
+normalization. Resolve any duplicate station records before the weighting
+step. The example keeps usable records awaiting review to preserve coverage.
+If you keep only records that pass QC, check how the smaller aperture affects
+coverage and effective fold. The retained records here have equal sample
+counts, and component 1 is SV.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import (
+       combine_aperture_weights,
+       rf_array_weights,
+   )
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+
+   gather = select_receiver_functions(rf_ensemble, include=("accept", "review"))
+   rows = list(gather.member)
+   if not rows:
+       raise ValueError("The single-event gather has no accepted or review records")
+   if len({row["source_id"] for row in rows}) != 1:
+       raise ValueError("Use one event per gather")
+   estimate = rf_array_weights(
+       np.stack([np.asarray(row.data)[1] for row in rows]),
+       [row.dt for row in rows],
+       [row.t0 for row in rows],
+       [row["site_lat"] for row in rows],
+       [row["site_lon"] for row in rows],
+   )
+
+The default coda window runs from +30 to +100 s. Each supported coda has
+its mean removed and its L2 norm set to one. Neighbor weights taper as a
+Gaussian of station distance, with a 105 km bandwidth and a cutoff at 205 km.
+The resulting signed coherence is shrunk toward zero by the factor
+:math:`n_{\rm eff}/(n_{\rm eff} + 3)`, where :math:`n_{\rm eff}` is the
+effective number of contributing neighbors. The coherence factor is the
+exponential of three times this shrunk coherence. Sparse neighborhoods have
+less influence on the weight. Inspect the effective neighbor count and
+coherence before interpreting the feature. An isolated station has no
+measured neighborhood agreement.
+
+An optional ``illumination`` vector supplies nonnegative relative coverage
+predicted for the same event, station order, and configuration by the
+imaging operator. Supply it only if it measures the sampling or sensitivity
+you intend to balance, on a comparable scale across the gather. The
+illumination factor uses the square root of the ratio of median positive
+illumination to a station's illumination, bounded to [0.5, 2.0] by default.
+An explicit zero or an invalid value gives zero contribution. With no
+supplied vector, illumination is approximated as one plus the sum of Gaussian
+neighbor weights from structurally valid traces. The fraction of this density
+supplied by the neighbors controls how much of the adjustment away from one
+is applied. An isolated station's factor is one. The proxy describes
+geographic clustering, independent of ray paths, the subsurface velocity
+model, or target depth. The report identifies the source of the values, coda
+validity, and coverage. The returned station factors combine the coherence
+and illumination terms. Structurally invalid records get zero weight.
+
+Apply the factors within each actual aperture used by the imaging operator.
+Keep the native taper, masks, and record order for each bin or time sample.
+For example, if ``native_aperture`` has stations on its last axis in the
+same order as ``rows``, combine the weights as follows.
+
+.. code-block:: python
+
+   adjusted = combine_aperture_weights(native_aperture, estimate["weights"])
+   aperture_weights = adjusted["weights"]
+   effective_fold = adjusted["effective_fold"]
+
+The multiplication preserves the total native weight within each aperture
+when the product has positive support. Zero weight outside the native
+aperture stays zero. If the combined support vanishes, the returned weights,
+sum, and fold are zero. Check for such bins before migration. Effective fold
+is :math:`(\sum_i w_i)^2 / \sum_i w_i^2` and falls when a small subset carries
+most of the weight. The diagnostics include the native sum and effective fold
+for comparison.
+
+Recheck spatial and directional coverage, station leverage, and effective
+fold along with the image. A change in weights can concentrate estimated
+sensitivity in part of the aperture. Nearby records may share coherent noise,
+source errors, or strong crustal multiples. A high coherence weight can
+therefore agree with an artifact. Calibrate the neighborhood scales and
+compare to the native aperture on independent events before using propagated
+weights in production. Compare target and nearby background in the migrated
+image under comparable fold and coverage.
+
+
 Implementation and compatibility notes
 --------------------------------------
 

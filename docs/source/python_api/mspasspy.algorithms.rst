@@ -97,6 +97,12 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_array_weights
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_weights
+    :members:
+
 rf_quality
 ----------
 

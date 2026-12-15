@@ -577,3 +577,107 @@ def test_isolated_causal_pulses_and_outer_padding_are_not_flagged():
     result = score_rf(taper, DT, T0 - 20 * DT)
     assert "possible_zero_fill" not in result["reasons"]
     assert result["decision"] == "accept"
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"p_search_s": 10**400}, "p_search_s"),
+        ({"p_lag_max_s": 2.0}, "p_lag_max_s"),
+        ({"p_energy_halfwidth_s": 2.0}, "p_energy_halfwidth_s"),
+        ({"min_p_energy_fraction": 1.1}, "min_p_energy_fraction"),
+        ({"max_pre_event_rms_over_p_peak": 0.0}, "max_pre_event_rms_over_p_peak"),
+        ({"max_residual_energy_fraction": -0.2}, "max_residual_energy_fraction"),
+        ({"review_solver_nonconvergence": 1}, "review_solver_nonconvergence"),
+        ({"pre_event_window": -7}, "two times"),
+        ({"pre_event_window": (-8, np.inf)}, "finite real numbers"),
+        ({"pre_event_window": (-7, -1)}, "precede the P search window"),
+    ],
+)
+def test_invalid_config_validates_taxonomy_inputs(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        RFQualityConfig(**kwargs)
+
+
+def test_invalid_public_argument_types_have_clear_errors():
+    with pytest.raises(TypeError, match="config"):
+        score_rf(clean_rf(), DT, T0, config={"p_search_s": 2.0})
+    with pytest.raises(TypeError, match="Seismogram"):
+        rf_quality(clean_rf())
+    with pytest.raises(TypeError, match="SeismogramEnsemble"):
+        select_receiver_functions([])
+    with pytest.raises(ValueError, match="output_key"):
+        select_receiver_functions(SeismogramEnsemble(), output_key="")
+
+
+def test_corrupt_array_or_grid_is_rejected_without_propagating_numpy_errors():
+    ragged = [[1.0], [1.0, 2.0], []]
+    assert score_rf(ragged, DT, T0)["reasons"] == ["invalid_shape"]
+    assert rf_stability(ragged, [1.0, 2.0])["reason"] == "invalid_replicate_shape"
+    assert score_rf(clean_rf(), 1e308, T0)["reasons"] == ["invalid_time_axis"]
+    assert score_rf(clean_rf(), 1.0, T0)["reasons"] == ["insufficient_time_support"]
+
+
+def test_missing_longitudinal_arrival_is_distinct_from_zero_channel():
+    samples = clean_rf()
+    samples[2] = 0.0
+    assert score_rf(samples, DT, T0)["reasons"] == ["zero_longitudinal"]
+    samples[2, 399] = 1.0
+    assert score_rf(samples, DT, T0)["reasons"] == ["missing_p_peak"]
+
+
+def test_constant_or_saturated_rf_reports_specific_artifacts():
+    samples = clean_rf()
+    samples[1:] = 1.0
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "review"
+    assert set(result["reasons"]) >= {
+        "flat_longitudinal",
+        "flat_radial",
+        "clipped_p_peak",
+        "low_p_concentration",
+    }
+
+
+def test_malformed_and_unregistered_replicates_are_visible_on_clean_rf():
+    samples = clean_rf()
+    tail = samples[1, 1:]
+    result = score_rf(samples, DT, T0, replicates=(tail, tail))
+    assert result["decision"] == "review"
+    assert result["stability"]["reason"] == "replicate_length_mismatch"
+    result = score_rf(samples, DT, T0, replicates=(tail,))
+    assert result["decision"] == "review"
+    assert result["stability"]["reason"] == "invalid_replicate_shape"
+
+
+def test_archive_solver_convergence_string_is_supported():
+    result = score_rf(clean_rf(), DT, T0, solver_qc={"converged": " FALSE "})
+    assert result["decision"] == "review"
+    assert result["metrics"]["solver_converged"] is False
+    assert "solver_nonconvergence" in result["reasons"]
+
+
+def test_undefined_pre_event_rms_for_incompatible_component_units_is_reviewable():
+    samples = clean_rf()
+    samples[2] *= 1e-300
+    samples[1, TIMES < -2.5] *= 1e308
+    result = score_rf(samples, DT, T0)
+    assert "pre_event_sv_leakage" in result["reasons"]
+    assert result["metrics"]["sv_pre_event_rms_over_p_peak"] is None
+    assert_serializable(result)
+
+
+def test_quiet_preevent_window_produces_numeric_zero():
+    samples = clean_rf()
+    samples[1, TIMES < 0] = 0.0
+    result = score_rf(samples, DT, T0)
+    assert result["decision"] == "accept"
+    assert result["metrics"]["sv_pre_event_rms_over_p_peak"] == 0.0
+
+
+def test_inconsistent_scalar_sample_count_and_native_storage_is_rejected():
+    data = make_seismogram(clean_rf(), "BAD")
+    data.data = Seismogram(data.npts - 1).data
+    result = rf_quality(data)
+    assert result["decision"] == "reject"
+    assert result["reasons"] == ["invalid_shape"]
