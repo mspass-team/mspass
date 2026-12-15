@@ -1846,6 +1846,38 @@ traces have ``coda_valid=False`` with a neutral coherence factor and
 remain eligible for illumination weighting. Set the floor to zero to
 disable this relative amplitude check.
 
+For an optional moveout-aware comparison, supply ``comparison_times``
+with one row per SV trace and at least three columns. Each column is the
+modeled P-relative Ps delay in seconds at the same depth for every row, in
+increasing depth order. A broad 300–750 km grid can use delays predicted
+from the P incidence and S conversion path for each station and event.
+The following example assumes ``modeled_ps_delays_seconds`` contains
+these predictions in the order of ``rows``, with unavailable delays
+masked or filled with NaN.
+
+.. code-block:: python
+
+   estimate = rf_array_weights(
+       np.stack([np.asarray(row.data)[1] for row in rows]),
+       [row.dt for row in rows],
+       [row.t0 for row in rows],
+       [row["site_lat"] for row in rows],
+       [row["site_lon"] for row in rows],
+       comparison_times=modeled_ps_delays_seconds,
+   )
+
+Similarity uses the supplied depths in place of the configured coda
+time window. Delays must be nonnegative and strictly increasing within
+each complete row. ``comparison_time_valid`` marks rows with complete
+predictions. ``coda_valid`` additionally requires full waveform support
+and sufficient signal amplitude. An incomplete row or one extending
+outside the recorded time span has neutral coherence, contributes no
+neighbor comparisons, and remains eligible for illumination weighting.
+The report identifies the modeled grid source and sample count. Migrate
+the original SV records with the returned weights and the migration
+operator's own travel times. Interpret any apparent improvement using
+target and nearby background in the migrated image.
+
 An optional ``illumination`` vector supplies nonnegative relative coverage
 predicted for the same event, station order, and configuration by the
 imaging operator. Supply it only if it measures the sampling or sensitivity

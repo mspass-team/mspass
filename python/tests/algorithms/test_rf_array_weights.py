@@ -477,3 +477,125 @@ def test_quality_and_aperture_arrays_remain_unchanged():
     np.testing.assert_allclose(aperture, [1.5, 0.1, 0.0])
     np.testing.assert_allclose(quality, [1.0, 2.0, 0.4])
     assert not np.shares_memory(aperture, result["weights"])
+
+
+def test_modeled_times_recover_shifted_signed_waveforms():
+    # Different incidence geometries move conversions across native samples.
+    # A broad comparison grid covers both pulses after the imposed moveout.
+    grid = np.linspace(20.0, 95.0, 701)
+    shifts = np.array([0.0, 3.123, 7.425, 12.750])
+    intervals = DT * (1 + np.array([0.0, 2e-7, 4e-7, 6e-7]))
+    starts = T0 + np.array([0.0, 0.021, 0.037, 0.051])
+    native_time = starts[:, None] + intervals[:, None] * np.arange(TIMES.size)
+    reference_time = native_time - shifts[:, None]
+    sv = np.exp(-0.5 * ((reference_time - 42.0) / 0.9) ** 2)
+    sv -= 0.8 * np.exp(-0.5 * ((reference_time - 69.0) / 1.1) ** 2)
+    sv[-1] *= -1.0
+    inputs = sv.copy()
+    options = {
+        "dt": intervals,
+        "t0": starts,
+        "config": replace(CONFIG, window=(1.0, 1.01)),
+    }
+    result = score(sv, comparison_times=grid + shifts[:, None], **options)
+    assert result["coda_valid"].all()
+    np.testing.assert_allclose(
+        result["coherence"], [1 / 3, 1 / 3, 1 / 3, -1], atol=2e-5
+    )
+    assert np.all(result["weights"][:3] > 1.0)
+    assert result["weights"][3] < 1.0
+    np.testing.assert_array_equal(sv, inputs)
+    assert result["comparison_grid_source"] == "modeled"
+    assert result["comparison_npts"] == len(grid)
+    assert result["comparison_time_valid"].all()
+    assert result["common_dt"] is None
+    assert result["common_t0"] is None
+    assert result["common_npts"] == 0
+
+    order = np.array([3, 1, 0, 2])
+    permuted = score(
+        sv[order],
+        dt=intervals[order],
+        t0=starts[order],
+        config=options["config"],
+        comparison_times=grid + shifts[order, None],
+    )
+    np.testing.assert_allclose(
+        permuted["weights"], result["weights"][order], atol=1e-14
+    )
+
+
+def test_modeled_times_repeat_common_grid_and_follow_trace_permutation():
+    sv = np.stack([waveform(), -waveform(), waveform() * 2, waveform(TIMES + 0.3)])
+    grid = CONFIG.window[0] + DT * np.arange(701)
+    modeled = np.broadcast_to(grid, (len(sv), len(grid)))
+    coordinates = np.array([0.0, 0.2, 0.5, 0.9])
+    common = score(sv, longitudes=coordinates, illumination=None)
+    assert common["comparison_grid_source"] == "common_time"
+    assert common["comparison_time_valid"] is None
+    assert common["comparison_npts"] == common["common_npts"] == len(grid)
+
+    order = np.array([3, 1, 0, 2])
+    moved = score(
+        sv[order],
+        longitudes=coordinates[order],
+        illumination=None,
+        comparison_times=modeled[order],
+    )
+    for key in (
+        "weights",
+        "coherence",
+        "shrunk_coherence",
+        "effective_neighbors",
+        "illumination",
+        "illumination_factor",
+        "valid",
+        "coda_valid",
+        "coverage",
+    ):
+        np.testing.assert_allclose(moved[key], common[key][order], atol=1e-14)
+
+
+@pytest.mark.parametrize("illumination", [[1.0, 2.0, 3.0, 4.0, 5.0], None])
+def test_incomplete_and_out_of_range_modeled_predictions_do_not_vote(illumination):
+    sv = np.stack([waveform(), waveform(), -waveform(), -waveform(), -waveform()])
+    grid = np.ma.array(np.tile([30.0, 31.0, 33.0, 40.0], (len(sv), 1)), mask=False)
+    grid.mask[2, 1] = True
+    grid[3, 2] = np.inf
+    grid[4, -1] = 120.0
+    result = score(sv, comparison_times=grid, illumination=illumination)
+    common = score(sv, illumination=illumination)
+    assert result["comparison_time_valid"].tolist() == [True, True, False, False, True]
+    assert result["coda_valid"].tolist() == [True, True, False, False, False]
+    assert result["valid"].all()
+    assert result["coverage"].all()
+    np.testing.assert_allclose(result["coherence"], [1, 1, 0, 0, 0])
+    np.testing.assert_array_equal(result["effective_neighbors"], [1, 1, 0, 0, 0])
+    np.testing.assert_array_equal(
+        result["illumination_factor"], common["illumination_factor"]
+    )
+    np.testing.assert_array_equal(
+        result["weights"][2:], result["illumination_factor"][2:]
+    )
+
+
+@pytest.mark.parametrize(
+    ("grid", "message"),
+    [
+        ([1, 2, 3], "trace-by-grid"),
+        ([[1, 2, 3]], "trace-by-grid"),
+        ([[1, 2], [1, 2]], "3 to max_grid_samples"),
+        ([[1, 2, 3, 4, 5]] * 2, "3 to max_grid_samples"),
+        ([[1, 3, 2], [1, 2, 3]], "row 0"),
+        ([[1, 2, 3], [1, 2, 2]], "row 1"),
+        ([[-0.1, 2, 3], [1, 2, 3]], "row 0"),
+        ([[1 + 2j, 2, 3], [1, 2, 3]], "real numbers"),
+    ],
+)
+def test_invalid_modeled_grid_is_rejected(grid, message):
+    with pytest.raises(ValueError, match=message):
+        score(
+            np.stack([waveform(), waveform()]),
+            comparison_times=grid,
+            config=replace(CONFIG, max_grid_samples=4),
+        )

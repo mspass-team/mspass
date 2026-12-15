@@ -115,14 +115,20 @@ def _vector(values, count, name, allow_scalar=False):
     return array
 
 
-def _common_grid(config, sample_intervals):
+def _matching_interval(sample_intervals):
     if not sample_intervals.size:
-        return None, None
+        return None
     interval = float(np.max(sample_intervals))
     if np.any(np.abs(sample_intervals / interval - 1.0) > _DT_RELATIVE_TOLERANCE):
         raise ValueError(
             "sample intervals differ; filter and resample the gather first"
         )
+    return interval
+
+
+def _common_grid(config, interval):
+    if interval is None:
+        return None
     first, last = config.window
     sample_span = (last - first) / interval
     if not isfinite(sample_span) or sample_span >= config.max_grid_samples:
@@ -132,7 +138,23 @@ def _common_grid(config, sample_intervals):
         raise ValueError("common coda grid requires at least three samples")
     if count > config.max_grid_samples:
         raise ValueError("common coda grid exceeds max_grid_samples")
-    return interval, first + interval * np.arange(count)
+    return first + interval * np.arange(count)
+
+
+def _modeled_grid(comparison_times, trace_count, config):
+    grid = _array(comparison_times, "comparison_times")
+    if grid.ndim != 2 or grid.shape[0] != trace_count:
+        raise ValueError("comparison_times must be a trace-by-grid array")
+    if not 3 <= grid.shape[1] <= config.max_grid_samples:
+        raise ValueError("comparison_times requires 3 to max_grid_samples columns")
+    time_valid = np.isfinite(grid).all(axis=1)
+    for index in np.flatnonzero(time_valid):
+        row = grid[index]
+        if row[0] < 0 or np.any(row[1:] <= row[:-1]):
+            raise ValueError(
+                f"comparison_times row {index} must be nonnegative and strictly increasing"
+            )
+    return grid, time_valid
 
 
 def _reference_amplitude(trace):
@@ -151,14 +173,20 @@ def _reference_amplitude(trace):
     )
 
 
-def _normalized_codas(sv, active_indices, starts, intervals, grid, min_relative_rms):
-    codas = np.zeros((active_indices.size, grid.size))
+def _normalized_codas(
+    sv, active_indices, starts, intervals, grid, time_valid, min_relative_rms
+):
+    sample_count = grid.shape[1]
+    codas = np.zeros((active_indices.size, sample_count))
     have_coda = np.zeros(active_indices.size, dtype=bool)
     tolerance = 32 * np.finfo(float).eps * max(1, sv.shape[1])
-    root_sample_count = np.sqrt(grid.size)
+    root_sample_count = np.sqrt(sample_count)
     minimum_norm = 64 * np.finfo(float).eps * root_sample_count
     for local, index in enumerate(active_indices):
-        position = (grid - starts[index]) / intervals[index]
+        if not time_valid[index]:
+            continue
+        with np.errstate(over="ignore"):
+            position = (grid[index] - starts[index]) / intervals[index]
         if position[0] < -tolerance or position[-1] > sv.shape[1] - 1 + tolerance:
             continue
         position = np.clip(position, 0, sv.shape[1] - 1)
@@ -267,7 +295,15 @@ def _illumination_correction(illumination, coverage, config, proxy=False):
 
 
 def rf_array_weights(
-    sv, dt, t0, latitudes, longitudes, *, illumination=None, config=None
+    sv,
+    dt,
+    t0,
+    latitudes,
+    longitudes,
+    *,
+    illumination=None,
+    config=None,
+    comparison_times=None,
 ):
     """Compute soft weights on SV receiver functions of one earthquake.
 
@@ -281,6 +317,16 @@ def rf_array_weights(
     min_coda_relative_rms times a robust amplitude of the full SV trace.
     Invalid traces receive zero weight.
 
+    Optionally supply `comparison_times` as a trace-by-grid array of modeled
+    P-relative delays in seconds. Each column must represent the same ordered
+    depth sample across traces. Use at least three columns and at most
+    `max_grid_samples`. Fully specified rows must be nonnegative and strictly
+    increasing. A masked or nonfinite entry neutralizes coherence for the whole
+    row and excludes it from its neighbors' comparisons. A row whose predicted
+    samples extend outside its recorded time span is also ineligible. These
+    times replace `config.window` for similarity and leave coverage, illumination,
+    and the input waveforms unchanged.
+
     Optionally supply depth-integrated predicted illumination per trace.
     Nonfinite or nonpositive predicted illumination indicates no coverage.
     Without a prediction, the illumination proxy is the summed Gaussian
@@ -289,10 +335,14 @@ def rf_array_weights(
     Return a dict of trace-aligned diagnostics and unnormalized weights.
     `valid` identifies usable waveform and geometry inputs, `coda_valid`
     identifies traces eligible for comparisons, and `coverage` indicates
-    usable positive illumination. The coherence weight is exponential in a
-    signed, distance-weighted similarity, shrunk according to the effective
-    number of coda neighbors. All calculations use the supplied order and
-    preserve waveform samples and polarity.
+    usable positive illumination. `comparison_grid_source` identifies
+    `common_time` or `modeled`, and `comparison_npts` gives the number of grid
+    samples. For a modeled grid, `comparison_time_valid` marks complete rows
+    of predictions, independent of waveform support. The common time-grid
+    diagnostics are unset for a modeled grid. The coherence weight is
+    exponential in a signed, distance-weighted similarity, shrunk according to
+    the effective number of coda neighbors. All calculations use the supplied
+    order and preserve waveform samples and polarity.
     """
     if config is None:
         config = RFArrayWeightConfig()
@@ -322,7 +372,17 @@ def rf_array_weights(
         & np.any(sv != 0, axis=1)
     )
     active = np.flatnonzero(valid)
-    common_dt, grid = _common_grid(config, intervals[active])
+    interval = _matching_interval(intervals[active])
+    if comparison_times is None:
+        common_grid = _common_grid(config, interval)
+        common_npts = common_grid.size if common_grid is not None else 0
+        grid = (
+            np.broadcast_to(common_grid, (count, common_npts)) if common_npts else None
+        )
+        time_valid = np.ones(count, dtype=bool)
+    else:
+        grid, time_valid = _modeled_grid(comparison_times, count, config)
+        common_npts = 0
     proxy = illumination is None
     illumination_value = (
         np.zeros(count)
@@ -334,7 +394,13 @@ def rf_array_weights(
     neighbors = np.zeros(count)
     if active.size:
         codas, coherent_coda[active] = _normalized_codas(
-            sv, active, starts, intervals, grid, config.min_coda_relative_rms
+            sv,
+            active,
+            starts,
+            intervals,
+            grid,
+            time_valid,
+            config.min_coda_relative_rms,
         )
         xyz = _unit_xyz(lats[active], lons[active])
         density, coherence[active], neighbors[active] = _spatial_statistics(
@@ -366,9 +432,14 @@ def rf_array_weights(
         "coverage": coverage,
         "configuration": asdict(config),
         "illumination_source": "station_density" if proxy else "predicted",
-        "common_dt": common_dt,
-        "common_t0": config.window[0] if grid is not None else None,
-        "common_npts": grid.size if grid is not None else 0,
+        "comparison_grid_source": (
+            "common_time" if comparison_times is None else "modeled"
+        ),
+        "comparison_npts": grid.shape[1] if grid is not None else 0,
+        "comparison_time_valid": None if comparison_times is None else time_valid,
+        "common_dt": interval if comparison_times is None else None,
+        "common_t0": config.window[0] if common_npts else None,
+        "common_npts": common_npts,
     }
 
 
