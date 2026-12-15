@@ -600,16 +600,16 @@ def create_archive_index(
     system I am aware of.
 
     This function should only be run serial.  It runs fast even with millions
-    of documents IF you first build an index for the pair of attributes 
+    of documents IF you first build an index for the pair of attributes
     "dir" and "dfile".   So it is IMPORTANT to create that mongodb index
-    or this function can run for quite a while on a large collection.  
+    or this function can run for quite a while on a large collection.
     The function error handling pretty much assumes you
     are running this function interactively, but error handlers will work
     fine on a batch system as well.  What I mean by that is that
     common usage errors will throw an exception rather than catch problems
-    and try to continue like MsPASS processing functions.  The output 
+    and try to continue like MsPASS processing functions.  The output
     can, however, be very verbose if the function encounters a lot of problems.
-    Current such a "problem" means a path defined by a dir and dfile entry 
+    Current such a "problem" means a path defined by a dir and dfile entry
     does not exist.  No json file is created when that error is encountered.
 
     :param db_collection:   MongoDB waveform collection with sample data
