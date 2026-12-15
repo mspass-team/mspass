@@ -109,6 +109,13 @@ rf_quality
 .. automodule:: mspasspy.algorithms.rf_quality
     :members:
 
+rf_array_decon
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_array_decon
+   :members: RFArrayOperator, array_deconvolution, estimate_array_penalties
+   :show-inheritance:
+
 signals
 -------
 

@@ -1923,6 +1923,152 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Joint array deconvolution for a single event
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The experimental ``array_deconvolution`` function fits the observed SV
+waveforms of an entire event jointly. A penalty on the vector of
+coefficients at each shared conversion coordinate favors support that
+recurs across the array. A separate L1 penalty can suppress individual
+station coefficients within that coordinate. Amplitude and polarity are
+free at each station.
+
+Before inversion, select one event, resolve duplicate stations, and align
+the SV, L, coordinates, and modeled delay rows in the same order. Use
+consistent rotation, filtering, gain and polarity. Resample to one sample
+interval with antialias filtering as needed. Screen out records with
+structural gaps or masked samples. Supply the paired SV and L waveforms
+from before deconvolution, including the SV coda to be fitted. The method
+models that SV as convolution of the station's L source wavelet with its
+SV reflectivity.
+
+The input SV and source wavelets may have different sample counts but use
+the same sample interval ``dt``. Supply one P-relative SV start time per
+station, or a scalar for a shared start time. Cut the source wavelets so
+``wavelet_zero`` is the same integer index of time zero in all rows.
+Station-specific time origins and any source timing corrections should be
+accounted for consistently in the modeled delays. Each column of
+``comparison_times`` contains one P-relative delay in seconds per station
+at the same conversion coordinate, such as an ordered depth in an
+external velocity model. Times in every row must be finite and strictly
+increasing. The same externally supplied coordinates define the full
+comparison domain throughout inversion.
+
+At station :math:`i`, the linear operator :math:`A_i` scatters each
+coefficient :math:`X_{ik}` to the two adjacent native samples at
+:math:`(\tau_{ik}-t_{0,i})/\Delta t` with linear weights. It applies
+linear convolution with the station's L wavelet divided by its L2 norm.
+The result is cropped to the native SV sample range using
+``wavelet_zero``. The observed SV :math:`d_i` is divided by the same
+wavelet norm to form :math:`\tilde d_i`. Unsupported coefficients are
+fixed at zero. The minimized objective is
+
+.. math::
+
+   \frac{1}{2}\sum_i q_i\,\lVert A_i X_i-\tilde d_i\rVert_2^2
+   + \frac{\gamma}{2}\sum_k X_{:k}^{\mathsf T} L_k X_{:k}
+   + \lambda_{\mathrm{group}}\sum_k\lVert X_{:k}\rVert_2
+   + \lambda_{\mathrm{L1}}\sum_{i,k}|X_{ik}|.
+
+The optional positive weights :math:`q_i` are normalized to mean one and
+are one by default. The graph at coordinate :math:`k` includes only
+edges between stations that support that coordinate. Its Laplacian
+:math:`L_k` is normalized by the maximum degree in the original
+adjacency matrix. Supply symmetric nonnegative adjacency with zeros on
+the diagonal when using a positive spatial penalty :math:`\gamma`.
+Choose edges based on the spatial scale and geometry over which amplitudes
+can reasonably be smoothed. An isolated station still participates in
+the group penalty at each supported coordinate.
+
+Pass ``group_penalty``, ``sparsity_penalty``, and ``spatial_penalty``
+as objective coefficients. The solver does not estimate them implicitly.
+The optional ``estimate_array_penalties`` helper uses an independent
+pre-P noise segment for each station with the same processing, sample
+interval, and sample count as the target SV. Supply noise in original SV
+units. The helper projects normalized noise into the modeled coordinate
+grid using the weighted adjoint. Only columns whose wavelet-convolved
+atoms fit fully in every station's recording contribute to its estimates.
+The helper returns an empirical group penalty, an L1 penalty for the
+joint solver, and a scalar-only L1 penalty for a comparison. It raises
+``ValueError`` if there are no complete calibration columns or no
+nonzero projected noise scale. Inspect the inputs before choosing
+alternative calibration data or passing explicit penalties. A station
+with strong projected pre-P noise can dominate the group calibration.
+Inspect ``station_projected_noise_share``, the fraction of squared
+weighted noise projection on the complete columns for each station.
+The group threshold can produce a converged all-zero fit for an entire
+event and suppress weak conversions. Before applying these penalties to
+field data, test recovery with independent events and signed waveform
+injections through the expected conversion paths, using the same
+pre-event noise calibration. Compare injected-signal recovery against
+background and examine the fraction of all-zero events.
+
+The example below creates a small synthetic event from a prescribed
+reflectivity, including a local conversion and one unsupported station at
+the last coordinate. It uses a graph edge between the first two stations
+and noise separate from the synthesized observations.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_decon import (
+       RFArrayOperator,
+       array_deconvolution,
+       estimate_array_penalties,
+   )
+
+   dt, sample_count, wavelet_zero = 0.25, 200, 4
+   starts = np.array([-5.0, -4.9, -5.1])
+   pulse_time = dt * (np.arange(9) - wavelet_zero)
+   pulse = np.exp(-(pulse_time / 0.3) ** 2)
+   wavelets = np.array([1.0, 0.95, 1.12])[:, None] * pulse
+   delays = np.array([
+       [8.0, 16.0, 24.0, 32.0, 40.0],
+       [8.2, 16.3, 24.5, 32.6, 40.8],
+       [8.4, 16.5, 25.0, 33.0, 46.0],
+   ])
+   adjacency = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+   operator = RFArrayOperator(
+       wavelets, dt, starts, wavelet_zero, delays, sample_count
+   )
+   injected = np.zeros_like(delays)
+   injected[:, 1] = [1.0, 0.9, 0.8]
+   injected[2, 2] = -0.7
+   rng = np.random.default_rng(8124)
+   pre_p = rng.normal(0.0, 0.01, operator.data_shape)
+   sv = operator.forward(injected) * operator.wavelet_norms[:, None]
+   sv += rng.normal(0.0, 0.01, sv.shape)
+   penalties = estimate_array_penalties(
+       pre_p, wavelets, dt, starts, wavelet_zero, delays
+   )
+   result = array_deconvolution(
+       sv, wavelets, dt, starts, wavelet_zero, delays,
+       group_penalty=penalties["group_penalty"],
+       sparsity_penalty=penalties["sparsity_penalty"],
+       spatial_penalty=0.1, adjacency=adjacency,
+   )
+   rf = result["receiver_functions"]
+   assert result["converged"]
+   assert result["available_support"][-1] == 2
+   assert result["reflectivity"][2, 2] < -0.5
+
+The ``reflectivity`` matrix has station rows and model-coordinate
+columns. The ``receiver_functions`` array places these unshaped signed
+estimates on the original per-station time grids. Predicted SV and
+residual are returned in the original SV units. Review ``iterations``,
+``converged``, ``optimality`` and ``objective_history`` before using
+a fit. The per-column ``support`` counts nonzero coefficients,
+``available_support`` counts eligible stations, and ``coherence``
+measures polarity agreement among nonzero amplitudes. These are fit
+diagnostics. When ``zero_model`` is true, the fitted RFs are all zero.
+This can be a converged solution when the data do not overcome the
+penalty threshold. Compare model assumptions, signal and pre-P noise
+scales, and native support before changing penalties. Validate inferred
+structure on held-out events with the applicable forward imaging
+geometry, including nearby background, coverage, and independent
+waveform or imaging baselines.
+
+
 Implementation and compatibility notes
 --------------------------------------
 
