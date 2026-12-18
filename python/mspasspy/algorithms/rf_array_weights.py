@@ -1,0 +1,501 @@
+"""Soft quality weights for spatially distributed P-relative receiver functions."""
+
+from dataclasses import asdict, dataclass
+from math import isfinite
+from numbers import Integral, Real
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+_EARTH_RADIUS_KM = 6371.0
+_DT_RELATIVE_TOLERANCE = 1e-6
+
+
+def _finite_real(value):
+    if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+@dataclass(frozen=True)
+class RFArrayWeightConfig:
+    """Specify the broad coda window, spatial kernel, and soft weight limits.
+
+    The window is P relative in seconds. The Gaussian bandwidth and search
+    radius are in kilometers. Blocks limit the number of receiver queries
+    and waveforms processed together. Geometry uses a spherical Earth.
+    """
+
+    window: tuple = (30.0, 100.0)
+    bandwidth_km: float = 105.0
+    radius_km: float = 205.0
+    shrinkage: float = 3.0
+    coherence_strength: float = 3.0
+    min_illumination_factor: float = 0.5
+    max_illumination_factor: float = 2.0
+    block_size: int = 128
+    max_grid_samples: int = 20000
+    min_coda_relative_rms: float = 1e-8
+
+    def __post_init__(self):
+        try:
+            first, last = self.window
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("window must contain two finite times") from exc
+        if not (_finite_real(first) and _finite_real(last) and 0 <= first < last):
+            raise ValueError("window must be finite, increasing, and post-P")
+        object.__setattr__(self, "window", (float(first), float(last)))
+        for name in (
+            "bandwidth_km",
+            "radius_km",
+            "shrinkage",
+            "coherence_strength",
+            "min_illumination_factor",
+            "max_illumination_factor",
+            "min_coda_relative_rms",
+        ):
+            value = getattr(self, name)
+            if not _finite_real(value):
+                raise ValueError(f"{name} must be a finite number")
+            object.__setattr__(self, name, float(value))
+        if self.bandwidth_km <= 0 or not 0 < self.radius_km <= np.pi * _EARTH_RADIUS_KM:
+            raise ValueError(
+                "spatial bandwidth and radius must be positive within the sphere"
+            )
+        if self.shrinkage < 0 or not 0 <= self.coherence_strength <= 50:
+            raise ValueError(
+                "require nonnegative shrinkage and coherence_strength in [0, 50]"
+            )
+        if not 0 < self.min_illumination_factor <= 1 <= self.max_illumination_factor:
+            raise ValueError(
+                "illumination factor limits must enclose 1 and be positive"
+            )
+        if not 0 <= self.min_coda_relative_rms <= 1:
+            raise ValueError("min_coda_relative_rms must lie in [0, 1]")
+        for name, minimum in (("block_size", 1), ("max_grid_samples", 3)):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, Integral)
+                or isinstance(value, (bool, np.bool_))
+                or value < minimum
+            ):
+                raise ValueError(f"{name} must be an integer of at least {minimum}")
+            object.__setattr__(self, name, int(value))
+        if self.max_illumination_factor > np.finfo(float).max / np.exp(
+            self.coherence_strength
+        ):
+            raise ValueError("combined weight bound exceeds floating point range")
+
+
+def _array(values, name):
+    array = np.asanyarray(values)
+    if array.dtype.kind not in "fiu":
+        raise ValueError(f"{name} must contain real numbers")
+    with np.errstate(over="ignore", invalid="ignore"):
+        normalized = array.astype(float, copy=False)
+    if np.ma.isMaskedArray(normalized):
+        normalized = normalized.filled(np.nan)
+    return np.asarray(normalized)
+
+
+def _vector(values, count, name, allow_scalar=False):
+    array = _array(values, name)
+    if allow_scalar and array.ndim == 0:
+        if not np.isfinite(array) or (name == "dt" and array <= 0):
+            raise ValueError(
+                f"scalar {name} must be finite"
+                + (" and positive" if name == "dt" else "")
+            )
+        return np.full(count, array)
+    if array.shape != (count,):
+        raise ValueError(f"{name} must have one value per trace")
+    return array
+
+
+def _matching_interval(sample_intervals):
+    if not sample_intervals.size:
+        return None
+    interval = float(np.max(sample_intervals))
+    if np.any(np.abs(sample_intervals / interval - 1.0) > _DT_RELATIVE_TOLERANCE):
+        raise ValueError(
+            "sample intervals differ; filter and resample the gather first"
+        )
+    return interval
+
+
+def _common_grid(config, interval):
+    if interval is None:
+        return None
+    first, last = config.window
+    sample_span = (last - first) / interval
+    if not isfinite(sample_span) or sample_span >= config.max_grid_samples:
+        raise ValueError("common coda grid exceeds max_grid_samples")
+    count = int(np.floor(sample_span + 8 * np.finfo(float).eps * sample_span)) + 1
+    if count < 3:
+        raise ValueError("common coda grid requires at least three samples")
+    if count > config.max_grid_samples:
+        raise ValueError("common coda grid exceeds max_grid_samples")
+    return first + interval * np.arange(count)
+
+
+def _modeled_grid(comparison_times, trace_count, config):
+    grid = _array(comparison_times, "comparison_times")
+    if grid.ndim != 2 or grid.shape[0] != trace_count:
+        raise ValueError("comparison_times must be a trace-by-grid array")
+    if not 3 <= grid.shape[1] <= config.max_grid_samples:
+        raise ValueError("comparison_times requires 3 to max_grid_samples columns")
+    time_valid = np.isfinite(grid).all(axis=1)
+    for index in np.flatnonzero(time_valid):
+        row = grid[index]
+        if row[0] < 0 or np.any(row[1:] <= row[:-1]):
+            raise ValueError(
+                f"comparison_times row {index} must be nonnegative and strictly increasing"
+            )
+    return grid, time_valid
+
+
+def _reference_amplitude(trace):
+    """Return a robust positive full-trace scale for a nonzero SV trace."""
+    amplitude = np.abs(trace)
+    if amplitude.size < 2:
+        return float(amplitude[0])
+    second_largest = amplitude.size - 2
+    rank_95 = (95 * amplitude.size + 99) // 100 - 1
+    rank = min(second_largest, rank_95)
+    partitioned = np.partition(amplitude, (rank, second_largest))
+    # Sparse traces can have a zero 95th percentile. Retain a positive
+    # scale while ignoring a single extreme sample whenever possible.
+    return float(
+        partitioned[rank] or partitioned[second_largest] or np.max(partitioned)
+    )
+
+
+def _normalized_codas(
+    sv, active_indices, starts, intervals, grid, time_valid, min_relative_rms
+):
+    sample_count = grid.shape[1]
+    codas = np.zeros((active_indices.size, sample_count))
+    have_coda = np.zeros(active_indices.size, dtype=bool)
+    tolerance = 32 * np.finfo(float).eps * max(1, sv.shape[1])
+    root_sample_count = np.sqrt(sample_count)
+    minimum_norm = 64 * np.finfo(float).eps * root_sample_count
+    for local, index in enumerate(active_indices):
+        if not time_valid[index]:
+            continue
+        with np.errstate(over="ignore"):
+            position = (grid[index] - starts[index]) / intervals[index]
+        if position[0] < -tolerance or position[-1] > sv.shape[1] - 1 + tolerance:
+            continue
+        position = np.clip(position, 0, sv.shape[1] - 1)
+        nearest = np.rint(position)
+        position = np.where(np.abs(position - nearest) <= tolerance, nearest, position)
+        left = np.floor(position).astype(np.intp)
+        right = np.ceil(position).astype(np.intp)
+        before, after = sv[index, left], sv[index, right]
+        scale = max(float(np.max(np.abs(before))), float(np.max(np.abs(after))))
+        if scale == 0:
+            continue
+        before = before / scale
+        coda = before + (position - left) * (after / scale - before)
+        coda -= np.mean(coda)
+        norm = np.linalg.norm(coda)
+        if norm <= minimum_norm:
+            continue
+        if min_relative_rms:
+            reference = _reference_amplitude(sv[index])
+            # Compare normalized quantities to avoid squaring tiny amplitudes.
+            common_scale = max(reference, scale)
+            coda_rms = (norm / root_sample_count) * (scale / common_scale)
+            floor = min_relative_rms * (reference / common_scale)
+            if coda_rms < floor:
+                continue
+        codas[local] = coda / norm
+        have_coda[local] = True
+    return codas, have_coda
+
+
+def _unit_xyz(latitudes, longitudes):
+    latitude = np.deg2rad(latitudes)
+    longitude = np.deg2rad(np.remainder(longitudes, 360.0))
+    radius = np.cos(latitude)
+    return np.column_stack(
+        (radius * np.cos(longitude), radius * np.sin(longitude), np.sin(latitude))
+    )
+
+
+def _spatial_statistics(xyz, codas, coda_valid, config):
+    tree = cKDTree(xyz)
+    chord_radius = 2 * np.sin(config.radius_km / (2 * _EARTH_RADIUS_KM))
+    query_radius = np.nextafter(chord_radius, np.inf)
+    count = xyz.shape[0]
+    density = np.ones(count)
+    coherence = np.zeros(count)
+    effective_neighbors = np.zeros(count)
+    for lo in range(0, count, config.block_size):
+        hi = min(lo + config.block_size, count)
+        neighborhoods = tree.query_ball_point(
+            xyz[lo:hi], query_radius, return_sorted=True
+        )
+        for index, neighbors in enumerate(neighborhoods, start=lo):
+            ids = np.asarray(neighbors, dtype=np.intp)
+            ids = ids[ids != index]
+            if not ids.size:
+                continue
+            chord = np.linalg.norm(xyz[ids] - xyz[index], axis=1)
+            arc = 2 * _EARTH_RADIUS_KM * np.arcsin(np.minimum(1.0, 0.5 * chord))
+            with np.errstate(over="ignore", under="ignore"):
+                kernel = np.exp(-0.5 * np.square(arc / config.bandwidth_km))
+            density[index] += np.sum(kernel)
+            if not coda_valid[index]:
+                continue
+            usable = coda_valid[ids] & (kernel > 0)
+            ids = ids[usable]
+            kernel = kernel[usable]
+            if not ids.size:
+                continue
+
+            # Normalize within the neighborhood before squaring for effective
+            # neighbor count, which also handles very small kernel values.
+            kernel /= np.max(kernel)
+            mass = float(np.sum(kernel))
+            effective_neighbors[index] = mass**2 / np.dot(kernel, kernel)
+            weighted_dot = 0.0
+            for first in range(0, ids.size, config.block_size):
+                block = slice(first, first + config.block_size)
+                weighted_dot += np.dot(kernel[block], codas[ids[block]] @ codas[index])
+            coherence[index] = np.clip(weighted_dot / mass, -1.0, 1.0)
+    return density, coherence, effective_neighbors
+
+
+def _illumination_correction(illumination, coverage, config, proxy=False):
+    factor = np.ones(illumination.size)
+    if not np.any(coverage):
+        return factor
+    density = illumination[coverage]
+    center = density.size // 2
+    common = np.partition(density, (max(0, center - 1), center))
+    median = common[center]
+    if density.size % 2 == 0:
+        median = common[center - 1] + 0.5 * (median - common[center - 1])
+    log_ratio = (np.log(median) - np.log(density)) / 2.0
+    correction = np.exp(
+        np.clip(
+            log_ratio,
+            np.log(config.min_illumination_factor),
+            np.log(config.max_illumination_factor),
+        )
+    )
+    if proxy:
+        correction = 1.0 + (correction - 1.0) * ((density - 1.0) / density)
+    factor[coverage] = correction
+    return factor
+
+
+def rf_array_weights(
+    sv,
+    dt,
+    t0,
+    latitudes,
+    longitudes,
+    *,
+    illumination=None,
+    config=None,
+    comparison_times=None,
+):
+    """Compute soft weights on SV receiver functions of one earthquake.
+
+    Supply a real trace-by-sample array, one station latitude and longitude
+    per trace in degrees (longitudes in [-180, 360]), and sample intervals
+    dt and P-relative start times
+    t0 in seconds. dt and t0 may be scalar or per trace. Intervals must agree
+    to 1 ppm. Resample with an antialias filter beforehand if needed. A trace
+    without full coda-grid support receives neutral coherence and can still
+    contribute to migration. The same applies when coda RMS is below
+    min_coda_relative_rms times a robust amplitude of the full SV trace.
+    Invalid traces receive zero weight.
+
+    Optionally supply `comparison_times` as a trace-by-grid array of modeled
+    P-relative delays in seconds. Each column must represent the same ordered
+    depth sample across traces. Use at least three columns and at most
+    `max_grid_samples`. Fully specified rows must be nonnegative and strictly
+    increasing. A masked or nonfinite entry neutralizes coherence for the whole
+    row and excludes it from its neighbors' comparisons. A row whose predicted
+    samples extend outside its recorded time span is also ineligible. These
+    times replace `config.window` for similarity and leave coverage, illumination,
+    and the input waveforms unchanged.
+
+    Optionally supply depth-integrated predicted illumination per trace.
+    Nonfinite or nonpositive predicted illumination indicates no coverage.
+    Without a prediction, the illumination proxy is the summed Gaussian
+    station density within the same radius, including a unit self term.
+
+    Return a dict of trace-aligned diagnostics and unnormalized weights.
+    `valid` identifies usable waveform and geometry inputs, `coda_valid`
+    identifies traces eligible for comparisons, and `coverage` indicates
+    usable positive illumination. `comparison_grid_source` identifies
+    `common_time` or `modeled`, and `comparison_npts` gives the number of grid
+    samples. For a modeled grid, `comparison_time_valid` marks complete rows
+    of predictions, independent of waveform support. The common time-grid
+    diagnostics are unset for a modeled grid. The coherence weight is
+    exponential in a signed, distance-weighted similarity, shrunk according to
+    the effective number of coda neighbors. All calculations use the supplied
+    order and preserve waveform samples and polarity.
+    """
+    if config is None:
+        config = RFArrayWeightConfig()
+    if not isinstance(config, RFArrayWeightConfig):
+        raise TypeError("config must be an RFArrayWeightConfig")
+    sv = _array(sv, "sv")
+    if sv.ndim != 2 or sv.shape[1] == 0:
+        raise ValueError("sv must be a trace-by-sample array")
+    count, npts = sv.shape
+    intervals = _vector(dt, count, "dt", allow_scalar=True)
+    starts = _vector(t0, count, "t0", allow_scalar=True)
+    lats = _vector(latitudes, count, "latitudes")
+    lons = _vector(longitudes, count, "longitudes")
+    with np.errstate(over="ignore", invalid="ignore"):
+        ends = starts + (npts - 1) * intervals
+    valid = (
+        np.isfinite(intervals)
+        & (intervals > 0)
+        & np.isfinite(starts)
+        & np.isfinite(ends)
+        & np.isfinite(lats)
+        & (np.abs(lats) <= 90)
+        & np.isfinite(lons)
+        & (lons >= -180)
+        & (lons <= 360)
+        & np.isfinite(sv).all(axis=1)
+        & np.any(sv != 0, axis=1)
+    )
+    active = np.flatnonzero(valid)
+    interval = _matching_interval(intervals[active])
+    if comparison_times is None:
+        common_grid = _common_grid(config, interval)
+        common_npts = common_grid.size if common_grid is not None else 0
+        grid = (
+            np.broadcast_to(common_grid, (count, common_npts)) if common_npts else None
+        )
+        time_valid = np.ones(count, dtype=bool)
+    else:
+        grid, time_valid = _modeled_grid(comparison_times, count, config)
+        common_npts = 0
+    proxy = illumination is None
+    illumination_value = (
+        np.zeros(count)
+        if proxy
+        else _vector(illumination, count, "illumination").copy()
+    )
+    coherent_coda = np.zeros(count, dtype=bool)
+    coherence = np.zeros(count)
+    neighbors = np.zeros(count)
+    if active.size:
+        codas, coherent_coda[active] = _normalized_codas(
+            sv,
+            active,
+            starts,
+            intervals,
+            grid,
+            time_valid,
+            config.min_coda_relative_rms,
+        )
+        xyz = _unit_xyz(lats[active], lons[active])
+        density, coherence[active], neighbors[active] = _spatial_statistics(
+            xyz, codas, coherent_coda[active], config
+        )
+        if proxy:
+            illumination_value[active] = density
+    coverage = valid & (illumination_value > 0) & np.isfinite(illumination_value)
+    illumination_value[~coverage] = 0
+    factor = _illumination_correction(illumination_value, coverage, config, proxy)
+    shrink = np.divide(
+        neighbors,
+        neighbors + config.shrinkage,
+        out=np.zeros(count),
+        where=neighbors > 0,
+    )
+    shrunk = coherence * shrink
+    coherence_factor = np.exp(config.coherence_strength * shrunk)
+    return {
+        "weights": np.where(coverage, coherence_factor * factor, 0.0),
+        "coherence": coherence,
+        "shrunk_coherence": shrunk,
+        "coherence_factor": coherence_factor,
+        "effective_neighbors": neighbors,
+        "illumination": illumination_value,
+        "illumination_factor": factor,
+        "valid": valid,
+        "coda_valid": coherent_coda,
+        "coverage": coverage,
+        "configuration": asdict(config),
+        "illumination_source": "station_density" if proxy else "predicted",
+        "comparison_grid_source": (
+            "common_time" if comparison_times is None else "modeled"
+        ),
+        "comparison_npts": grid.shape[1] if grid is not None else 0,
+        "comparison_time_valid": None if comparison_times is None else time_valid,
+        "common_dt": interval if comparison_times is None else None,
+        "common_t0": config.window[0] if common_npts else None,
+        "common_npts": common_npts,
+    }
+
+
+def _shares_and_fold(weights, axis):
+    sums = np.sum(weights, axis=axis, keepdims=True)
+    if not np.isfinite(sums).all():
+        raise ValueError("weight sum exceeds floating point range")
+    shares = np.divide(weights, sums, out=np.zeros_like(weights), where=sums > 0)
+    concentration = np.sum(np.square(shares), axis=axis)
+    fold = np.divide(
+        1.0,
+        concentration,
+        out=np.zeros_like(concentration),
+        where=concentration > 0,
+    )
+    return shares, sums, fold
+
+
+def combine_aperture_weights(aperture_weights, quality_weights, *, axis=-1):
+    """Apply per-trace quality weights while preserving native aperture sum.
+
+    The aperture array must be finite nonnegative, with its trace dimension
+    given by axis. Multiply by the nonnegative trace weights and renormalize
+    independently for every remaining coordinate. Bins with no positive
+    product keep zero contribution. The returned normalization is the raw
+    product sum, weight_sum is the rescaled sum, and effective_fold is
+    (sum(w)**2 / sum(w**2)). The native diagnostics use unmodified aperture
+    weights. Empty support has effective fold zero.
+    """
+    aperture = _array(aperture_weights, "aperture_weights")
+    if aperture.ndim == 0:
+        raise ValueError("aperture_weights must have a trace dimension")
+    if (
+        not isinstance(axis, Integral)
+        or isinstance(axis, (bool, np.bool_))
+        or not -aperture.ndim <= axis < aperture.ndim
+    ):
+        raise ValueError("axis must identify the trace dimension")
+    axis %= aperture.ndim
+    quality = _vector(quality_weights, aperture.shape[axis], "quality_weights")
+    if not np.isfinite(aperture).all() or np.any(aperture < 0):
+        raise ValueError("aperture_weights must be finite and nonnegative")
+    if not np.isfinite(quality).all() or np.any(quality < 0):
+        raise ValueError("quality_weights must be finite and nonnegative")
+    shape = [1] * aperture.ndim
+    shape[axis] = quality.size
+    with np.errstate(over="ignore", invalid="ignore"):
+        _, native_sum, native_fold = _shares_and_fold(aperture, axis)
+        product = aperture * quality.reshape(shape)
+        shares, normalization, fold = _shares_and_fold(product, axis)
+    weights = shares * native_sum
+    return {
+        "weights": weights,
+        "normalization": np.squeeze(normalization, axis=axis),
+        "weight_sum": np.sum(weights, axis=axis),
+        "effective_fold": fold,
+        "native_sum": np.squeeze(native_sum, axis=axis),
+        "native_effective_fold": native_fold,
+    }

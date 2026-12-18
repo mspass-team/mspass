@@ -1,0 +1,552 @@
+"""Post-deconvolution quality control for P-aligned three-component RFs.
+
+The expected component order is [transverse, SV, longitudinal]. Time is in
+seconds relative to the direct P pick. Decisions use waveform checks near and
+before P and optional diagnostics from the deconvolution solver.
+"""
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from math import isfinite, sqrt
+from numbers import Real
+
+import numpy as np
+
+_VERSION = 1
+_DECISIONS = frozenset(("accept", "review", "reject"))
+_CAP_REASONS = frozenset(
+    ("max_iterations", "max_spikes", "group_sparse_max_iterations")
+)
+
+
+def _finite_real(value):
+    if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+@dataclass(frozen=True)
+class RFQualityConfig:
+    """Thresholds and time windows for receiver-function QC.
+
+    P search and energy windows are centered on zero. The absolute P peak
+    can lie within half a sample of the configured lag limit. The pre-event
+    RMS threshold uses SV divided by the absolute longitudinal P peak.
+    Setting the residual threshold to None disables its review flag.
+    """
+
+    p_search_s: float = 2.0
+    p_lag_max_s: float = 0.75
+    p_energy_halfwidth_s: float = 0.8
+    min_p_energy_fraction: float = 0.55
+    pre_event_window: tuple = (-8.0, -2.5)
+    max_pre_event_rms_over_p_peak: float = 1.0
+    max_residual_energy_fraction: float | None = 0.9
+    review_solver_nonconvergence: bool = True
+
+    def __post_init__(self):
+        for name in (
+            "p_search_s",
+            "p_lag_max_s",
+            "p_energy_halfwidth_s",
+            "min_p_energy_fraction",
+            "max_pre_event_rms_over_p_peak",
+            "max_residual_energy_fraction",
+        ):
+            value = getattr(self, name)
+            if name == "max_residual_energy_fraction" and value is None:
+                continue
+            if not _finite_real(value):
+                raise ValueError(f"{name} must be a finite real number")
+            object.__setattr__(self, name, float(value))
+
+        if not 0 < self.p_lag_max_s < self.p_search_s:
+            raise ValueError("require 0 < p_lag_max_s < p_search_s")
+        if not 0 < self.p_energy_halfwidth_s < self.p_search_s:
+            raise ValueError("require 0 < p_energy_halfwidth_s < p_search_s")
+        if not 0 <= self.min_p_energy_fraction <= 1:
+            raise ValueError("min_p_energy_fraction must lie in [0, 1]")
+        if self.max_pre_event_rms_over_p_peak <= 0:
+            raise ValueError("max_pre_event_rms_over_p_peak must be positive")
+        if (
+            self.max_residual_energy_fraction is not None
+            and self.max_residual_energy_fraction < 0
+        ):
+            raise ValueError("max_residual_energy_fraction must be nonnegative")
+        if not isinstance(self.review_solver_nonconvergence, bool):
+            raise ValueError("review_solver_nonconvergence must be boolean")
+
+        try:
+            start, end = self.pre_event_window
+        except (TypeError, ValueError) as exc:
+            raise ValueError("pre_event_window must contain two times") from exc
+        if not all(_finite_real(value) for value in (start, end)):
+            raise ValueError("pre_event_window times must be finite real numbers")
+        if not start < end <= -self.p_search_s:
+            raise ValueError("pre_event_window must precede the P search window")
+        object.__setattr__(self, "pre_event_window", (float(start), float(end)))
+
+
+_DEFAULT_CONFIG = RFQualityConfig()
+
+
+def _get_config(config):
+    if config is None:
+        return _DEFAULT_CONFIG
+    if not isinstance(config, RFQualityConfig):
+        raise TypeError("config must be an RFQualityConfig")
+    return config
+
+
+def _output(config):
+    configuration = asdict(config)
+    configuration["pre_event_window"] = list(config.pre_event_window)
+    return {
+        "version": _VERSION,
+        "decision": "reject",
+        "score": 0.0,
+        "reasons": [],
+        "metrics": {
+            "longitudinal_p_lag_s": None,
+            "longitudinal_p_peak_sign": None,
+            "longitudinal_p_dominance": None,
+            "longitudinal_p_energy_fraction": None,
+            "sv_negative_energy_fraction": None,
+            "sv_pre_event_rms_over_p_peak": None,
+            "residual_energy_fraction": None,
+            "solver_stop_reason": None,
+            "solver_converged": None,
+        },
+        "configuration": configuration,
+    }
+
+
+def _reject(result, reason):
+    result["reasons"].append(reason)
+    return result
+
+
+def _solver_diagnostics(solver_qc):
+    if not isinstance(solver_qc, Mapping):
+        return None, None, None, False
+    stop_reason = solver_qc.get(
+        "gid_stop_reason",
+        solver_qc.get("stop_reason", solver_qc.get("ns_gid_stop_reason")),
+    )
+    if not isinstance(stop_reason, str) or not stop_reason.strip():
+        stop_reason = None
+    converged = solver_qc.get(
+        "gid_converged", solver_qc.get("converged", solver_qc.get("ns_gid_converged"))
+    )
+    if isinstance(converged, str):
+        converged = {"true": True, "false": False}.get(converged.strip().lower())
+    elif isinstance(converged, (bool, np.bool_)):
+        converged = bool(converged)
+    else:
+        converged = None
+    residual_keys = (
+        "residual_energy_final_fraction",
+        "residual_energy_fraction",
+        "ns_gid_residual_energy_final_fraction",
+    )
+    for key in residual_keys:
+        if key not in solver_qc:
+            continue
+        value = solver_qc[key]
+        if isinstance(value, (str, Real)) and not isinstance(value, (bool, np.bool_)):
+            try:
+                residual = float(value)
+            except (ValueError, OverflowError):
+                pass
+            else:
+                if isfinite(residual) and residual >= 0.0:
+                    return stop_reason, converged, residual, False
+        return stop_reason, converged, None, True
+    return stop_reason, converged, None, False
+
+
+def _window_indices(times, lower, upper):
+    # Account for roundoff at endpoints while using the actual recorded grid.
+    tolerance = 16 * np.finfo(float).eps * max(1.0, abs(lower), abs(upper))
+    start = int(np.searchsorted(times, lower - tolerance))
+    end = int(np.searchsorted(times, upper + tolerance, side="right"))
+    return start, end
+
+
+def _clipped_peak(values, peak):
+    """Detect contiguous identical extremes within the direct-P search."""
+    middle = values[1:-1]
+    return bool(
+        np.any(
+            (np.abs(middle) == peak) & (middle == values[:-2]) & (middle == values[2:])
+        )
+    )
+
+
+def _abrupt_zero_edge(context, edge):
+    # Normalize locally before differencing so that components with different
+    # amplitudes can supply independent evidence and large values stay finite.
+    scale = np.max(np.abs(context), axis=1)
+    scaled = context / np.where(scale > 0, scale, 1.0)[:, None]
+    amplitude = np.abs(scaled[:, edge])
+    typical_step = np.median(np.abs(np.diff(scaled, axis=1)), axis=1)
+    return (amplitude >= 0.3) & (amplitude > 6 * typical_step)
+
+
+def _possible_zero_fill(values, dt):
+    """Find an internal all-component gap with sharp edges on both sides."""
+    all_zero = np.all(values == 0.0, axis=0)
+    if not np.any(all_zero):
+        return False
+    context_npts = max(3, round(0.5 / dt) + 1)
+    transitions = np.flatnonzero(all_zero[1:] != all_zero[:-1]) + 1
+    starts = transitions[all_zero[transitions]]
+    ends = transitions[~all_zero[transitions]]
+    if all_zero[0]:
+        ends = ends[1:]
+    for first, end in zip(starts, ends):
+        if (
+            (end - first) * dt < 1.0
+            or first < context_npts
+            or end + context_npts > values.shape[1]
+        ):
+            continue
+        left = _abrupt_zero_edge(values[:, first - context_npts : first], -1)
+        right = _abrupt_zero_edge(values[:, end : end + context_npts], 0)
+        if np.count_nonzero(left & right) >= 2:
+            return True
+    return False
+
+
+def _stability_output(max_distance):
+    if not _finite_real(max_distance) or not 0 <= max_distance <= 2:
+        raise ValueError("max_distance must be a finite number in [0, 2]")
+    return {
+        "decision": "review",
+        "distance": None,
+        "max_distance": float(max_distance),
+        "reason": None,
+    }
+
+
+def rf_stability(sv_a, sv_b, *, max_distance=1.0):
+    """Measure the relative distance between two SV estimates.
+
+    The caller must provide real, one-dimensional samples on the same time
+    grid with a common amplitude and polarity convention. For example, both
+    estimates can come from the same record and differ only in the noise
+    used for deconvolution. No time shift or amplitude adjustment is applied.
+    The metric divides the Euclidean difference by the root mean square of
+    the two Euclidean norms. It lies in [0, 2] and smaller is more repeatable.
+
+    Return a JSON-compatible dict containing decision ("pass" or "review"),
+    distance, max_distance, and reason. Invalid or zero replicates require
+    review and have no distance. A distance above max_distance requires review.
+    """
+    result = _stability_output(max_distance)
+    if any(
+        np.ma.isMaskedArray(x) and np.ma.getmaskarray(x).any() for x in (sv_a, sv_b)
+    ):
+        result["reason"] = "masked_replicate"
+        return result
+    try:
+        arrays = [np.asarray(x) for x in (sv_a, sv_b)]
+        if any(x.ndim != 1 or not x.size or x.dtype.kind not in "iuf" for x in arrays):
+            result["reason"] = "invalid_replicate_shape"
+            return result
+        with np.errstate(over="ignore", invalid="ignore"):
+            a, b = (x.astype(np.float64, copy=False) for x in arrays)
+    except (TypeError, ValueError, OverflowError):
+        result["reason"] = "invalid_replicate_shape"
+        return result
+    if a.size != b.size:
+        result["reason"] = "replicate_length_mismatch"
+        return result
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        result["reason"] = "nonfinite_replicate"
+        return result
+    amplitude_a = float(np.max(np.abs(a)))
+    amplitude_b = float(np.max(np.abs(b)))
+    if not (amplitude_a and amplitude_b):
+        result["reason"] = "zero_replicate"
+        return result
+
+    # A shared scale avoids overflow and preserves differences in gain.
+    scale = max(amplitude_a, amplitude_b)
+    a_scaled, b_scaled = a / scale, b / scale
+    delta = a_scaled - b_scaled
+    energy = (float(np.dot(a_scaled, a_scaled)) + float(np.dot(b_scaled, b_scaled))) / 2
+    distance = min(2.0, sqrt(float(np.dot(delta, delta)) / energy))
+    result["distance"] = distance
+    if distance > max_distance:
+        result["reason"] = "unstable_replicates"
+    else:
+        result["decision"] = "pass"
+    return result
+
+
+def _record_stability(result, replicates, max_distance, npts):
+    if replicates is None:
+        return
+    if isinstance(replicates, (tuple, list)) and len(replicates) == 2:
+        stability = rf_stability(*replicates, max_distance=max_distance)
+        if stability["distance"] is not None and len(replicates[0]) != npts:
+            stability.update(
+                decision="review", distance=None, reason="replicate_length_mismatch"
+            )
+    else:
+        stability = _stability_output(max_distance)
+        stability["reason"] = "invalid_replicate_shape"
+    result["stability"] = stability
+
+
+def score_rf(
+    data,
+    dt,
+    t0,
+    *,
+    solver_qc=None,
+    config=None,
+    replicates=None,
+    max_stability_distance=1.0,
+):
+    """Score a three-by-N real array on the P-relative grid (dt, t0).
+
+    Return a JSON-compatible dict with version, decision, score, reasons,
+    metrics, and configuration. Accept requires valid waveform data and no
+    failed checks. Review flags records with questionable waveform or solver
+    diagnostics. Reject identifies unusable records. The score summarizes
+    waveform checks on a 0 to 1 scale and is a diagnostic, with higher
+    values indicating better alignment, stronger concentration of the
+    longitudinal energy around P, and lower pre-event SV leakage.
+    Accepted records can have either longitudinal polarity.
+
+    Solver QC may be omitted. It contributes review flags and diagnostics
+    when available. Neither the score nor the waveform decision depends
+    on the amplitude of a particular crustal or mantle arrival. Supply
+    replicates=(sv_a, sv_b) to attach an additional full-record repeatability
+    check. Its review flag affects the decision without changing the score.
+    """
+    config = _get_config(config)
+    result = _output(config)
+    reasons = result["reasons"]
+    metrics = result["metrics"]
+    if np.ma.isMaskedArray(data) and np.ma.getmaskarray(data).any():
+        return _reject(result, "masked_waveform")
+    try:
+        values = np.asarray(data)
+        if values.dtype.kind not in "iuf" or values.ndim != 2 or values.shape[0] != 3:
+            return _reject(result, "invalid_shape")
+        with np.errstate(over="ignore", invalid="ignore"):
+            values = values.astype(np.float64, copy=False)
+    except (TypeError, ValueError, OverflowError):
+        return _reject(result, "invalid_shape")
+    if values.shape[1] == 0:
+        return _reject(result, "invalid_shape")
+    _record_stability(result, replicates, max_stability_distance, values.shape[1])
+    if not np.isfinite(values).all():
+        return _reject(result, "nonfinite_waveform")
+    if not (_finite_real(dt) and _finite_real(t0)):
+        return _reject(result, "invalid_time_axis")
+    dt, t0 = float(dt), float(t0)
+    if dt <= 0.0 or not isfinite(t0 + (values.shape[1] - 1) * dt):
+        return _reject(result, "invalid_time_axis")
+
+    pre_start, pre_end = config.pre_event_window
+    p_search = config.p_search_s
+    # Allow sample rounding at the outer edges of the required support.
+    if (
+        t0 > pre_start + 0.5 * dt
+        or t0 + (values.shape[1] - 1) * dt < p_search - 0.5 * dt
+    ):
+        return _reject(result, "insufficient_time_support")
+    times = t0 + dt * np.arange(values.shape[1])
+    pre_first, pre_last = _window_indices(times, pre_start, pre_end)
+    p_first, p_last = _window_indices(times, -p_search, p_search)
+    halfwidth = config.p_energy_halfwidth_s
+    core_first, core_last = _window_indices(times, -halfwidth, halfwidth)
+    if min(pre_last - pre_first, p_last - p_first, core_last - core_first) < 3:
+        return _reject(result, "insufficient_time_support")
+
+    sv = values[1]
+    longitudinal = values[2]
+    p_samples = longitudinal[p_first:p_last]
+    abs_p = np.abs(p_samples)
+    # For equal absolute peaks, prefer the sample nearest the reference pick.
+    peak = float(np.max(abs_p))
+    if not peak:
+        reason = "missing_p_peak" if np.any(longitudinal) else "zero_longitudinal"
+        return _reject(result, reason)
+    radial_scale = float(np.max(np.abs(sv)))
+    if not radial_scale:
+        return _reject(result, "zero_radial")
+    if np.all(longitudinal == longitudinal[0]):
+        reasons.append("flat_longitudinal")
+    if np.all(sv == sv[0]):
+        reasons.append("flat_radial")
+    candidate_indices = np.flatnonzero(abs_p == peak)
+    peak_index = (
+        p_first
+        + candidate_indices[np.argmin(np.abs(times[p_first + candidate_indices]))]
+    )
+    lag = float(times[peak_index])
+    core = longitudinal[core_first:core_last] / peak
+    scaled_p = p_samples / peak
+    concentration = min(1.0, float(np.dot(core, core) / np.dot(scaled_p, scaled_p)))
+    outside_core = max(
+        np.max(abs_p[: core_first - p_first], initial=0.0),
+        np.max(abs_p[core_last - p_first :], initial=0.0),
+    )
+    # The direct-P peak is shared by all components. Scaling the pre-event
+    # window first avoids underflow and ensures late radial energy does not
+    # dilute an early artifact.
+    pre_sv = sv[pre_first:pre_last]
+    pre_scale = float(np.max(np.abs(pre_sv)))
+    if pre_scale:
+        unit_pre = pre_sv / pre_scale
+        pre_rms = pre_scale * sqrt(float(np.dot(unit_pre, unit_pre)) / unit_pre.size)
+    else:
+        pre_rms = 0.0
+    leakage = pre_rms / peak
+    sv_scaled = sv / radial_scale
+    sv_negative = sv_scaled[: np.searchsorted(times, 0.0)]
+    negative_fraction = float(
+        np.dot(sv_negative, sv_negative) / np.dot(sv_scaled, sv_scaled)
+    )
+
+    stop_reason, converged, residual, invalid_residual = _solver_diagnostics(solver_qc)
+    metrics.update(
+        longitudinal_p_lag_s=lag,
+        longitudinal_p_peak_sign=1 if longitudinal[peak_index] > 0 else -1,
+        longitudinal_p_dominance=1.0 - float(outside_core) / peak,
+        longitudinal_p_energy_fraction=concentration,
+        sv_negative_energy_fraction=negative_fraction,
+        sv_pre_event_rms_over_p_peak=leakage if isfinite(leakage) else None,
+        residual_energy_fraction=residual,
+        solver_stop_reason=stop_reason,
+        solver_converged=converged,
+    )
+
+    lag_limit = config.p_lag_max_s + 0.5 * dt
+    if abs(lag) > lag_limit:
+        reasons.append("misaligned_p_peak")
+    if concentration < config.min_p_energy_fraction:
+        reasons.append("low_p_concentration")
+    if leakage > config.max_pre_event_rms_over_p_peak:
+        reasons.append("pre_event_sv_leakage")
+    if _clipped_peak(p_samples, peak):
+        reasons.append("clipped_p_peak")
+    if _possible_zero_fill(values, dt):
+        reasons.append("possible_zero_fill")
+    residual_limit = config.max_residual_energy_fraction
+    if residual_limit is not None:
+        if invalid_residual:
+            reasons.append("invalid_solver_residual")
+        elif residual is not None and residual > residual_limit:
+            reasons.append("high_solver_residual")
+    if config.review_solver_nonconvergence and (
+        converged is False or stop_reason in _CAP_REASONS
+    ):
+        reasons.append("solver_nonconvergence")
+    if "stability" in result and result["stability"]["reason"] is not None:
+        reasons.append(result["stability"]["reason"])
+
+    # Average three continuous waveform indicators on a common 0 to 1 scale.
+    # Optional solver metadata affects triage without changing the ranking.
+    alignment = 1.0 / (1.0 + abs(lag) / lag_limit)
+    leakage_term = 1.0 / (1.0 + leakage / config.max_pre_event_rms_over_p_peak)
+    result["score"] = (alignment + concentration + leakage_term) / 3.0
+    result["decision"] = "review" if reasons else "accept"
+    return result
+
+
+def _validate_solver_qc_key(solver_qc_key):
+    if solver_qc_key is not None and (
+        not isinstance(solver_qc_key, str) or not solver_qc_key
+    ):
+        raise ValueError("solver_qc_key must be a nonempty string or None")
+
+
+def rf_quality(
+    d,
+    *,
+    solver_qc_key="RFdecon_properties",
+    config=None,
+    replicates=None,
+    max_stability_distance=1.0,
+):
+    """Return the QC report for a Seismogram without modifying it.
+
+    The caller is responsible for supplying a [T, SV, L] receiver function
+    with zero referenced to P. MsPASS relative time is required. Use
+    solver_qc_key=None to skip optional solver metadata. Supply
+    replicates=(sv_a, sv_b) to include the repeatability check in score_rf.
+    """
+    from mspasspy.ccore.seismic import Seismogram
+
+    if not isinstance(d, Seismogram):
+        raise TypeError("d must be a Seismogram")
+    config = _get_config(config)
+    _validate_solver_qc_key(solver_qc_key)
+    if d.dead():
+        return _reject(_output(config), "dead_input")
+    if not d.time_is_relative():
+        return _reject(_output(config), "absolute_time")
+    if d.npts != np.asarray(d.data).shape[-1]:
+        return _reject(_output(config), "invalid_shape")
+    qc = None
+    if solver_qc_key is not None and d.is_defined(solver_qc_key):
+        qc = d[solver_qc_key]
+    return score_rf(
+        d.data,
+        d.dt,
+        d.t0,
+        solver_qc=qc,
+        config=config,
+        replicates=replicates,
+        max_stability_distance=max_stability_distance,
+    )
+
+
+def select_receiver_functions(
+    ensemble,
+    *,
+    include=("accept",),
+    output_key="RF_quality",
+    solver_qc_key="RFdecon_properties",
+    config=None,
+):
+    """Return a SeismogramEnsemble of independent, annotated member copies.
+
+    The input order, metadata and member live states are preserved for
+    selected members. Use include=("accept", "review", "reject") for a
+    complete annotated audit. The returned ensemble is live only if the
+    input ensemble was live and any retained member is live.
+    """
+    from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble
+    from mspasspy.ccore.utility import Metadata
+
+    if not isinstance(ensemble, SeismogramEnsemble):
+        raise TypeError("ensemble must be a SeismogramEnsemble")
+    if not isinstance(output_key, str) or not output_key:
+        raise ValueError("output_key must be a nonempty string")
+    config = _get_config(config)
+    _validate_solver_qc_key(solver_qc_key)
+    decisions = (
+        frozenset((include,)) if isinstance(include, str) else frozenset(include)
+    )
+    if not decisions <= _DECISIONS:
+        raise ValueError("include must contain accept, review, or reject")
+    result = SeismogramEnsemble(Metadata(ensemble), len(ensemble.member))
+    result.elog = ensemble.elog
+    for datum in ensemble.member:
+        report = rf_quality(datum, solver_qc_key=solver_qc_key, config=config)
+        if report["decision"] in decisions:
+            copy = Seismogram(datum)
+            copy[output_key] = report
+            result.member.append(copy)
+    result.live = ensemble.live and any(datum.live for datum in result.member)
+    return result
