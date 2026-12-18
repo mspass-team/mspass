@@ -64,6 +64,12 @@ public:
   \param noise_spectrum spectrum that covers DC and describes noise power.
   */
   void loadnoise(const mspass::seismic::PowerSpectrum &noise_spectrum);
+  /*! Load averaged rectangular periodograms using a wavelet-length aperture.
+   *  The spectrum is sampled on this operator's FFT grid. Returns the number
+   *  of segments averaged. The caller must set the FFT length before loading.
+   */
+  int load_wavelet_welch_noise(const std::vector<double> &noise_samples,
+                               int wavelet_samples);
   mspass::seismic::TimeSeries actual_output();
   /*! \brief Return the inverse filter impulse response.
 
@@ -88,6 +94,7 @@ private:
   bool noise_vector_loaded, noise_spectrum_loaded;
   bool processed;
   std::vector<double> noise;
+  std::vector<double> cached_noise_power;
   mspass::seismic::PowerSpectrum noise_spectrum;
   double max_gain_actual, noise_amplification, effective_bandwidth_fraction;
 };

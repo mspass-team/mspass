@@ -1334,10 +1334,21 @@ class RFdeconProcessor:
                 and not key.startswith("lag_weight")
             }
         if decon_type != "ns_gid":
+            # Frequency-domain group_sparse uses the same noise estimator.
+            shared_noise_qc = {
+                "ns_gid_noise_estimator_used",
+                "ns_gid_noise_segment_samples",
+                "ns_gid_noise_segment_count",
+            }
             qcmd = {
                 key: value
                 for key, value in qcmd.items()
                 if not key.startswith("ns_gid")
+                or (
+                    decon_type == "group_sparse"
+                    and key in shared_noise_qc
+                    and key in qcmeth_output
+                )
             }
         if self.__is_3c_engine:
             return dict(qcmd)
