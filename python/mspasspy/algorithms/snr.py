@@ -1361,9 +1361,6 @@ def broadband_snr_QC(
             )
     if data_to_process.time_is_UTC():
         data_to_process.ator(arrival_time)
-    # debug
-    # plt.plot(data_to_process.time_axis(),data_to_process.data)
-    # plt.show()
     [snrdata, elog] = FD_snr_estimator(
         data_to_process,
         noise_window=noise_window,
@@ -1393,15 +1390,12 @@ def broadband_snr_QC(
         )
         if kill_null_signals:
             data_object.kill()
-        return data_object
     snrdata["phase"] = phase_name
     snrdata["snr_arrival_time"] = arrival_time
     snrdata["snr_signal_window_start"] = arrival_time + signal_window.start
     snrdata["snr_signal_window_end"] = arrival_time + signal_window.end
     snrdata["snr_noise_window_start"] = arrival_time + noise_window.start
     snrdata["snr_noise_window_end"] = arrival_time + noise_window.end
-    # debug
-    # print_metadata(snrdata)
 
     # These cross-referencing keys may not always be defined when a phase
     # time is based on a pick so we add these cautiously
