@@ -2051,3 +2051,128 @@ def test_RFdeconProcessor_gid_dask_roundtrip_does_not_invalidate_state(tmp_path)
     assert dict(processor.processor.QCMetrics())["gid_processed"]
     actual_after = processor.processor.actual_output()
     assert np.allclose(np.asarray(actual_before.data), np.asarray(actual_after.data))
+
+
+_FRACTIONAL_WINDOWS = {
+    "signal_window": TimeWindow(-8.0, 20.0),
+    "noise_window": TimeWindow(-35.0, -5.0),
+}
+_FRACTIONAL_APPROACHES = [
+    ("TimeDomainGID", "TimeDomainGIDDecon.pf", TimeDomainGIDRFDecon),
+    ("FrequencyDomainGID", "FrequencyDomainGIDDecon.pf", FrequencyDomainGIDRFDecon),
+]
+_FRACTIONAL_WRAPPERS = [
+    (*row[:2], wrapper)
+    for row in _FRACTIONAL_APPROACHES
+    for wrapper in (row[2], RFdecon)
+]
+
+
+def _fractional_fixture(offset):
+    datum = _make_noise_stable_gid_fixture()
+    datum.set_t0(datum.t0 + offset)
+    source = ExtractComponent(WindowData(datum, -5.0, 20.0), 2)
+    assert datum.live and source.live
+    assert abs(source.t0 - (-5.0 + offset)) < 1e-10
+    return datum, source
+
+
+def _fractional_build(algorithm, pf, wrapper):
+    if wrapper is RFdecon:
+        processor = RFdeconProcessor(alg=algorithm, pf=pf)
+        return processor, processor.processor
+    engine = make_gid_engine(alg=algorithm, pf=pf)
+    return engine, engine
+
+
+def _fractional_decon(wrapper, data, engine, wavelet=None):
+    datum = Seismogram(data)
+    if wrapper is RFdecon:
+        return RFdecon(datum, engine=engine, wavelet=wavelet)
+    return wrapper(datum, engine, external_wavelet=wavelet, **_FRACTIONAL_WINDOWS)
+
+
+@pytest.mark.parametrize("algorithm,pf,wrapper", _FRACTIONAL_WRAPPERS)
+@pytest.mark.parametrize("offset", [-0.017, 0.017])
+def test_aligned_fractional_external_wavelet_matches_native(
+    algorithm, pf, wrapper, offset
+):
+    datum, source = _fractional_fixture(offset)
+    with _test_pfpath():
+        wrapped, _ = _fractional_build(algorithm, pf, wrapper)
+        native = make_gid_engine(alg=algorithm, pf=pf)
+        native.loadwavelet(source)
+        signal = (
+            wrapped._gid_signal_window()
+            if wrapper is RFdecon
+            else _FRACTIONAL_WINDOWS["signal_window"]
+        )
+        noise = (
+            wrapped.nwin if wrapper is RFdecon else _FRACTIONAL_WINDOWS["noise_window"]
+        )
+        assert native.load(Seismogram(datum), signal, noise) == 0
+        native.process()
+        reference = native.getresult()
+        result = _fractional_decon(wrapper, datum, wrapped, source)
+    assert reference.live and result.live, [
+        e.message for e in result.elog.get_error_log()
+    ]
+    np.testing.assert_array_equal(np.asarray(result.data), np.asarray(reference.data))
+    assert result.t0 == reference.t0
+    assert result.dt == reference.dt
+    assert result.npts == reference.npts
+    assert abs(result.t0 - round(result.t0 / result.dt) * result.dt) > 1e-3
+
+
+@pytest.mark.parametrize("algorithm,pf,wrapper", _FRACTIONAL_WRAPPERS)
+def test_rejected_fractional_external_wavelet_does_not_change_engine(
+    algorithm, pf, wrapper
+):
+    datum, source = _fractional_fixture(-0.017)
+    with _test_pfpath():
+        engine, native = _fractional_build(algorithm, pf, wrapper)
+        bad = []
+        off_grid = TimeSeries(source)
+        off_grid.set_t0(source.t0 + 0.25 * datum.dt)
+        bad.append((off_grid, "wavelet start"))
+        wrong_dt = TimeSeries(source)
+        wrong_dt.set_dt(source.dt * 2)
+        bad.append((wrong_dt, "dt does not match"))
+        bad_end = TimeSeries(source)
+        bad_end.set_dt(source.dt + 5e-7)
+        bad.append((bad_end, "wavelet endpoint"))
+        # The endpoint itself lands on the grid, one sample past the
+        # position implied by npts.  A close nominal dt alone is insufficient.
+        drift = TimeSeries(100_001)
+        drift.set_live()
+        drift.set_t0(source.t0)
+        drift.set_dt(source.dt * (1.0 + 1.0e-5))
+        drift.tref = source.tref
+        bad.append((drift, "endpoint does not match its sample count"))
+        too_far = TimeSeries(source)
+        too_far.set_t0(source.t0 + (2**31 + 10) * datum.dt)
+        bad.append((too_far, "signed-int grid limit"))
+        utc = TimeSeries(source)
+        utc.tref = TimeReferenceType.UTC
+        bad.append((utc, "TimeReferenceType"))
+
+        for invalid, match in bad:
+            rejected = _fractional_decon(wrapper, datum, engine, invalid)
+            assert rejected.dead()
+            assert any(match in e.message for e in rejected.elog.get_error_log())
+            assert not native.external_wavelet_is_loaded()
+            if wrapper is RFdecon:
+                assert not hasattr(engine, "wvector")
+
+        original = _fractional_decon(wrapper, datum, engine, source)
+        assert original.live
+        for invalid, match in bad:
+            rejected = _fractional_decon(wrapper, datum, engine, invalid)
+            assert rejected.dead()
+            assert any(match in e.message for e in rejected.elog.get_error_log())
+            assert native.external_wavelet_is_loaded()
+            again = _fractional_decon(wrapper, datum, engine)
+            assert again.live
+            np.testing.assert_array_equal(
+                np.asarray(again.data), np.asarray(original.data)
+            )
