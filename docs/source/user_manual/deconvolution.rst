@@ -1923,6 +1923,116 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Estimating a P source wavelet from an array
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The experimental ``estimate_array_wavelets`` function constructs an
+incident P wavelet for each receiver in one earthquake gather. It can
+supply external wavelets to NS-GID and group-sparse GID. For a single
+common inverse, ``CNRArrayDecon`` accepts a beam from the caller.
+``MCXcorStacking.align_and_stack`` supports alignment and robust stacking.
+Here the shared estimate excludes a group of receivers at a time and
+each receiver gets its own residual timing, signed amplitude and
+frequency-dependent mixture of local and shared waveforms.
+
+Correct instrument response, align on P and check the component convention
+before calling this function. For particle motion with appreciable
+inclination, an observed vertical trace can contain both P and SV.
+Where a free-surface transform is appropriate, use each station's
+backazimuth, incident slowness and near-surface velocities to obtain
+longitudinal L first. An aligned vertical trace is another possible input
+when it is a suitable proxy for the source. Use consistent units, sample
+rates, filtering and polarity conventions across the array. Keep the
+noise segment in the same component and units as the direct wavelet.
+
+Let the incident signal at receiver i be a signed, delayed and scaled
+version of a common pulse plus receiver-specific structure and noise.
+For each held group, the other stations supply a robust template. The
+algorithm starts from the most representative trace by absolute waveform
+correlation, then alternates between bounded sub-sample alignment, gain
+fitting and residual-based reweighting. The held receiver's early P
+window sets the lag and signed gain used to map the template back to
+that receiver's original grid. A positive lag means a later arrival.
+The sign is relative to the training beam, whose orientation can vary
+between folds. A reversal warrants a check of geometry and polarity.
+
+The blended output moves the local spectrum toward the template most
+where early alignment is reliable and the spectral difference can be
+explained by pre-event noise. A strong local difference relative to
+noise reduces that contribution. This is a noise model for estimating
+an incident wavelet. Shared depth phases and coherent noise can also
+enter the template. The lag bound should reflect the uncertainty after
+initial alignment. A wide search can align a different cycle.
+
+The example uses short synthetic direct P records. Keep all channels
+for a given station in the same fold and keep row order consistent.
+Supply actual first-sample times relative to the picks, including any
+fractional offset. The estimator does not shift the seismograms.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_wavelet import estimate_array_wavelets
+   from mspasspy.ccore.seismic import TimeReferenceType, TimeSeries
+
+   dt = 0.05
+   rng = np.random.default_rng(103)
+   n = 12
+   starts = -5.0 + rng.uniform(-0.02, 0.02, n)
+   time = starts[:, None] + dt * np.arange(501)
+   shift = rng.uniform(-0.25, 0.25, (n, 1))
+   pulse = (time - shift) / 0.45
+   direct = pulse * np.exp(-0.5 * pulse**2) + rng.normal(0, 0.03, time.shape)
+   noise = rng.normal(0, 0.03, (n, 2000))
+   groups = np.arange(n) % 3
+   estimate = estimate_array_wavelets(direct, noise, dt, starts, groups)
+   assert estimate["robust"].shape == direct.shape
+
+   def external_source(i):
+       samples = estimate["robust"][i]
+       source = TimeSeries(len(samples))
+       source.set_dt(dt)
+       source.set_t0(float(starts[i]))
+       source.tref = TimeReferenceType.Relative
+       source.set_live()
+       for j, value in enumerate(samples):
+           source.data[j] = float(value)
+       return source
+
+   assert external_source(0).t0 == starts[0]
+
+For a real gather, replace the synthetic inputs with the corresponding
+station windows. With the matching P-relative three-component record
+``seis``, use the returned ``TimeSeries`` as follows.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.RFdeconProcessor import RFdecon
+   from mspasspy.ccore.seismic import Seismogram
+
+   def receiver_function(seis, i, mode="ns_gid"):
+       return RFdecon(
+           Seismogram(seis), alg="FrequencyDomainGID",
+           deconvolution_type=mode, wavelet=external_source(i),
+       )
+
+Select ``mode="group_sparse"`` to use the alternative solver. Configure
+the GID sample interval and windows for the actual data. Inspect the
+returned object's live state and error log. The external wavelet and
+record must lie on the same physical sample grid. A requested analysis
+window can start between samples. The validator uses the nearest datum
+sample as the native analysis origin. A fractional mismatch between
+the external wavelet and that grid requires explicit resampling.
+
+Compare ``robust`` against ``local`` (preprocessed single station),
+``mean`` (normalized arithmetic stack) and ``shared`` (fitted template).
+Inspect ``fallback``, ``training_ess``, ``correlation`` and
+``shared_fraction``. A local fallback cannot count as a successful
+independent prediction. Check waveform stability with noise
+perturbations and compare migration on the same geometric support
+before changing production settings.
+
+
 Joint array deconvolution for a single event
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

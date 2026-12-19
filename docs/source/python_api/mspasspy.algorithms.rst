@@ -97,6 +97,13 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_array_wavelet
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_wavelet
+   :members: estimate_array_wavelets
+
+
 rf_array_weights
 ----------------
 
