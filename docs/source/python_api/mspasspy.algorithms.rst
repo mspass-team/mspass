@@ -116,6 +116,13 @@ rf_array_decon
    :members: RFArrayOperator, array_deconvolution, estimate_array_penalties
    :show-inheritance:
 
+rf_array_spectral
+-----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_spectral
+   :members: array_spectral_deconvolution, predict_array_waveforms, fit_array_prediction_weights
+
+
 rf_array_subspace
 -----------------
 

@@ -1942,7 +1942,7 @@ from before deconvolution, including the SV coda to be fitted. The method
 models that SV as convolution of the station's L source wavelet with its
 SV reflectivity.
 
-For either array inverse, inspect the direct L source window for a
+For the sparse and subspace inverses, inspect the direct L source window for a
 constant offset. As a preprocessing comparison, remove the mean of each
 station's L source window, SV window, and independent pre-P noise
 segment separately before fitting and calibrating on the comparably
@@ -2149,6 +2149,118 @@ tolerance, especially when weakly constrained coefficients affect a
 downstream image. Dense nonzero coefficients occur with this objective,
 so nonzero support describes the solution numerically. It does not
 identify the presence of a conversion.
+
+
+Array spectral deconvolution with station holdout
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use the experimental ``rf_array_spectral`` module to ask how much of a
+station's SV waveform can be predicted from the rest of the same event.
+The predictor needs the station's own direct L wavelet and modeled
+delays. It has no access to that station's SV or noise samples. A second
+step uses the station's actual SV to estimate its receiver function.
+
+Supply a single event on a uniform time grid in seconds, with rows
+aligned by station. ``lag0`` is the lag of the first SV sample relative
+to the source wavelet's zero sample. Account for fractional offsets
+between that sample and the measured P pick when mapping the RF back to
+the archive. Every column of ``comparison_times`` must represent the same
+conversion coordinate across stations. Use station-specific slowness
+and a consistent velocity model. Supply a dense delay grid over the
+usable lag interval, including any nuisance intervals needed at the
+ends. Samples outside a station's RF window contribute zero mass.
+Restrict interpretation to the common interior.
+
+For each station the solver removes the mean of the SV, direct L and
+pre-event SV windows separately and applies a Tukey taper with shape
+parameter 0.1. It divides the cross-spectrum by the source power plus
+a stabilizer. The stabilizer adds one percent of peak source power to
+pre-event noise power smoothed over approximately 0.04 Hz and scaled
+by the source-to-noise window length ratio. Equal-length SV and noise
+windows must have comparable gains. This model assumes stationary noise.
+
+The solver low-pass filters the individual RFs before transferring
+signed impulse mass to the modeled grid. Two templates predict each
+station from the remaining stations. One averages across the event.
+The other also weights by the supplied adjacency and falls back to the
+first at isolated stations. Both use inverse pre-event RF RMS in
+0.04–0.35 Hz, clipped to 0.25–4 times the training median, multiplied
+by optional positive ``quality_weights``. These can encode independent
+illumination information. Exclude any information from held-out SV
+when computing training weights.
+
+The following synthetic example builds out-of-fold predictions. The
+station graph and delay grid are illustrative. Set them from survey
+geometry before processing field data.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_spectral import (
+       array_spectral_deconvolution,
+       fit_array_prediction_weights,
+       predict_array_waveforms,
+   )
+
+   rng = np.random.default_rng(731)
+   n, m, dt, lag0, zero = 12, 801, 0.1, -5.0, 30
+   station = np.arange(n)
+   t = lag0 + dt * np.arange(m)
+   u = dt * (np.arange(101) - zero)
+   source = u * np.exp(-0.5 * (u / 0.7) ** 2)
+   wavelets = np.tile(source, (n, 1))
+   noise = rng.normal(0, 0.002, (n, m))
+   sv = rng.normal(0, 0.002, (n, m))
+   sv[:, 240:341] += 0.12 * wavelets
+   times = np.tile(t[::2], (n, 1))
+   edges = np.exp(-0.5 * ((station[:, None] - station) / 2) ** 2)
+   np.fill_diagonal(edges, 0.0)
+
+   event_prediction = np.empty_like(sv)
+   local_prediction = np.empty_like(sv)
+   for fold in range(3):
+       held = station % 3 == fold
+       train = ~held
+       pred = predict_array_waveforms(
+           sv[train], wavelets[train], noise[train], dt, zero, lag0,
+           times[train], wavelets[held], times[held], edges[held][:, train],
+       )
+       event_prediction[held] = pred["global_prediction"]
+       local_prediction[held] = pred["local_prediction"]
+
+   fit = fit_array_prediction_weights(
+       sv, event_prediction, local_prediction, sample_mask=(t >= 5) & (t <= 65)
+   )
+   result = array_spectral_deconvolution(
+       sv, wavelets, noise, dt, zero, lag0, times, edges,
+       global_weight=fit["global_weight"], local_weight=fit["local_weight"],
+   )
+   assert result["receiver_functions"].shape == sv.shape
+
+The fitted coefficients minimize the mean of each station's squared
+prediction error divided by its observed energy. They are nonnegative
+and sum to at most one. A zero forecast has relative squared error one.
+The fitted error is a calibration statistic. For a generalization test,
+set aside an outer group of stations before the entire example, fit on
+the remaining stations, and evaluate the frozen combination on that
+outer group. Keep all records from a station in the same fold. Apply
+any scoring filter identically to observations and both predictions.
+
+For each station, let :math:`P` be the Fourier transform of its
+combined template, :math:`Y` the SV spectrum, :math:`W` the centered
+source spectrum at the correct time origin and :math:`\lambda` the
+stabilizer. The updated spectrum is
+
+.. math::
+
+   H = \frac{\overline{W}Y + \lambda P}{|W|^2 + \lambda}.
+
+The returned RFs are unshaped. Inspect ``prior_gain`` for frequencies
+dominated by the prior. Use zero coefficients to reproduce the
+individual station solution. A coherent source artifact can transfer
+between stations, and a strong prior can suppress a local conversion.
+Test these risks using independent events, shuffled station geometry,
+signed injections and migration with identical spatial support.
 
 
 Implementation and compatibility notes
