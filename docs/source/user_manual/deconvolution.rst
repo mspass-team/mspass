@@ -1703,6 +1703,41 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Verify the instrument response before rotating
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A stored channel response or a nonunit ``calib`` value alone does not
+establish that a record has been deconvolved. Check the processing history
+of each input component before bundling. In particular,
+``ApplyCalibEngine.apply_calib`` scales samples by the inverse instrument
+sensitivity with a unit conversion. Frequency-dependent amplitude and
+phase can remain in those samples.
+
+For each original component, check the network, station, location and
+channel codes, sample rate, orientation and validity interval against
+the actual response payload as well as the database index. An epoch
+must cover the entire window being corrected. If location or sample rate
+disagrees, set the trace aside until the channel can be identified.
+Retain the three source channel IDs and response epochs when saving the
+processed seismogram. A single gain on the bundled record cannot describe
+three different instruments.
+
+When full response removal is needed, start from the original counts and
+apply each channel's response with consistent physical output units,
+tapering and a suitable frequency prefilter before rotating to geographic
+components. For samples already scaled by inverse sensitivity, account
+for that scaling exactly once. Applying the full inverse directly to
+gain-corrected samples can apply sensitivity twice. A response common to
+all three axes commutes with rotation, but equality of nominal gains
+alone does not establish equality of complex responses.
+
+For a paired comparison, fix the station set, time grid, detrending,
+taper, frequency prefilter, target units, rotation and RF solver settings.
+Apply the same prefilter to the gain-only reference. Record convergence
+and compare waveforms and RF coda separately. Reconstruct geographic
+components for migration with the inverse of the transform actually used
+to generate each RF.
+
 Checking direct P in two frequency bands
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
