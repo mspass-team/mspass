@@ -2511,6 +2511,30 @@ is :math:`(\sum_i w_i)^2 / \sum_i w_i^2` and falls when a small subset carries
 most of the weight. The diagnostics include the native sum and effective fold
 for comparison.
 
+Matching the output rays alone can leave a different set of stations
+inside each stack. To isolate weighting from station selection, apply
+the same Boolean acceptance mask to the native taper before normalizing
+either arm. For a station vector ``accepted`` in the same order as the
+last axis of ``native_aperture``, use
+
+.. code-block:: python
+
+   import numpy as np
+
+   factors = np.asarray(estimate["weights"])
+   keep = np.asarray(accepted, dtype=bool) & (factors > 0)
+   common = np.where(keep, native_aperture, 0.0)
+   control = combine_aperture_weights(common, np.ones_like(factors))
+   candidate = combine_aperture_weights(common, factors)
+
+Check the minimum station count in each masked aperture and use only
+rays supported by both stacks. The control retains the native taper on
+the common stations. Zeroing rejected quality factors alone preserves
+the original aperture sum whenever any positive product remains. It can
+therefore change the normalization relative to a stack formed from
+accepted stations alone. To measure the effect of restoring rejected
+stations, run a separate full-aperture comparison on the same rays.
+
 A common positive multiplier on all station factors for an event cancels
 during aperture normalization. To weight entire events, first form the
 individual normalized event images. At each image sample, average only

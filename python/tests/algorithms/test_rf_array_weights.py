@@ -354,6 +354,24 @@ def test_common_event_scale_cancels_in_aperture_weighting(event_scale):
     )
 
 
+def test_hard_gate_precedes_aperture_normalization_for_matched_stacks():
+    taper = np.array([[1.0, 6.0, 3.0], [0.0, 4.0, 0.0]])
+    accepted = np.array([True, False, True])
+    factors = np.array([3.0, 2.0, 1.0])
+    common = np.where(accepted, taper, 0.0)
+    control = combine_aperture_weights(common, np.ones_like(factors))
+    candidate = combine_aperture_weights(common, factors)
+    np.testing.assert_array_equal(control["weights"], common)
+    np.testing.assert_allclose(candidate["weights"], [[2, 0, 2], [0, 0, 0]])
+    np.testing.assert_allclose(candidate["weight_sum"], control["weight_sum"])
+    np.testing.assert_allclose(candidate["effective_fold"], [2, 0])
+
+    # The same nonzero stations can still carry different total weight.
+    full = combine_aperture_weights(taper, factors * accepted)
+    np.testing.assert_array_equal(full["weights"] > 0, candidate["weights"] > 0)
+    np.testing.assert_allclose(full["weight_sum"], [10, 0])
+
+
 def test_aperture_with_no_eligible_records_reports_zero_effective_fold():
     aperture = np.array([[3.0, 4.0], [0.0, 5.0], [0.0, 0.0]])
     weighted = combine_aperture_weights(aperture, np.array([2.0, 0.0]))
