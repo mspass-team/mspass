@@ -3175,6 +3175,45 @@ scaled and unscaled shared predictions against held observations in
 the specified interval, excluding unsupported fits consistently.
 The two-group calibration may transfer poorly to a four-group beam.
 
+For a prepared event gather, request the same diagnostic through
+``RFdecon_event``. The prediction interval is inside the configured source
+window. The source window supplies the samples for the source estimate.
+The prediction interval supplies the samples for evaluating the late
+forecast.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   solved = RFdecon_event(
+       ensemble,
+       method="group_sparse",
+       source="consensus",
+       min_p_snr=2.0,
+       wavelet_window=(-5.0, 20.0),
+       wavelet_options={"prediction_window": (10.0, 18.0)},
+   )
+   diagnostics = solved["diagnostics"]
+   if "wavelet" in diagnostics:
+       row_by_input = {
+           index: row for row, index in enumerate(diagnostics["prepared_indices"])
+       }
+       fit = diagnostics["wavelet"]
+       for rf, index in zip(solved["ensemble"].member, solved["indices"], strict=True):
+           row = row_by_input[index]
+           group = diagnostics["folds"][row]
+           scale = fit["prediction_scale"][row]
+           count = fit["prediction_count"][row]
+           print(rf["sta"], group, scale, count)
+
+The fold and prediction arrays follow the order in
+``diagnostics["prepared_indices"]``, which excludes stations rejected during
+preparation. The output ensemble follows ``solved["indices"]``, which also
+excludes stations whose solve failed. Both index arrays refer to the input
+ensemble. Use those indices to associate diagnostic rows with the surviving
+RFs. Station wavelets are evaluated on their native P-relative clocks,
+including fractional sample offsets.
+
 The diagnostic leaves all wavelet estimates unchanged. Applying a
 constant factor to the entire source would also rescale the direct P
 pulse. Check the effect of any waveform changes on RF amplitudes and

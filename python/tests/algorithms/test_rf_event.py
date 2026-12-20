@@ -242,6 +242,65 @@ def test_gid_excludes_incompatible_records_before_source_estimation(method, sour
         assert "full_source_lag_range_s" not in qc
 
 
+def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypatch):
+    dt = 0.05
+    members = []
+    for index in range(20):
+        t0 = -200.0 + 0.001 * index
+        samples = _trace(n=7001, dt=dt, t0=t0, seed=index)
+        clock = t0 + dt * np.arange(samples.shape[1])
+        samples[2] += 0.35 * np.exp(-0.5 * ((clock - 13.0) / 0.8) ** 2)
+        members.append(_member(samples, dt=dt, t0=t0, sta=f"C{index:02d}"))
+    members[1].kill()
+    event = _ensemble(members)
+    before = _snapshot(event)
+    passed_wavelets = {}
+
+    def solve(datum, *, engine, wavelet):
+        passed_wavelets[datum["sta"]] = (wavelet.t0, np.array(wavelet.data))
+        if datum["sta"] == "C03":
+            datum.kill()
+        return datum
+
+    monkeypatch.setattr(rf_event, "RFdecon", solve)
+    options = dict(min_p_snr=2.0, source="consensus")
+    result = rf_event.RFdecon_event(
+        event, wavelet_options={"prediction_window": (10.0, 18.0)}, **options
+    )
+    diagnostics = result["diagnostics"]
+    prepared = diagnostics["prepared_indices"]
+    kept = result["indices"]
+    np.testing.assert_array_equal(prepared, np.delete(np.arange(20), 1))
+    np.testing.assert_array_equal(kept, np.delete(np.arange(20), [1, 3]))
+    assert result["rejected"] == [
+        {"index": 1, "reason": "dead"},
+        {"index": 3, "reason": "dead_output"},
+    ]
+    rows = np.searchsorted(prepared, kept)
+    np.testing.assert_array_equal(prepared[rows], kept)
+    wavelet = diagnostics["wavelet"]
+    assert np.unique(diagnostics["folds"]).size == 5
+    assert np.all(wavelet["prediction_count"] > 0)
+    assert np.all(
+        (wavelet["prediction_scale"] > 0) & (wavelet["prediction_scale"] <= 1)
+    )
+    for group in np.unique(diagnostics["folds"]):
+        held = diagnostics["folds"] == group
+        for name in ("prediction_scale", "prediction_count"):
+            assert np.unique(wavelet[name][held]).size == 1
+    for row, index, member in zip(rows, kept, result["ensemble"].member, strict=True):
+        assert member["sta"] == f"C{index:02d}"
+        t0, samples = passed_wavelets[member["sta"]]
+        assert t0 == pytest.approx(-5.0 + 0.001 * index)
+        np.testing.assert_array_equal(samples, wavelet["consensus"][row])
+
+    without_prediction = rf_event.RFdecon_event(event, **options)
+    np.testing.assert_array_equal(
+        wavelet["consensus"], without_prediction["diagnostics"]["wavelet"]["consensus"]
+    )
+    _assert_unchanged(event, before)
+
+
 @pytest.mark.parametrize(
     ("qc", "expected"),
     [
