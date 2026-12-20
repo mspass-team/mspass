@@ -1660,6 +1660,17 @@ separately. Repeat with different incident pulse durations. An accurate
 longitudinal self response or agreement with a radial reference does
 not guarantee recovery on SV.
 
+For a nonlinear solver, pass ``one_sided=True`` to also measure the
+projection of each signed change relative to the unperturbed result.
+``positive_gain`` uses :math:`(R_+ - R_0)/a` and ``negative_gain`` uses
+:math:`(R_0 - R_-)/a`. Their mean is ``gain``. Both should be one for
+exact recovery. For example, gains of three and minus one also average
+to one, although the response to the negative injection has the wrong
+sign. Inspect both gains and the even waveform error. A small signed
+projection can hide energy orthogonal to the pulse, which can still
+contribute after migration. Propagate the signed responses and the
+reference pulse on identical paths before interpreting image gains.
+
 A longer injected pulse can carry more energy at the same coefficient.
 To check whether that changes recovery, construct both probes on the
 original sample grid. Include the taper, shifts and all injected arrivals

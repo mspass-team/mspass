@@ -854,6 +854,36 @@ def test_probe_signed_gain_shape_error_even_contamination_and_native_clock(
     assert swapped["relative_even"] == pytest.approx(result["relative_even"])
 
 
+@pytest.mark.parametrize("three_components", [False, True])
+def test_one_sided_probe_distinguishes_opposite_slopes(three_components):
+    h = np.array([0.0, 1.0, -2.0, 0.0])
+    # The central gain is one even though the negative injection reverses.
+    data = [_probe_trace(c * h, three_components) for c in (0.5, 0.875, 0.625)]
+    args = dict(amplitude=0.125, window=(_PROBE_T0, _PROBE_T0 + 3 * DT))
+    q = rf_probe_response(*data, _probe_trace(h), **args, one_sided=True)
+    assert q["gain"] == pytest.approx(1.0)
+    assert q["positive_gain"] == pytest.approx(3.0)
+    assert q["negative_gain"] == pytest.approx(-1.0)
+    assert q["relative_even"] == pytest.approx(2.0)
+    swapped = rf_probe_response(
+        data[0], data[2], data[1], _probe_trace(h), **args, one_sided=True
+    )
+    assert swapped["negative_gain"] == pytest.approx(-q["positive_gain"])
+    assert swapped["positive_gain"] == pytest.approx(-q["negative_gain"])
+    with pytest.raises(TypeError, match="boolean"):
+        rf_probe_response(*data, _probe_trace(h), **args, one_sided="False")
+
+
+def test_small_probe_slope_survives_large_opposite_side():
+    h = np.ones(4)
+    traces = [_probe_trace(c * h) for c in (0.0, 1.0, -1e20, 1.0)]
+    q = rf_probe_response(
+        *traces, amplitude=1.0, window=(_PROBE_T0, _PROBE_T0 + 3 * DT), one_sided=True
+    )
+    assert q["positive_gain"] == 1.0
+    assert q["negative_gain"] == 1e20
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.0e-200, 1.0e200])
 def test_probe_perfect_response_and_amplitude_units(scale):
     raw = scale * np.array([4.0, 1.0, -2.0, 3.0])

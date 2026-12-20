@@ -345,7 +345,9 @@ def _rf_window_arrays(traces, window):
     return [values[start:end] for values in arrays]
 
 
-def rf_probe_response(baseline, positive, negative, reference, *, amplitude, window):
+def rf_probe_response(
+    baseline, positive, negative, reference, *, amplitude, window, one_sided=False
+):
     """Measure recovery of a signed conversion probe on its existing P-time grid.
 
     Supply matched live Seismograms and use their SV component (index 1), or
@@ -360,10 +362,15 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
     response (positive + negative - 2 * baseline) / (2a), and the number of
     samples in the closed physical time window. Both window bounds must be
     inside the trace support, and the reference must be nonzero in the window.
+    Set one_sided=True to also return positive_gain and negative_gain,
+    the signed projections of (positive - baseline) / a and
+    (baseline - negative) / a. Both equal one for perfect recovery.
     Invalid inputs or nonfinite computations raise an exception.
     """
     from mspasspy.ccore.seismic import Seismogram, TimeSeries
 
+    if not isinstance(one_sided, (bool, np.bool_)):
+        raise TypeError("one_sided must be boolean")
     if not _finite_real(amplitude) or float(amplitude) <= 0:
         raise ValueError("amplitude must be a positive finite real number")
     amplitude = float(amplitude)
@@ -398,16 +405,30 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
             gain = np.dot(odd, h / ref_energy)
             relative_error = np.hypot.reduce((odd - h) / ref_norm)
             relative_even = np.hypot.reduce(even / ref_norm)
+            if one_sided:
+                # Form each difference directly. Subtracting two nearly
+                # equal odd/even projections can erase the smaller slope.
+                def slope(difference):
+                    scaled = (difference / amplitude) / reference_scale
+                    return float(2.0 * np.dot(scaled, h / ref_energy))
+
+                forward = slope(p_half - b_half)
+                backward = slope(b_half - m_half)
     except FloatingPointError as exc:
         raise ValueError("probe response computation overflowed") from exc
     if not all(isfinite(value) for value in (gain, relative_error, relative_even)):
         raise ValueError("probe response computation produced nonfinite metrics")
-    return {
+    result = {
         "gain": float(gain),
         "relative_error": float(relative_error),
         "relative_even": float(relative_even),
         "npts": len(h),
     }
+    if one_sided:
+        if not (isfinite(forward) and isfinite(backward)):
+            raise ValueError("one-sided gain is nonfinite")
+        result.update(positive_gain=forward, negative_gain=backward)
+    return result
 
 
 def rf_template_scores(observed, first, second, *, window):
