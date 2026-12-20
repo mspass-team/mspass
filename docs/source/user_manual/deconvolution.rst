@@ -2253,6 +2253,55 @@ on independent events and adjacent depth intervals. This optional
 diagnostic does not change station selection or the default stack.
 
 
+Calibrating depth-band repeatability
+""""""""""""""""""""""""""""""""""""
+
+Migrate isolated synthetic arrivals with the same geometry, grid and
+shaping used for observed RFs. Fix the target depth band and the two
+neighboring background bands before inspecting the images. Compare the
+same lateral nodes with adequate illumination in both split images and
+all three bands. Report the target and background scores without searching
+for a peak.
+
+A cosine calculated separately in each band can be large for matching
+sidelobes even when their amplitudes are small. A complementary check uses
+the signed cross-power between the split images in each band. Divide
+twice each cross-product by the total energy of both images across the
+three bands. Subtract the average of the background scores from the target
+score. Calculate this diagnostic on the signed fields and, separately,
+after subtracting the lateral mean at each depth. A planar synthetic
+conversion can have little lateral variation, so its score after lateral
+demeaning may be small even when its depth and amplitude are recovered.
+
+The arrays in this example contain only the fixed common support. The
+first axis identifies target, shallower background and deeper background.
+The second and third axes are the common lateral nodes and depth samples.
+A zero total energy leaves the score undefined.
+
+.. code-block:: python
+
+   import numpy as np
+
+   def split_cross_power(left, right):
+       energy = np.sum(left**2 + right**2)
+       if energy == 0:
+           return np.full(3, np.nan), np.nan
+       bands = 2 * np.sum(left * right, axis=(1, 2)) / energy
+       return bands, bands[0] - bands[1:].mean()
+
+   pulse = np.array([[1.0, -1.0], [2.0, -2.0]])
+   left = np.stack([pulse, 0.1 * pulse, 0.1 * pulse])
+   bands, contrast = split_cross_power(left, left)
+   np.testing.assert_allclose(bands, np.array([1.0, 0.01, 0.01]) / 1.02)
+   np.testing.assert_allclose(contrast, 0.99 / 1.02)
+   assert np.isnan(split_cross_power(left * 0, left * 0)[1])
+
+Use this supplemental diagnostic alongside the separate band scores and
+inspect pulse recovery at the prescribed depths. Validation still requires
+repeatable target structure relative to both background bands on independent
+observed events under comparable illumination.
+
+
 Checking whether the aperture resolves moveout
 """"""""""""""""""""""""""""""""""""""""""""""
 
