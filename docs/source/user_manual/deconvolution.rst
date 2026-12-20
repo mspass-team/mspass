@@ -1923,6 +1923,46 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Checking whether the aperture resolves moveout
+""""""""""""""""""""""""""""""""""""""""""""""
+
+A conversion with very little differential moveout can resemble a
+reverberation at constant delay from the direct P. Subtracting a common
+trace then removes energy from both. Use ``rf_moveout_resolution`` to
+assess this ambiguity before applying a common-trace subtraction.
+
+For one position, let each station see an identical pulse shifted by
+its modeled delay. After removing the weighted mean trace, the fraction
+of weighted pulse energy left is one minus the weighted average of the
+pulse autocorrelation over all station pairs. The calculation uses
+zero padding and approximates fractional lags by linear interpolation
+of the autocorrelation. Supply the actual RF shaping pulse and the
+station weights of each aperture you want to compare. Exclude a station
+by giving it zero weight. Pass finite differential times in seconds
+with the same station order as the columns of the weight matrix.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import rf_moveout_resolution
+
+   # Two stations and two trial positions. The first has no moveout.
+   delays = np.array([[40.0, 60.0], [40.0, 61.0]])
+   pulse = np.array([0.0, 1.0, 0.0])
+   apertures = np.array([[1.0, 1.0], [1.0, 0.0]])
+   fraction = rf_moveout_resolution(delays, pulse, 0.05, apertures)
+   np.testing.assert_allclose(fraction, [[0.0, 0.5], [0.0, 0.0]])
+
+The first aperture can distinguish the separated impulses at the second
+position. The single-station aperture loses the entire pulse at both
+positions. A wider pulse can change this result. Real receivers can
+differ in amplitude, waveform and path. This calculation predicts a
+geometric limitation under the common-pulse model. It does not measure
+the presence of a conversion, set an acceptance threshold, or change
+the RF weights. Dividing amplitudes by a small returned fraction can
+severely amplify noise.
+
+
 Estimating a P source wavelet from an array
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -499,3 +499,115 @@ def combine_aperture_weights(aperture_weights, quality_weights, *, axis=-1):
         "native_sum": np.squeeze(native_sum, axis=axis),
         "native_effective_fold": native_fold,
     }
+
+
+def rf_moveout_resolution(delays, shaping_wavelet, dt, aperture_weights):
+    """Return the dimensionless moveout resolution of a common pulse.
+
+    Parameters
+    ----------
+    delays : array_like
+        Physical relative delays in seconds, shaped (n_stations, n_positions).
+        Supply modeled differential delays, with the grid used in imaging.
+        Absolute pick epochs can lose precision in the delay differences.
+    shaping_wavelet : array_like
+        Finite real samples of the same pulse used to shape the receiver
+        functions. The samples must have nonzero energy.
+    dt : float
+        Positive sampling interval of the shaping wavelet, in seconds.
+    aperture_weights : array_like
+        Nonnegative weights shaped (n_apertures, n_stations). Each row is
+        normalized independently and must have some positive weight. Set
+        excluded station weights explicitly. No holdout mask is inferred.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape (n_apertures, n_positions). Each entry is the fraction of
+        weighted pulse energy remaining after subtracting the weighted common
+        trace. It is 1 minus the aperture-weighted mean of the normalized
+        wavelet autocorrelation at all station-pair delay differences.
+        Correlation is aperiodic. Linear interpolation approximates
+        correlation at fractional sample lags. Correlation vanishes outside
+        the zero-padded support.
+        Identical delays give zero. No resolution threshold is applied.
+    """
+    times = _array(delays, "delays")
+    signal = _array(shaping_wavelet, "shaping_wavelet")
+    weights = _array(aperture_weights, "aperture_weights")
+    if times.ndim != 2 or not times.size or not np.isfinite(times).all():
+        raise ValueError("delays must be a nonempty finite station-by-position matrix")
+    if signal.ndim != 1 or not signal.size or not np.isfinite(signal).all():
+        raise ValueError("shaping_wavelet must be a nonempty finite vector")
+    if not _finite_real(dt) or not 0 < dt <= np.finfo(float).max:
+        raise ValueError("dt must be finite and positive")
+    dt = float(dt)
+    if dt == 0:
+        raise ValueError("dt is too small for floating point")
+    if (
+        weights.ndim != 2
+        or not weights.size
+        or weights.shape[1] != times.shape[0]
+        or not np.isfinite(weights).all()
+        or np.any(weights < 0)
+    ):
+        raise ValueError(
+            "aperture_weights must be a finite nonnegative aperture-by-station matrix"
+        )
+    row_scale = weights.max(axis=1, keepdims=True)
+    if np.any(row_scale == 0):
+        raise ValueError("each aperture must have positive weight")
+    weights = weights / row_scale
+    weights /= weights.sum(axis=1, keepdims=True)
+    scale = np.max(np.abs(signal))
+    if scale == 0:
+        raise ValueError("shaping_wavelet must have nonzero energy")
+    signal = signal / scale
+    energy = np.dot(signal, signal)
+    count = len(signal)
+    correlation = np.correlate(signal, signal, mode="full")[count - 1 :]
+    deficit = np.r_[1.0 - correlation / energy, 1.0]
+    deficit[0] = 0
+    # The zero-padded squared difference avoids cancellation when the
+    # autocorrelation is very close to one.
+    for lag in np.flatnonzero(deficit[1:-1] < 1.0e-4) + 1:
+        difference = signal[lag:] - signal[:-lag]
+        deficit[lag] = (
+            np.dot(difference, difference)
+            + np.dot(signal[:lag], signal[:lag])
+            + np.dot(signal[-lag:], signal[-lag:])
+        ) / (2 * energy)
+    sample_lags = np.arange(count + 1)
+    stations = times.shape[0]
+    row_offsets = np.r_[0, np.cumsum(np.arange(stations - 1, 0, -1))]
+    result = np.zeros((len(weights), times.shape[1]))
+    max_float = np.finfo(float).max
+    # Bound both the aperture coefficients and the delay workspace without
+    # storing the upper triangle of receiver pairs.
+    pair_block = max(1, min(8192, 1_048_576 // len(weights)))
+    for pair_start in range(0, row_offsets[-1], pair_block):
+        pairs = np.arange(pair_start, min(pair_start + pair_block, row_offsets[-1]))
+        left = np.searchsorted(row_offsets, pairs, side="right") - 1
+        right = pairs - row_offsets[left] + left + 1
+        pair_weights = 2 * weights[:, left] * weights[:, right]
+        for start in range(0, times.shape[1], 32):
+            section = slice(start, start + 32)
+            first, second = times[left, section], times[right, section]
+            hi, lo = np.maximum(first, second), np.minimum(first, second)
+            # Use half units when a difference might exceed float range.
+            wide = (lo < 0) & (hi >= max_float + np.minimum(lo, 0.0))
+            distance = np.subtract(hi, lo, out=np.zeros_like(hi), where=~wide)
+            distance[wide] = hi[wide] * 0.5 - lo[wide] * 0.5
+            interval = np.where(wide, dt * 0.5, dt)
+            # Saturate outside pulse support before dividing by dt.
+            cutoff = np.full_like(interval, np.inf)
+            finite_cutoff = interval <= max_float / count
+            np.multiply(interval, count, out=cutoff, where=finite_cutoff)
+            lag = np.divide(
+                distance,
+                interval,
+                out=np.full_like(distance, count),
+                where=(distance < cutoff) & (interval > 0),
+            )
+            result[:, section] += pair_weights @ np.interp(lag, sample_lags, deficit)
+    return np.clip(result, 0.0, 1.0)
