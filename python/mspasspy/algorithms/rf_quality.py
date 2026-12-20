@@ -1,8 +1,9 @@
 """Post-deconvolution quality control for P-aligned three-component RFs.
 
-The expected component order is [transverse, SV, longitudinal]. Time is in
-seconds relative to the direct P pick. Decisions use waveform checks near and
-before P and optional diagnostics from the deconvolution solver.
+The three-component QC expects [transverse, SV, longitudinal]. The H–κ
+diagnostic accepts a radial TimeSeries or the radial component of TRZ.
+Time is in seconds relative to the direct P pick. Decisions use waveform
+checks near and before P and optional diagnostics from the solver.
 """
 
 from collections.abc import Mapping
@@ -399,6 +400,133 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
         "relative_even": float(relative_even),
         "npts": int(end - start),
     }
+
+
+def rf_hk_phase_scores(
+    radial,
+    ray_parameter_s_km,
+    thickness_km,
+    vp_vs,
+    *,
+    vp_km_s=6.3,
+    phase_weights=(0.7, 0.2, 0.1),
+    normalization_window=(-6.0, 45.0),
+):
+    """Sample the three modeled H–κ phases of one radial receiver function.
+
+    Supply a live P-relative radial TimeSeries or a live P-relative TRZ
+    Seismogram whose radial component is at index 1. Keep the radial polarity
+    consistent with a positive Ps, positive PpPs and negative PpSs + PsPs.
+    The model uses a single crustal layer, scalar ray parameter in s/km,
+    scalar P speed in km/s, and broadcastable thickness in km and Vp/Vs.
+
+    Each phase value is linearly interpolated at its modeled P-relative
+    lag and divided by the maximum absolute radial amplitude in the
+    inclusive normalization window. The output ``ps``, ``ppps`` and
+    ``ppss`` use signs +, + and − respectively. Their weighted sum is
+    ``score``, using the three supplied nonnegative weights directly.
+    The dict also contains the corresponding ``*_lag_s`` values and the
+    positive normalization amplitude ``scale``. All phase and score
+    values have the broadcast shape of the model parameters. The
+    normalization window and every phase lag must lie inside recorded
+    support. This diagnostic neither searches for arrival peaks nor
+    changes the input RF or its quality decision.
+    """
+    from mspasspy.ccore.seismic import Seismogram, TimeSeries
+
+    if not isinstance(radial, (TimeSeries, Seismogram)):
+        raise TypeError("radial must be a TimeSeries or TRZ Seismogram")
+    if radial.dead() or not radial.time_is_relative():
+        raise ValueError("radial must be live and P-relative")
+    if not (_finite_real(radial.dt) and radial.dt > 0 and _finite_real(radial.t0)):
+        raise ValueError("radial must have a finite clock and positive dt")
+    samples = np.asarray(radial.data)
+    if isinstance(radial, Seismogram):
+        if samples.shape != (3, radial.npts):
+            raise ValueError("invalid TRZ Seismogram shape")
+        samples = samples[1]
+    if (
+        samples.shape != (radial.npts,)
+        or radial.npts < 2
+        or not np.isfinite(samples).all()
+    ):
+        raise ValueError("radial must have at least two finite waveform samples")
+    with np.errstate(over="ignore", invalid="ignore"):
+        times = radial.t0 + radial.dt * np.arange(radial.npts)
+    if not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
+        raise ValueError("radial sample times must be finite and increasing")
+    if not (_finite_real(ray_parameter_s_km) and ray_parameter_s_km >= 0):
+        raise ValueError("ray_parameter_s_km must be finite and nonnegative")
+    if not (_finite_real(vp_km_s) and vp_km_s > 0):
+        raise ValueError("vp_km_s must be finite and positive")
+    p, vp = float(ray_parameter_s_km), float(vp_km_s)
+    if p >= 1.0 / vp:
+        raise ValueError("ray parameter must be below the critical P slowness")
+
+    def finite_array(values, name):
+        array = np.asanyarray(values)
+        if np.ma.is_masked(array) or array.dtype.kind not in "fiu":
+            raise ValueError(f"{name} must contain finite real numbers")
+        with np.errstate(over="ignore", invalid="ignore"):
+            array = np.asarray(array, dtype=float)
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must contain finite real numbers")
+        return array
+
+    h = finite_array(thickness_km, "thickness_km")
+    kappa = finite_array(vp_vs, "vp_vs")
+    if np.any(h <= 0) or np.any(kappa <= 1):
+        raise ValueError("require positive thickness_km and vp_vs greater than one")
+    try:
+        h, kappa = np.broadcast_arrays(h, kappa)
+    except ValueError as exc:
+        raise ValueError("thickness_km and vp_vs must be broadcastable") from exc
+    weights = finite_array(phase_weights, "phase_weights")
+    if weights.shape != (3,) or np.any(weights < 0) or not np.any(weights > 0):
+        raise ValueError(
+            "phase_weights must contain three nonnegative values with positive total"
+        )
+    window = finite_array(normalization_window, "normalization_window")
+    if window.shape != (2,) or not times[0] <= window[0] < window[1] <= times[-1]:
+        raise ValueError(
+            "normalization_window must be increasing and inside recorded support"
+        )
+    window_samples = samples[(times >= window[0]) & (times <= window[1])]
+    if not window_samples.size:
+        raise ValueError("normalization_window contains no recorded samples")
+    scale = float(np.max(np.abs(window_samples)))
+    if scale <= 0:
+        raise ValueError("radial amplitude in normalization_window must be nonzero")
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        qp = np.sqrt(1.0 - (p * vp) ** 2) / np.float64(vp)
+        qs = (kappa / vp) * np.sqrt(1.0 - (p * vp / kappa) ** 2)
+        lags = (h * (qs - qp), h * (qs + qp), 2.0 * (h * qs))
+    if any(
+        not np.isfinite(lag).all() or np.any(lag < times[0]) or np.any(lag > times[-1])
+        for lag in lags
+    ):
+        raise ValueError(
+            "modeled H–κ phase lags must be finite and inside recorded support"
+        )
+    with np.errstate(over="ignore", invalid="ignore"):
+        ps, ppps, ppss = (
+            sign * np.interp(lag, times, samples) / scale
+            for sign, lag in zip((1, 1, -1), lags, strict=True)
+        )
+        score = weights[0] * ps + weights[1] * ppps + weights[2] * ppss
+    if not all(np.isfinite(value).all() for value in (ps, ppps, ppss, score)):
+        raise ValueError("normalized H–κ phase scores must be finite")
+    return dict(
+        score=score,
+        ps=ps,
+        ppps=ppps,
+        ppss=ppss,
+        ps_lag_s=lags[0],
+        ppps_lag_s=lags[1],
+        ppss_lag_s=lags[2],
+        scale=scale,
+    )
 
 
 def _record_stability(result, replicates, max_distance, npts):

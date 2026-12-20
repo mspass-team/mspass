@@ -2337,6 +2337,49 @@ independent migrated images and nearby background windows under comparable
 coverage. An individual positive-lag pulse cannot establish a mantle
 conversion.
 
+Testing crustal phase predictions across events
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For a P-relative radial receiver function, ``rf_hk_phase_scores`` samples
+Ps, PpPs and the combined PpSs/PsPs arrival at the delays predicted by
+a flat crust. Supply an outward radial ``TimeSeries`` or a T/R/Z
+``Seismogram`` containing the radial RF on component 1. The sampler
+does not verify orientation metadata or rotate the data. An SV/L receiver
+function has a different polarization convention. Supply the horizontal
+P slowness at the receiver in seconds per kilometer. A travel-time
+prediction in seconds per degree or per radian requires conversion first.
+
+The following example assumes that ``training`` contains independent
+earthquakes recorded at one station. Each item pairs a radial RF with
+its own slowness. Keep a separate earthquake for validation.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_quality import rf_hk_phase_scores
+
+   h = np.arange(20.0, 61.0)[:, None]
+   kappa = np.arange(155, 206)[None, :] / 100.0
+   stack = np.mean(
+       [
+           rf_hk_phase_scores(rf, p, h, kappa, vp_km_s=6.3)["score"]
+           for rf, p in training
+       ],
+       axis=0,
+   )
+   i, j = np.unravel_index(np.argmax(stack), stack.shape)
+   prediction = rf_hk_phase_scores(
+       held_out_rf, held_out_p, h[i, 0], kappa[0, j], vp_km_s=6.3
+   )
+
+Use a common shaping wavelet and normalization window. Average repeated
+observations from the same earthquake family before combining families.
+Inspect the separate signed phase contributions and flag maxima on the
+search boundary. To test station specificity, rescore the held-out RF with
+models from nearby stations while keeping its own slowness fixed. Compare
+the differences by earthquake. Success on this test alone does not justify
+giving a trace more weight in mantle migration.
+
 Array weights for a single-event receiver-function gather
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

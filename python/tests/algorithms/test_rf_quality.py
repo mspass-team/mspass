@@ -10,6 +10,7 @@ import pytest
 from mspasspy.algorithms.RFdeconProcessor import RFdecon
 from mspasspy.algorithms.rf_quality import (
     RFQualityConfig,
+    rf_hk_phase_scores,
     rf_probe_response,
     rf_quality,
     rf_stability,
@@ -59,6 +60,99 @@ def make_seismogram(samples, station, tref=TimeReferenceType.Relative):
 def assert_serializable(result):
     json.dumps(result, allow_nan=False)
     assert 0.0 <= result["score"] <= 1.0
+
+
+def _radial_series(samples):
+    trace = TimeSeries(len(samples))
+    trace.set_t0(T0)
+    trace.set_dt(DT)
+    trace.tref = TimeReferenceType.Relative
+    np.asarray(trace.data)[:] = samples
+    trace.set_live()
+    return trace
+
+
+def test_hk_phase_scores_uses_signed_radial_and_physical_normalization():
+    radial = np.zeros_like(TIMES)
+    radial[np.searchsorted(TIMES, [0, 2, 6, 8, 65])] = [4, 2, 1, -3, 40]
+    seismogram = make_seismogram(np.stack([100 + radial, radial, -radial]), "TRZ")
+    for datum in (_radial_series(radial), seismogram):
+        before = np.array(datum.data, copy=True)
+        result = rf_hk_phase_scores(datum, 0.0, 10.0, 2.0, vp_km_s=5.0)
+        assert result == pytest.approx(
+            dict(
+                score=0.475,
+                ps=0.5,
+                ppps=0.25,
+                ppss=0.75,
+                ps_lag_s=2.0,
+                ppps_lag_s=6.0,
+                ppss_lag_s=8.0,
+                scale=4.0,
+            )
+        )
+        np.testing.assert_array_equal(datum.data, before)
+
+
+def test_hk_phase_scores_broadcasts_and_interpolates_with_nonzero_slowness():
+    samples = TIMES + 10.0
+    trace = _radial_series(samples)
+    h = np.array([[22.0], [42.0]])
+    kappa = np.array([1.7, 1.8, 1.9])
+    p, vp = 0.06, 6.3
+    result = rf_hk_phase_scores(trace, p, h, kappa, phase_weights=(2.0, 1.0, 0.5))
+    qp = np.sqrt(vp**-2 - p**2)
+    qs = np.sqrt((kappa / vp) ** 2 - p**2)
+    lags = (h * (qs - qp), h * (qs + qp), 2 * h * qs)
+    for label, lag, sign in zip(("ps", "ppps", "ppss"), lags, (1, 1, -1), strict=True):
+        np.testing.assert_allclose(result[label + "_lag_s"], lag)
+        np.testing.assert_allclose(result[label], sign * (lag + 10) / 55)
+    np.testing.assert_allclose(
+        result["score"], 2 * result["ps"] + result["ppps"] + 0.5 * result["ppss"]
+    )
+    assert result["scale"] == 55.0
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"ray_parameter_s_km": -0.01}, "nonnegative"),
+        ({"ray_parameter_s_km": 1 / 6.3}, "critical"),
+        ({"ray_parameter_s_km": np.nan}, "finite"),
+        ({"ray_parameter_s_km": False}, "finite"),
+        ({"vp_km_s": 0}, "positive"),
+        ({"thickness_km": [30.0, np.inf]}, "finite"),
+        ({"thickness_km": 0}, "positive"),
+        ({"vp_vs": 1}, "greater"),
+        ({"vp_vs": np.ma.array([1.8], mask=True)}, "finite"),
+        ({"thickness_km": [25, 30], "vp_vs": [1.6, 1.7, 1.8]}, "broadcast"),
+        ({"phase_weights": [1, -1, 1]}, "nonnegative"),
+        ({"phase_weights": [0, 0, 0]}, "positive total"),
+        ({"normalization_window": (-11, 45)}, "recorded support"),
+        ({"normalization_window": (-5.03, -5.02)}, "no recorded samples"),
+        ({"thickness_km": 250}, "phase lags"),
+    ],
+)
+def test_hk_phase_scores_rejects_invalid_models_and_windows(kwargs, reason):
+    model = dict(ray_parameter_s_km=0.06, thickness_km=40, vp_vs=1.8)
+    with pytest.raises(ValueError, match=reason):
+        rf_hk_phase_scores(_radial_series(TIMES + 10), **(model | kwargs))
+
+
+def test_hk_phase_scores_rejects_dead_absolute_and_unusable_waveforms():
+    timeseries = _radial_series(np.zeros_like(TIMES))
+    with pytest.raises(ValueError, match="nonzero"):
+        rf_hk_phase_scores(timeseries, 0.0, 30, 1.8)
+    np.asarray(timeseries.data)[0] = np.nan
+    with pytest.raises(ValueError, match="finite waveform samples"):
+        rf_hk_phase_scores(timeseries, 0.0, 30, 1.8)
+    timeseries.tref = TimeReferenceType.UTC
+    with pytest.raises(ValueError, match="P-relative"):
+        rf_hk_phase_scores(timeseries, 0.0, 30, 1.8)
+    timeseries.tref = TimeReferenceType.Relative
+    timeseries.kill()
+    with pytest.raises(ValueError, match="live"):
+        rf_hk_phase_scores(timeseries, 0.0, 30, 1.8)
 
 
 def test_clean_rf_matches_archive_and_seismogram_paths():
