@@ -1565,6 +1565,21 @@ separately. Repeat with different incident pulse durations. An accurate
 longitudinal self response or agreement with a radial reference does
 not guarantee recovery on SV.
 
+A longer injected pulse can carry more energy at the same coefficient.
+To check whether that changes recovery, construct both probes on the
+original sample grid. Include the taper, shifts and all injected arrivals
+before taking their norms over the actual analysis samples. For nonzero
+short and long probes :math:`s` and :math:`l`, repeat the long injection
+with coefficients :math:`\pm a c`, where
+:math:`c=\|s\|_2/\|l\|_2`. Keep the deconvolution source fixed.
+Pass the positive magnitude ``a * c`` as ``amplitude`` to
+``rf_probe_response`` for that pair. Compare its gain to the original
+long-probe gain to check amplitude dependence. Multiply that gain by
+``c`` to compare the recovered projection with the short probe at equal
+input energy. Also compare energy in the shaping passband. Matching total
+energy leaves the spectra and the relative timing of the arrivals free
+to differ.
+
 For a time-limited source, the last sample needed to observe a full
 replica is its end time plus the conversion lag. A source ending at
 25 s and a conversion at 34 s therefore require data through 59 s.
@@ -2495,6 +2510,14 @@ sum, and fold are zero. Check for such bins before migration. Effective fold
 is :math:`(\sum_i w_i)^2 / \sum_i w_i^2` and falls when a small subset carries
 most of the weight. The diagnostics include the native sum and effective fold
 for comparison.
+
+A common positive multiplier on all station factors for an event cancels
+during aperture normalization. To weight entire events, first form the
+individual normalized event images. At each image sample, average only
+the events that illuminate it, dividing by the sum of their event weights.
+Mark samples with zero total weight as unsupported. Recompute this sum
+after each event deletion or split. Compare effective fold at both the
+station and event levels.
 
 Recheck spatial and directional coverage, station leverage, and effective
 fold along with the image. A change in weights can concentrate estimated

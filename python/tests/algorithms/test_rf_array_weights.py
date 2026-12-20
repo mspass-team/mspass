@@ -325,6 +325,35 @@ def test_aperture_preserves_bin_mass_and_fold_along_the_selected_axis():
     np.testing.assert_allclose(weighted["weight_sum"], expected.sum(axis=0))
 
 
+@pytest.mark.parametrize("event_scale", [0.07, 19.0])
+def test_common_event_scale_cancels_in_aperture_weighting(event_scale):
+    aperture = np.array(
+        [
+            [1.0, 2.0, 0.0, 3.0],
+            [0.0, 2.0, 5.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 4.0],
+        ]
+    )
+    quality = np.array([0.2, 0.5, 4.0, 0.0])
+    reference = combine_aperture_weights(aperture, quality)
+    scaled = combine_aperture_weights(aperture, quality * event_scale)
+    for key in (
+        "weights",
+        "weight_sum",
+        "effective_fold",
+        "native_sum",
+        "native_effective_fold",
+    ):
+        np.testing.assert_allclose(scaled[key], reference[key], rtol=1e-14, atol=0)
+    np.testing.assert_allclose(
+        scaled["normalization"],
+        event_scale * reference["normalization"],
+        rtol=1e-14,
+        atol=0,
+    )
+
+
 def test_aperture_with_no_eligible_records_reports_zero_effective_fold():
     aperture = np.array([[3.0, 4.0], [0.0, 5.0], [0.0, 0.0]])
     weighted = combine_aperture_weights(aperture, np.array([2.0, 0.0]))
