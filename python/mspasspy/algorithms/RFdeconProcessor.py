@@ -1280,16 +1280,23 @@ class RFdeconProcessor:
 
     def inverse_filter(self):
         """
-        This method returns the actual inverse filter that if convolved with
-        the original data will produce the RF estimate.  Note the filter is
-        meaningful only if the source wavelet is minimum phase.  A standard
-        theorem from time series analysis shows that the inverse of mixed
-        phase wavelet is usually unstable and a maximum phase wavelet is always
-        unstable.   Fourier-based methods can still compute a stable solution
-        even with a mixed phase wavelet because of the implied circular
-        convolution.
+        Return the inverse-wavelet diagnostic from the underlying processor.
 
-        The result is returned as  TimeSeries object.
+        For a frequency-domain three-component GID engine using ``ns_gid`` or
+        ``group_sparse``, this is the time-domain kernel of the configured
+        NoiseStableDecon leaf inverse operator. It is computed without the
+        output shaping wavelet and is returned in FFT/circular order, with zero
+        lag at sample index 0. This inverse kernel is not peak-normalized. It
+        is not the sparse spike series, the actual output kernel obtained by
+        applying the inverse to the source wavelet, or the final receiver
+        function.
+
+        In ``group_sparse`` mode, the same leaf inverse operator is used before
+        the group-sparse solve. The final receiver function is formed from the
+        sparse output convolved with the configured shaping wavelet.
+
+        These frequency-domain GID modes return a ``CoreTimeSeries``. Other
+        processor types delegate to their own ``inverse_wavelet`` method.
         """
 
         if self.__is_3c_engine:

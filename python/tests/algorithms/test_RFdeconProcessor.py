@@ -2176,3 +2176,36 @@ def test_rejected_fractional_external_wavelet_does_not_change_engine(
             np.testing.assert_array_equal(
                 np.asarray(again.data), np.asarray(original.data)
             )
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_frequency_gid_raw_inverse_recovers_resolution_kernel(mode):
+    data = _make_noise_stable_gid_fixture()
+    with _test_pfpath():
+        processor = RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            pf=_gid_default_pf("FrequencyDomainGID"),
+            gid_mode=mode,
+        )
+        result = processor.apply_3c(Seismogram(data))
+    assert result.live
+    qc = dict(processor.processor.QCMetrics())
+    inverse = processor.inverse_filter()
+    actual = processor.actual_output()
+    assert inverse.npts == actual.npts == qc["gid_inverse_operator_nfft"]
+    assert inverse.t0 == 0.0
+
+    # Rebuild this fixture's local L source on the padded analysis grid.
+    start = data.sample_number(qc["gid_wavelet_t0"])
+    offset = round((qc["gid_wavelet_t0"] - qc["gid_analysis_t0"]) / data.dt)
+    count = qc["gid_wavelet_samples"]
+    assert 0 <= offset <= qc["gid_analysis_samples"] - count
+    source = np.zeros(inverse.npts)
+    source[offset : offset + count] = np.asarray(data.data)[2, start : start + count]
+    raw = np.fft.irfft(np.fft.rfft(source) * np.fft.rfft(inverse.data))
+    assert abs(raw[0]) == pytest.approx(qc["gid_leaf_raw_zero_lag_gain"])
+    assert abs(raw[0]) * qc["gid_inverse_domain_amplitude_scale"] == pytest.approx(1.0)
+    zero = actual.sample_number(0.0)
+    assert zero == inverse.npts // 2
+    centered = np.roll(raw, zero) / np.linalg.norm(raw)
+    np.testing.assert_allclose(centered, actual.data, rtol=1e-10, atol=1e-12)

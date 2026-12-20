@@ -93,9 +93,13 @@ Essential terms
     or ``resolution_kernel``.
 
 ``inverse_wavelet``
-    A diagnostic representation of the inverse filter itself.  It can be longer
-    than the returned receiver-function lag window because FFT-based operators
-    work on padded arrays internally.
+    A processor-specific diagnostic representation of the inverse filter.  For
+    the frequency-domain ``ns_gid`` and ``group_sparse`` modes, this is the
+    time-domain NoiseStableDecon inverse kernel with no output shaping applied.
+    It is unnormalized and returned in FFT/circular order, with zero lag at
+    sample index 0.  It is distinct from the source-wavelet resolution kernel
+    and from the final receiver function.  Other processor types have their
+    own ``inverse_wavelet`` behavior.
 
 ``sparse support``
     The lag samples retained as nonzero arrivals in the sparse impulse
@@ -200,6 +204,39 @@ group-lasso penalty or its default threshold.  QC records
 ``group_sparse_refit_relative_ridge_beta``, pre/post residual L2, pre/post
 maximum amplitudes, and whether the guard or a pre-debias fallback was used.
 The fallback is used only for a nonfinite or residual-increasing refit.
+
+Inspecting frequency-domain GID inverse diagnostics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For frequency-domain ``ns_gid`` and ``group_sparse``,
+``RFdeconProcessor.inverse_filter()`` returns the configured
+NoiseStableDecon leaf inverse kernel in its time-domain FFT/circular order.
+The kernel has zero lag at sample index 0 and retains its inverse-domain
+amplitude. It contains no output shaping. The engine derives this kernel from
+the selected source wavelet and noise regularization. GID applies the shared
+leaf inverse to the three input components before selecting sparse lag groups.
+The kernel alone is therefore not the L/L trace and does not represent the
+full receiver function.
+
+The two related engine diagnostics have different scaling and time layouts.
+``actual_output()`` applies the inverse to the selected source wavelet,
+centers zero lag at the middle sample, and scales the response to unit
+L2 norm. The
+configured ``output_shaping_wavelet()`` is the wavelet convolved with sparse
+lag groups to form the final receiver function. In ``group_sparse`` mode, the
+group solver uses the same leaf inverse, then estimates the grouped sparse
+response. Before sparse fitting, GID scales the inverse-filtered data by the reciprocal
+of the absolute raw zero-lag source response. The QC fields
+``gid_leaf_raw_zero_lag_gain`` and ``gid_inverse_domain_amplitude_scale``
+record these two quantities. This scaling is separate from the unit L2
+normalization of the returned resolution kernel.
+
+With ``return_wavelet=True``, ``FrequencyDomainGIDRFDecon`` returns the
+receiver function, ``actual_output()``, and the configured output shaping
+wavelet. The Python convenience return does not include the sparse impulse
+response. The bound C++ engine exposes ``sparse_output()`` for low-level
+diagnostics after processing. Other processor types have their own
+``inverse_filter()`` behavior.
 
 The lower-level C++ engines do the numerical work.  They are useful for tests,
 diagnostics, and specialized processing tools, but they expect the caller to
