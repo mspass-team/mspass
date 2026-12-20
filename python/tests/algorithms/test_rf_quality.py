@@ -13,6 +13,7 @@ from mspasspy.algorithms.rf_quality import (
     rf_hk_phase_scores,
     rf_hk_station_stack,
     rf_probe_response,
+    rf_perturbation_symmetry,
     rf_quality,
     rf_stability,
     rf_template_scores,
@@ -801,6 +802,50 @@ def _probe_trace(values, three_components=False):
         np.asarray(trace.data)[:] = values
     trace.t0 = _PROBE_T0
     return trace
+
+
+@pytest.mark.parametrize("three_components", [False, True])
+@pytest.mark.parametrize("scale", [1e-200, 1.0, 1e200])
+def test_perturbation_symmetry_uses_baseline_and_closed_sv_window(
+    three_components, scale
+):
+    b = np.array([5.0, 1.0, 2.0, 3.0])
+    odd = np.array([9.0, 3.0, -3.0, 0.0])
+    even = np.array([0.0, 4.0, 4.0, 8.0])
+    traces = [
+        _probe_trace(scale * x, three_components)
+        for x in (b, b + odd + even, b - odd + even)
+    ]
+    w = (_PROBE_T0 + DT, _PROBE_T0 + 2 * DT)
+    result = rf_perturbation_symmetry(*traces, window=w)
+    assert result["npts"] == 2
+    assert result["odd_rms"] / scale == pytest.approx(3.0)
+    assert result["even_rms"] / scale == pytest.approx(4.0)
+    assert result["even_fraction"] == pytest.approx(16 / 25)
+    swap = rf_perturbation_symmetry(traces[0], traces[2], traces[1], window=w)
+    assert swap == pytest.approx(result)
+    json.dumps(result, allow_nan=False)
+
+
+def test_perturbation_symmetry_handles_silent_and_invalid_probes():
+    a = _probe_trace(np.ones(4))
+    w = (_PROBE_T0, _PROBE_T0 + 3 * DT)
+    silent = rf_perturbation_symmetry(a, a, a, window=w)
+    assert silent["even_fraction"] is None
+    assert silent["odd_rms"] == silent["even_rms"] == 0
+    b = _probe_trace(np.zeros(4))
+    assert rf_perturbation_symmetry(a, b, b, window=w)["even_fraction"] == 1
+    c = _probe_trace(2 * np.ones(4))
+    assert rf_perturbation_symmetry(a, b, c, window=w)["even_fraction"] == 0
+    with pytest.raises(TypeError, match="three"):
+        rf_perturbation_symmetry(a, b, _probe_trace(np.zeros(4), True), window=w)
+    c.t0 += DT
+    with pytest.raises(ValueError, match="identical"):
+        rf_perturbation_symmetry(a, b, c, window=w)
+    c.t0 = a.t0
+    c.kill()
+    with pytest.raises(ValueError, match="live"):
+        rf_perturbation_symmetry(a, b, c, window=w)
 
 
 @pytest.mark.parametrize("three_components", [False, True])

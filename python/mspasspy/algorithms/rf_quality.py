@@ -345,6 +345,52 @@ def _rf_window_arrays(traces, window):
     return [values[start:end] for values in arrays]
 
 
+def rf_perturbation_symmetry(baseline, positive, negative, *, window):
+    """Measure odd and even RF responses to an equal and opposite perturbation.
+
+    Pass three live P-relative SV TimeSeries or three SH/SV/L Seismograms
+    with identical clocks. Supply the baseline and two new RF solutions
+    after adding and subtracting the same input perturbation. The closed
+    window is in seconds. Only the SV output enters the calculation.
+
+    Return RMS amplitudes in RF units, the fraction of perturbation energy
+    in the even response, and the sample count. A zero response has an
+    undefined fraction (None). A purely odd response can be large or have
+    the wrong sign. This diagnostic makes no acceptance decision.
+    """
+    from mspasspy.ccore.seismic import Seismogram, TimeSeries
+
+    traces = (baseline, positive, negative)
+    if not any(
+        all(isinstance(x, cls) for x in traces) for cls in (Seismogram, TimeSeries)
+    ):
+        raise TypeError("supply three Seismograms or three TimeSeries")
+    b, p, m = _rf_window_arrays(traces, window)
+    # Half differences keep opposite signs near the floating-point limit
+    # representable. The even response averages the two signed departures.
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            odd = p * 0.5 - m * 0.5
+            even = (p * 0.5 - b * 0.5) + (m * 0.5 - b * 0.5)
+            root_n = sqrt(len(b))
+            odd_rms = float(np.hypot.reduce(odd / root_n))
+            even_rms = float(np.hypot.reduce(even / root_n))
+    except FloatingPointError as exc:
+        raise ValueError("perturbation amplitudes exceed floating point range") from exc
+    scale = max(odd_rms, even_rms)
+    fraction = None
+    if scale > 0:
+        a = (odd_rms / scale) ** 2
+        c = (even_rms / scale) ** 2
+        fraction = c / (a + c)
+    return {
+        "odd_rms": odd_rms,
+        "even_rms": even_rms,
+        "even_fraction": fraction,
+        "npts": len(b),
+    }
+
+
 def rf_probe_response(
     baseline, positive, negative, reference, *, amplitude, window, one_sided=False
 ):

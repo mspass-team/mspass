@@ -1671,6 +1671,35 @@ projection can hide energy orthogonal to the pulse, which can still
 contribute after migration. Propagate the signed responses and the
 reference pulse on identical paths before interpreting image gains.
 
+To test sensitivity without choosing a conversion time, replay the
+same measured pre-P noise segment with opposite signs in a broad
+post-P interval. Taper the edges. Keep the original pre-P noise
+estimate, source, component rotation, solver settings and sample
+clock fixed. Repeat the full solve separately for each sign, including
+spike selection. Reusing the original spike locations can force a
+linear response and hide instability in sparse support selection.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_perturbation_symmetry
+
+   check = rf_perturbation_symmetry(
+       original_rf, plus_noise_rf, minus_noise_rf, window=(10.0, 180.0)
+   )
+
+Use three live SV TimeSeries or three SH/SV/L Seismograms on one
+P-relative grid. Set the window to match the perturbation and recorded
+support. The odd response is half the difference of the perturbed RFs.
+The even response is their average minus the baseline. The function
+returns their RMS amplitudes and the fraction of total perturbation
+energy in the even response. If neither perturbation changes the
+output, the fraction is undefined and returned as ``None``.
+
+A linear solver gives a zero even response even when its output is
+very noisy. Check both RMS values. A single noise realization cannot
+calibrate a rejection threshold or guarantee better imaging. Test
+injected amplitude recovery separately on unseen earthquakes.
+
 A longer injected pulse can carry more energy at the same coefficient.
 To check whether that changes recovery, construct both probes on the
 original sample grid. Include the taper, shifts and all injected arrivals
