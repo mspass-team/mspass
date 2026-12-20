@@ -1565,6 +1565,22 @@ separately. Repeat with different incident pulse durations. An accurate
 longitudinal self response or agreement with a radial reference does
 not guarantee recovery on SV.
 
+For a time-limited source, the last sample needed to observe a full
+replica is its end time plus the conversion lag. A source ending at
+25 s and a conversion at 34 s therefore require data through 59 s.
+An isolated coefficient may still fit inside a shorter analysis window
+because the frequency-domain solver uses an effective inverse-filtered
+wavelet. Its support check cannot establish that the entire physical
+replica was recorded.
+
+Hold the source, noise window, output lag grid and pre-existing data
+fixed when testing a longer analysis window. Shift the source into the
+full available record before cutting either window. Extending a clipped
+probe with zeros can force a compensating spike where its missing echo
+would have arrived. Compare the two responses on common lags. Check
+``gid_analysis_samples`` and the actual last input sample because rounding
+a requested end time can include one extra sample.
+
 Finally compare unperturbed images across disjoint source families and
 adjacent background bands. Better pulse recovery alone cannot establish
 an improvement in the observed image.

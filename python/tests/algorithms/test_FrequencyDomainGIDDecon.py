@@ -300,6 +300,109 @@ def test_FrequencyDomainGIDDecon_group_sparse_boundary_support(tmp_path):
     )
 
 
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_FrequencyDomainGIDDecon_long_source_with_newly_observed_tail(tmp_path, mode):
+    """A longer analysis window distinguishes a source replica from a conversion."""
+    dt, start, output_end = 0.05, -40.0, 70.0
+    short_end, conversion_lag, echo_delay = 42.0, 34.0, 21.0
+    coefficient, echo_scale = -0.7, 0.45
+
+    def pulse(time):
+        return np.exp(-0.5 * (time / 0.05) ** 2)
+
+    t = start + dt * np.arange(round((output_end - start) / dt) + 1)
+    source_t0, source_end = -5.0, 25.0
+    source_time = source_t0 + dt * np.arange(round((source_end - source_t0) / dt) + 1)
+    source = TimeSeries(source_time.size)
+    source.set_t0(source_t0)
+    source.set_dt(dt)
+    source.set_live()
+    source.data = DoubleVector(
+        pulse(source_time) + echo_scale * pulse(source_time - echo_delay)
+    )
+
+    complete = Seismogram(t.size)
+    complete.set_t0(start)
+    complete.set_dt(dt)
+    complete.set_live()
+    samples = np.asarray(complete.data)
+    pre = t < -7.0
+    samples[:, pre] = np.random.default_rng(833).normal(0.0, 2e-4, (3, pre.sum()))
+    samples[2, ~pre] = pulse(t[~pre]) + echo_scale * pulse(t[~pre] - echo_delay)
+    samples[1, ~pre] = coefficient * (
+        pulse(t[~pre] - conversion_lag)
+        + echo_scale * pulse(t[~pre] - conversion_lag - echo_delay)
+    )
+    withheld = Seismogram(complete)
+    np.asarray(withheld.data)[1, t > short_end] = 0.0
+
+    pf_name = "FrequencyDomainGIDDecon.pf"
+    branch = "frequency_domain_gid_deconvolution"
+    base = _replace_gid_deconvolution_type(
+        (Path("data/pf") / pf_name).read_text(), branch, mode
+    )
+    base = base.replace(
+        "full_data_window_end 20.0", f"full_data_window_end {output_end}"
+    )
+    base = base.replace("wavelet_window_end 20.0", f"wavelet_window_end {source_end}")
+    if mode == "group_sparse":
+        base = base.replace(
+            "group_sparse_output_mode refit", "group_sparse_output_mode penalized"
+        )
+        base = base.replace("group_sparse_lambda 0.0", "group_sparse_lambda 0.001")
+        base = base.replace(
+            "group_sparse_tolerance 1.0e-4", "group_sparse_tolerance 1.0e-8"
+        )
+        base = base.replace(
+            "group_sparse_max_iterations 200", "group_sparse_max_iterations 800"
+        )
+    late_coefficients = {}
+    for name, datum, end in (
+        ("short", complete, short_end),
+        ("withheld", withheld, output_end),
+        ("observed", complete, output_end),
+    ):
+        path = tmp_path / f"{name}.pf"
+        path.write_text(
+            base.replace(
+                "deconvolution_data_window_end 20.0",
+                f"deconvolution_data_window_end {end}",
+            )
+        )
+        engine = FrequencyDomainGIDDecon(pfread(str(path)))
+        rf = FrequencyDomainGIDRFDecon(
+            datum,
+            engine,
+            signal_window=TimeWindow(-8.0, output_end),
+            noise_window=TimeWindow(-35.0, -7.0),
+            external_wavelet=source,
+        )
+        assert rf.live
+        qc = rf["FrequencyDomainGIDDecon_properties"]
+        assert qc["gid_analysis_samples"] == round((end + 5) / dt) + 1
+        assert qc["gid_wavelet_samples"] == source.npts
+        if mode == "group_sparse":
+            assert qc["group_sparse_output_mode"] == "penalized"
+
+        sparse = engine.sparse_output()
+        sv = np.asarray(sparse.data)[1]
+        conversion = sparse.sample_number(conversion_lag)
+        actual = conversion + np.argmax(np.abs(sv[conversion - 5 : conversion + 6])) - 5
+        assert sparse.time(actual) == pytest.approx(conversion_lag, abs=dt / 2)
+        assert sv[actual] == pytest.approx(coefficient, abs=0.12)
+        late = sparse.sample_number(conversion_lag + echo_delay)
+        neighborhood = sv[late - 4 : late + 5]
+        late_coefficients[name] = neighborhood[np.argmax(np.abs(neighborhood))]
+
+    # Only the full analysis admits a spike here. Zero observations require
+    # a compensating positive spike, whereas the prescribed source accounts
+    # for most of the observed negative replica without a second conversion.
+    unmodeled_echo = abs(coefficient) * echo_scale
+    assert late_coefficients["short"] == 0.0
+    assert late_coefficients["withheld"] > 0.5 * unmodeled_echo
+    assert abs(late_coefficients["observed"]) < unmodeled_echo / 3
+
+
 def test_FrequencyDomainGIDDecon_shipped_defaults_recover_weak_conversion():
     _assert_shipped_default_recovers_weak_conversion(
         FrequencyDomainGIDDecon,
