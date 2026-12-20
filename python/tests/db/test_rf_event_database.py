@@ -260,22 +260,28 @@ def test_two_band_screen_survives_gridfs(event_files):
 
 @pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
 def test_duration_from_gridfs_event_controls_native_window(mongo_database, method):
+    from mspasspy.algorithms.rf_array_weights import (
+        RFArrayWeightConfig,
+        rf_array_weights,
+    )
     from mspasspy.algorithms.rf_event import RFdecon_event, estimate_rf_source_duration
 
     source_id = ObjectId()
     for i in range(4):
-        record = fst_record(source_id, f"S{i}", i, valid_pick=i != 3)
-        if i != 3:
+        record = fst_record(source_id, f"S{i}", i, valid_pick=i != 1)
+        if i != 1:
             lag = record.t0 - record["Ptime"] + record.dt * np.arange(record.npts)
             np.asarray(record.data)[2] += 2 * np.exp(-(((lag - 32) / 0.5) ** 2))
+        if i == 2:
+            record["ps_moveout"] = [3.0, 5.0, 7.0, 10.0, 12.0, 90.0]
         store(mongo_database, record, "fst")
     event = select(mongo_database, source_id)
     options = dict(min_p_snr=3.0, arrival_key="Ptime")
     estimate = estimate_rf_source_duration(event, **options)
     assert estimate["status"] == "ok"
     assert estimate["window"] == (-5.0, 40.0)
-    np.testing.assert_array_equal(estimate["indices"], [0, 1, 2])
-    assert estimate["rejected"][0]["index"] == 3
+    np.testing.assert_array_equal(estimate["indices"], [0, 2, 3])
+    assert estimate["rejected"][0]["index"] == 1
     fractions = []
     for i in estimate["indices"]:
         member = event.member[i]
@@ -289,7 +295,7 @@ def test_duration_from_gridfs_event_controls_native_window(mongo_database, metho
             expected
         )
         fractions.append(expected)
-    assert 3 not in estimate["stations"]
+    assert 1 not in estimate["stations"]
     assert estimate["median_early_energy_fraction"] == pytest.approx(
         np.median(fractions)
     )
@@ -302,6 +308,39 @@ def test_duration_from_gridfs_event_controls_native_window(mongo_database, metho
     )
     assert result["status"] == "ok"
     np.testing.assert_array_equal(result["indices"], estimate["indices"])
-    for row in result["diagnostics"]["stations"]:
+    station_diagnostics = {
+        row["index"]: row for row in result["diagnostics"]["stations"]
+    }
+    assert set(station_diagnostics) == {0, 2, 3}
+    for row in station_diagnostics.values():
         assert row["qc"]["gid_wavelet_samples"] == 901
+        assert row["full_source_lag_range_s"] == pytest.approx((-5.0, 80.0))
     assert all(m.tref == TimeReferenceType.UTC for m in event.member)
+
+    indices = result["indices"]
+    members = result["ensemble"].member
+    rows = [event.member[i] for i in indices]
+    assert [row["sta"] for row in rows] == [member["sta"] for member in members]
+    sv = np.stack([np.asarray(member.data)[1] for member in members])
+    ranges = [station_diagnostics[i]["full_source_lag_range_s"] for i in indices]
+    illumination = np.array([1.0, 50.0, 2.0, 3.0])[indices]
+    dt, t0 = [m.dt for m in members], [m.t0 for m in members]
+    for times, supported in (
+        (None, [False, False, False]),
+        ([row["ps_moveout"] for row in rows], [True, False, True]),
+    ):
+        kwargs = dict(
+            illumination=illumination,
+            config=RFArrayWeightConfig(window=(4.0, 90.0)),
+            comparison_times=times,
+        )
+        baseline = rf_array_weights(sv, dt, t0, [0.0] * 3, [0.0] * 3, **kwargs)
+        weights = rf_array_weights(
+            sv, dt, t0, [0.0] * 3, [0.0] * 3, full_source_lag_ranges=ranges, **kwargs
+        )
+        assert baseline["coda_valid"].all()
+        np.testing.assert_array_equal(weights["full_source_supported"], supported)
+        np.testing.assert_array_equal(weights["coda_valid"], supported)
+        np.testing.assert_array_equal(weights["effective_neighbors"], supported)
+        for key in ("coverage", "illumination", "illumination_factor"):
+            np.testing.assert_array_equal(weights[key], baseline[key])
