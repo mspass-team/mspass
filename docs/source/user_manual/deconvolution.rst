@@ -1379,6 +1379,32 @@ field.  Benchmark threshold sweeps are therefore important: disabling the
 adaptive upper-tail cutoff can leave many retained coefficients, while an
 overly large fixed floor can remove weak converted phases.
 
+Comparing a radial RF with a free-surface RF
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Check both the output component and the source component before using
+a published radial RF as a reference. For example, an RF estimated from
+radial motion with a vertical source (R/Z) can contain a strong direct P
+arrival. Free-surface separation puts most of that arrival on the
+longitudinal component L. Comparing the SV output from an L-source solve
+directly with R/Z can therefore penalize successful P removal.
+
+To isolate the output convention, form the radial projection of the
+three-component RF using the inverse of the **same station transform**
+applied to its input, followed by the rotation from geographic to radial
+coordinates. This projection still uses the L source. To test R/Z, run
+the solver again on transverse, radial and vertical inputs with the
+vertical component as the source. The noise estimate and the selection of
+active lags can change in this second solve. In particular, a rotation
+of the final samples cannot reproduce a new nonlinear solve in general.
+
+Keep the P reference, radial polarity, band and shaping conventions
+explicit. Report signed agreement separately for the direct P window and
+the later coda on common time support. A strong match at zero lag alone
+cannot establish how well weak conversions were recovered. Preserve the
+component convention expected by the migration operator.
+
+
 Checking weak arrivals before changing weights
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
