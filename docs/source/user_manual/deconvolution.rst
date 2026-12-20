@@ -2923,6 +2923,57 @@ repeatable target structure relative to both background bands on independent
 observed events under comparable illumination.
 
 
+Predicting a conversion on held-out events
+""""""""""""""""""""""""""""""""""""""""""
+
+A horizontal layer with constant conversion amplitude can produce lateral
+structure through the aperture and ray geometry alone. For each event
+group, forward model a unit conversion at each of the three band centers.
+Use the appropriate incident slowness, conversion path, sample clock and
+shaping wavelet for each station. Migrate each synthetic layer separately
+on that group's actual rays. Translating a target image in depth gives
+the wrong moveout and illumination for the neighboring layers.
+
+For the same array layout as above, put each unit response in its own
+band of ``train_kernel`` or ``test_kernel``. Fit one signed amplitude per
+band in the training group and predict the held-out group with its own
+kernels. The score measures the reduction in squared prediction error
+relative to predicting zero, divided by the observed energy over all
+three test bands. A negative value means the prediction increased error.
+
+.. code-block:: python
+
+   import numpy as np
+
+   def conversion_prediction(train, train_kernel, test, test_kernel, lateral=False):
+       axes = (1, 2)
+       power = np.sum(train_kernel**2, axis=axes, keepdims=True)
+       if np.any(power == 0):
+           return np.full(3, np.nan)
+       scale = np.sum(train * train_kernel, axis=axes, keepdims=True) / power
+       prediction = scale * test_kernel
+       if lateral:
+           test = test - test.mean(axis=1, keepdims=True)
+           prediction = prediction - prediction.mean(axis=1, keepdims=True)
+       energy = np.sum(test**2)
+       if energy == 0:
+           return np.full(3, np.nan)
+       return np.sum(test**2 - (test - prediction)**2, axis=axes) / energy
+
+   train_kernel = np.ones((3, 2, 2))
+   test_kernel = train_kernel * np.array([1.0, 2.0])[None, :, None]
+   train = train_kernel * np.array([0.5, 0.0, 0.0])[:, None, None]
+   test = 0.5 * test_kernel
+   scores = conversion_prediction(train, train_kernel, test, test_kernel)
+   np.testing.assert_allclose(scores, [1 / 3, 0, 0])
+
+Swap the groups and report both directions. Refit the training scales
+when omitting a source family for uncertainty estimates. Compare the
+target with both flanks before and after lateral demeaning. A strong
+regional prediction alone cannot establish lateral resolution. Keep
+the test images out of weight selection and depth calibration.
+
+
 Checking whether the aperture resolves moveout
 """"""""""""""""""""""""""""""""""""""""""""""
 
