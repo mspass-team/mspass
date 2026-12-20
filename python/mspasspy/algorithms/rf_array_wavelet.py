@@ -461,6 +461,61 @@ def _pair_agreement(left, right, supported):
     return result
 
 
+def _prediction_rows(wavelets, dt, t0, fit_window, prediction_window):
+    late = _pair(prediction_window, "prediction_window")
+    early = _pair(fit_window, "fit_window")
+    if late[0] <= early[1]:
+        raise ValueError("prediction_window must start after fit_window")
+    start = np.broadcast_to(_real_array(t0, "t0"), (len(wavelets),))
+    clock = start[:, None] + dt * np.arange(wavelets.shape[1])
+    fit = (clock >= early[0]) & (clock <= early[1])
+    select = (clock >= late[0]) & (clock <= late[1])
+    if np.any(select.sum(axis=1) < 4):
+        raise ValueError("prediction_window needs four native samples in every row")
+    untapered = tukey(wavelets.shape[1], alpha=0.1) == 1
+    if np.any((fit | select) & ~untapered):
+        raise ValueError("fit_window and prediction_window must avoid the end taper")
+    observed, peak = _scaled(np.where(select, wavelets, 0))
+    return select, observed, peak[:, 0], np.sum(observed**2, axis=1)
+
+
+def _prediction_moments(rows, prediction, supported):
+    select, observed, observed_peak, power = rows
+    predicted, peak = _scaled(np.where(select, prediction, 0))
+    peak = peak[:, 0]
+    use = supported & (peak > 0) & (observed_peak > 0)
+    x, y = predicted[use], observed[use]
+    x_fraction, x_exponent = np.frexp(peak[use])
+    y_fraction, y_exponent = np.frexp(observed_peak[use])
+    # Retain the forecast-to-observation amplitude ratio without dividing
+    # the original amplitudes or squaring their potentially extreme scales.
+    index = np.flatnonzero(use)
+    return (
+        index,
+        x_fraction / y_fraction,
+        x_exponent - y_exponent,
+        np.sum(x * y, axis=1) / power[use],
+        np.sum(x**2, axis=1) / power[use],
+    )
+
+
+def _prediction_coefficient(items):
+    fraction, exponent, linear, squared = (
+        np.concatenate(component) for component in zip(*items)
+    )
+    if not len(exponent):
+        return 0.0, 0
+    reference = np.max(exponent)
+    ratio = np.ldexp(fraction, exponent - reference)
+    numerator = np.dot(ratio, linear)
+    if numerator <= 0:
+        return 0.0, len(exponent)
+    denominator = np.dot(ratio**2, squared)
+    with np.errstate(over="ignore", under="ignore"):
+        coefficient = np.ldexp(numerator / denominator, -reference)
+    return float(np.clip(coefficient, 0, 1)), len(exponent)
+
+
 def estimate_array_wavelet_consensus(
     wavelets,
     noise,
@@ -472,6 +527,7 @@ def estimate_array_wavelet_consensus(
     max_shift=1.0,
     alignment_band=(0.05, 1.0),
     quality_weights=None,
+    prediction_window=None,
 ):
     """Estimate a raw-anchored incident-P wavelet using split agreement.
 
@@ -500,6 +556,22 @@ def estimate_array_wavelet_consensus(
     times (robust minus local). At agreement zero it exactly preserves the
     original wavelet values in the working precision.
 
+    With `prediction_window=(start, stop)` in P-relative seconds, also
+    return `prediction_scale` (n_stations,) and `prediction_count`
+    (n_stations,). Both windows require at least four actual samples per
+    row, within the flat part of the input Tukey taper. The prediction
+    window starts after the fit window. For each held fold, each of the
+    three two-against-two partitions of the other four folds supplies
+    forecasts in both directions on recipient native clocks. Fit a
+    through-zero slope to the observed raw L in the prediction window,
+    giving each forecast inverse observed window energy as weight.
+    Include forecasts with nonzero observed and predicted window energy
+    and exclude fallbacks and shift-boundary fits. Clip the slope to
+    [0, 1] and return zero without support. Count eligible forecasts,
+    including repeated recipients across partitions. Both diagnostics
+    are constant within a held fold. They use no late samples from that
+    held fold and do not modify any returned wavelet.
+
     Both predictions in each pair fit gain and lag on the same held
     receiver's early P. Their training stations are disjoint, but their
     seismic paths and noise can be correlated. Agreement measures
@@ -526,21 +598,34 @@ def estimate_array_wavelet_consensus(
         quality_weights=quality_weights,
     )
     original = estimate_array_wavelets(wavelets, noise, dt, t0, labels, **options)
+
+    forecast_rows = (
+        None
+        if prediction_window is None
+        else _prediction_rows(wavelets, dt, t0, fit_window, prediction_window)
+    )
     unique = np.unique(labels).tolist()
     predictions = {}
+    moments = {}
     for pair in combinations(unique, 2):
         training = np.isin(labels, np.asarray(pair, dtype=labels.dtype))
         binary = (~training).astype(int)
         result = estimate_array_wavelets(wavelets, noise, dt, t0, binary, **options)
-        predictions[pair] = (
-            result["shared"],
-            ~training & _consensus_support(result, max_shift),
-        )
+        supported = ~training & _consensus_support(result, max_shift)
+        predictions[pair] = (result["shared"], supported)
+        if forecast_rows is not None:
+            moments[pair] = _prediction_moments(
+                forecast_rows, result["shared"], supported
+            )
+    if forecast_rows is not None:
+        prediction_scale = np.zeros(len(labels))
+        prediction_count = np.zeros(len(labels), dtype=np.intp)
 
     pair_agreement = np.zeros((len(labels), 3))
     for held in unique:
         other = [label for label in unique if label != held]
         target = labels == held
+        calibration = []
         for column, partner in enumerate(other[1:]):
             a = (other[0], partner)
             b = tuple(label for label in other if label not in a)
@@ -548,6 +633,17 @@ def estimate_array_wavelet_consensus(
             v, valid_v = predictions[b]
             pair_agreement[target, column] = _pair_agreement(
                 u[target], v[target], (valid_u & valid_v)[target]
+            )
+            if forecast_rows is not None:
+                for pair, recipient in ((a, b), (b, a)):
+                    ind, *stats = moments[pair]
+                    use = np.isin(
+                        labels[ind], np.asarray(recipient, dtype=labels.dtype)
+                    )
+                    calibration.append(tuple(value[use] for value in stats))
+        if forecast_rows is not None:
+            prediction_scale[target], prediction_count[target] = (
+                _prediction_coefficient(calibration)
             )
     agreement = np.where(
         _consensus_support(original, max_shift), np.median(pair_agreement, axis=1), 0.0
@@ -563,4 +659,8 @@ def estimate_array_wavelet_consensus(
     original.update(
         consensus=consensus, agreement=agreement, pair_agreement=pair_agreement
     )
+    if forecast_rows is not None:
+        original.update(
+            prediction_scale=prediction_scale, prediction_count=prediction_count
+        )
     return original

@@ -2118,6 +2118,54 @@ probability of a correct source estimate nor a reason to reject a trace
 by itself. A stable source estimate can still yield a poor RF. Check
 solver convergence, zero outputs and independent image repeatability.
 
+**Predicting a later part of the incident P wave**
+
+Two beams can agree on the direct pulse and still predict the coda
+poorly. To check how much of a later segment transfers across receivers,
+set an optional P-relative ``prediction_window`` after the fit window.
+Choose the interval before inspecting the results. It must cover at
+least four native samples per station. Both windows must avoid the
+tapered ends of the input. Keep the prediction interval within the
+incident-wavelet window. This example
+reuses the synthetic inputs above.
+
+.. code-block:: python
+
+   trial = estimate_array_wavelet_consensus(
+       direct, noise, dt, starts, five_groups, prediction_window=(10.0, 18.0)
+   )
+   scale = trial["prediction_scale"]
+   count = trial["prediction_count"]
+   assert np.all((0 <= scale) & (scale <= 1))
+   np.testing.assert_array_equal(trial["consensus"], checked["consensus"])
+
+For each held group the other four groups supply all calibration data.
+Across the three possible splits, one pair predicts the other pair and
+then the roles reverse. For each usable forecast :math:`x` of observed
+samples :math:`y`, divide both vectors by the norm of :math:`y`. Fit
+one slope through the origin to the pooled vectors and clip it to
+[0, 1]. This limits the shared contribution when early alignment alone
+would overpredict the later waveform. Predictions with failed alignment,
+a lag at a positive search boundary or zero energy in either vector
+do not enter the fit.
+
+``prediction_count`` counts usable forecasts, including repeated
+predictions of the same station. A count of zero produces a scale of
+zero and indicates missing support. A zero scale with positive support
+means the training data did not favor a positive slope. The same
+scale and count apply to all receivers in the held group. Compare the
+scaled and unscaled shared predictions against held observations in
+the specified interval, excluding unsupported fits consistently.
+The two-group calibration may transfer poorly to a four-group beam.
+
+The diagnostic leaves all wavelet estimates unchanged. Applying a
+constant factor to the entire source would also rescale the direct P
+pulse. Check the effect of any waveform changes on RF amplitudes and
+on independent events before using them for imaging. For an additional
+check, hold out spatially contiguous groups of stations along and across
+the incident direction. Nearby sites can share coherent noise and
+propagation effects even across group boundaries.
+
 
 Joint array deconvolution for a single event
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
