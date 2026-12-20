@@ -103,6 +103,12 @@ rf_event
 .. automodule:: mspasspy.algorithms.rf_event
    :members: prepare_rf_event, RFdecon_event
 
+rf_p_detection
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_p_detection
+   :members: PDetectionConfig
+
 rf_array_wavelet
 ----------------
 

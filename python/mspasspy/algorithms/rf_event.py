@@ -22,6 +22,7 @@ from mspasspy.algorithms.rf_array_wavelet import (
     estimate_array_wavelet_consensus,
     estimate_array_wavelets,
 )
+from mspasspy.algorithms.rf_p_detection import PDetectionConfig, _p_detection
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
 from mspasspy.ccore.seismic import (
     DoubleVector,
@@ -147,7 +148,8 @@ def _log_rms(values):
 def prepare_rf_event(
     ensemble,
     *,
-    min_p_snr,
+    min_p_snr=None,
+    p_detection=None,
     event_key="source_id",
     station_keys=("net", "sta"),
     arrival_key=None,
@@ -189,6 +191,16 @@ def prepare_rf_event(
     demeaned longitudinal noise-window RMS. The noise crop is also
     returned in its original amplitude units without demeaning. This
     screening window is independent of any later solver PF setting.
+    Choose exactly one of min_p_snr and a PDetectionConfig supplied as
+    p_detection. The latter screens detrended longitudinal data in the
+    target and timing bands before any requested solver bandpass. The
+    P-detection report maps original input indices to diagnostics for
+    every scored record. Both bands must pass unless include_review is
+    enabled to admit records passing only one band. Retained copies carry
+    the report in RF_p_detection metadata, including screening bands,
+    minimum ratio, detrending and actual P-relative sample windows.
+    In this mode the scalar SNR is
+    reported for the solver-conditioned data without applying a threshold.
     Pass a configured GID RFdeconProcessor as engine to check its sample
     interval and full signal and noise coverage before station selection.
     A flat trace, nonfinite data, recorded gaps, interior all-component
@@ -214,7 +226,11 @@ def prepare_rf_event(
         raise TypeError("ensemble must be a SeismogramEnsemble")
     if detrend not in (None, "linear", "constant"):
         raise ValueError("detrend must be None, linear or constant")
-    if not _finite(min_p_snr) or min_p_snr < 0:
+    if (min_p_snr is None) == (p_detection is None):
+        raise ValueError("supply exactly one of min_p_snr and p_detection")
+    if p_detection is not None and not isinstance(p_detection, PDetectionConfig):
+        raise TypeError("p_detection must be a PDetectionConfig")
+    if min_p_snr is not None and (not _finite(min_p_snr) or min_p_snr < 0):
         raise ValueError("min_p_snr must be finite and nonnegative")
     if (
         isinstance(min_stations, (bool, np.bool_))
@@ -253,6 +269,11 @@ def prepare_rf_event(
         if not data_window[0] <= window[0] <= 0 <= window[1] <= data_window[1]:
             raise ValueError(f"{label} must contain P and lie inside data_window")
 
+    if p_detection is not None and noise_window[1] >= p_window[0]:
+        raise ValueError(
+            "p_detection requires a noise window ending before the P window"
+        )
+
     member_check = None
     if engine is not None:
         if not isinstance(engine, RFdeconProcessor) or not engine.is_3c_engine:
@@ -288,6 +309,7 @@ def prepare_rf_event(
 
     duplicates = Counter(stations.values())
     candidates = []
+    detection_report = {}
     for i, ident in stations.items():
         datum = ensemble.member[i]
         if duplicates[ident] > 1:
@@ -340,6 +362,13 @@ def prepare_rf_event(
         if np.all(array[l_axis, wave] == array[l_axis, wave.start]):
             rejected[i] = "flat_l_wavelet"
             continue
+        if p_detection is not None:
+            if noise.stop > pick.start:
+                rejected[i] = "p_detection_overlapping_windows"
+                continue
+            if np.all(array[l_axis, noise] == array[l_axis, noise.start]):
+                rejected[i] = "zero_l_noise"
+                continue
         conditioned = None
         if detrend is not None:
             conditioned = detrend_samples(array, axis=-1, type=detrend)
@@ -347,6 +376,29 @@ def prepare_rf_event(
                 rejected[i] = "nonfinite_detrended"
                 continue
             array = conditioned
+        if p_detection is not None:
+            report = _p_detection(array[l_axis], interval, noise, pick, p_detection)
+            detection_report[i] = dict(
+                report,
+                target_band=list(p_detection.target_band),
+                timing_band=list(p_detection.timing_band),
+                min_ratio=p_detection.min_ratio,
+                detrend=detrend,
+                noise_window=[
+                    start + noise.start * interval,
+                    start + (noise.stop - 1) * interval,
+                ],
+                p_window=[
+                    start + pick.start * interval,
+                    start + (pick.stop - 1) * interval,
+                ],
+            )
+            decision = report["decision"]
+            if decision == "reject" or (
+                decision == "review" and not p_detection.include_review
+            ):
+                rejected[i] = f"p_detection_{decision}"
+                continue
         if bandpass is not None:
             rate = 1.0 / interval
             if not np.isfinite(rate) or bandpass[1] >= 0.5 * rate:
@@ -362,6 +414,13 @@ def prepare_rf_event(
                 rejected[i] = "nonfinite_bandpass"
                 continue
             array = conditioned
+        if p_detection is not None:
+            if np.all(array[sv_axis, data] == array[sv_axis, data.start]):
+                rejected[i] = "flat_sv_window"
+                continue
+            if np.all(array[l_axis, wave] == array[l_axis, wave.start]):
+                rejected[i] = "flat_l_wavelet"
+                continue
         noise_log = _log_rms(array[l_axis, noise])
         if not np.isfinite(noise_log):
             rejected[i] = "zero_l_noise"
@@ -369,8 +428,9 @@ def prepare_rf_event(
         signal_log = _log_rms(array[l_axis, pick])
         difference = signal_log - noise_log
         snr = float(np.exp(min(difference, np.log(np.finfo(float).max))))
-        if not np.isfinite(signal_log) or (
-            min_p_snr > 0 and difference < np.log(min_p_snr)
+        if min_p_snr is not None and (
+            not np.isfinite(signal_log)
+            or (min_p_snr > 0 and difference < np.log(min_p_snr))
         ):
             rejected[i] = "low_p_snr"
             measured[i] = snr
@@ -410,6 +470,8 @@ def prepare_rf_event(
             copy.data = dmatrix(conditioned)
         if not copy.is_defined(event_key):
             copy[event_key] = ensemble_event
+        if p_detection is not None:
+            copy["RF_p_detection"] = detection_report[i]
         array = np.asarray(copy.data)
         accepted.member.append(copy)
         indices.append(i)
@@ -441,6 +503,7 @@ def prepare_rf_event(
             for i in sorted(rejected)
         ],
         "indices": np.asarray(indices, dtype=int),
+        "p_detection": detection_report,
         "sv": matrix(sv),
         "wavelets": matrix(wavelets),
         "noise": matrix(noise),
@@ -563,7 +626,8 @@ def _native_event_rows(members, indices, wavelets, starts, dt, processor):
 def RFdecon_event(
     ensemble,
     *,
-    min_p_snr,
+    min_p_snr=None,
+    p_detection=None,
     method="ns_gid",
     source="local",
     comparison_times_key=None,
@@ -604,7 +668,9 @@ def RFdecon_event(
     preparation noise window is for screening, independent of the native
     noise window. This function clears any external wavelet or noise on a supplied engine.
 
-    Preparation options follow prepare_rf_event. Solver and source estimator
+    Preparation options follow prepare_rf_event, including exclusive
+    min_p_snr or p_detection options. See diagnostics["p_detection"] for the
+    indexed report in the latter mode. Solver and source estimator
     options can be passed in the respective dictionaries. Returns a dict
     containing ensemble, indices into the original ensemble, rejected rows
     with original index and reason, and diagnostics. Source and joint solver
@@ -651,6 +717,7 @@ def RFdecon_event(
     prepared = prepare_rf_event(
         ensemble,
         min_p_snr=min_p_snr,
+        p_detection=p_detection,
         event_key=event_key,
         station_keys=station_keys,
         arrival_key=arrival_key,
@@ -676,6 +743,7 @@ def RFdecon_event(
         source=source,
         prepared_indices=indices.copy(),
         snr=prepared["snr"].copy(),
+        p_detection=prepared["p_detection"],
     )
     kept = []
 

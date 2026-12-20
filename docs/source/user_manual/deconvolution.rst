@@ -1660,7 +1660,9 @@ For UTC data, ``Ptime`` is the station arrival epoch in seconds. Relative
 clocks must already place P at zero. The routine works on copies. Optional
 detrending applies to each complete component before window extraction.
 For optional zero-phase filtering, pass
-``bandpass=(low_hz, high_hz)``. This affects both screening and inversion.
+``bandpass=(low_hz, high_hz)``. With a scalar threshold this affects both
+screening and inversion. For two-band detection it only filters the solver
+input.
 The example uses a **linear amplitude ratio** of 3 for demonstration.
 Choose the cutoff with independently reviewed events for the applicable
 passband. Compare retained counts and geographic coverage by event as well
@@ -1700,6 +1702,62 @@ penalty is supplied. Use equal-length noise and SV windows for that option.
 Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
+
+Checking direct P in two frequency bands
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A large short-period arrival can coexist with poor signal in the band
+used for the RF. To check both, replace the scalar threshold with a
+``PDetectionConfig``. The following example assumes an already calibrated,
+anti-aliased and free-surface transformed event. The frequency bands are
+illustrative. Choose them for the source, instrument and desired RF.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_p_detection import PDetectionConfig
+
+   detector = PDetectionConfig(target_band=(0.05, 0.25),
+                               timing_band=(0.5, 3.0), min_ratio=2.0)
+   settings = dict(arrival_key="Ptime", detrend="linear", p_detection=detector)
+   audit = prepare_rf_event(event, **settings)
+   for i, report in audit["p_detection"].items():
+       print(i, report["decision"], report.get("reason"),
+             report.get("target"), report.get("timing"))
+   result = RFdecon_event(event, method="group_sparse", source="robust",
+                          **settings)
+
+For archives that store UTC picks under ``arrival_time``, select P records
+with ``iphase="P"`` and set ``arrival_key="arrival_time"``. Query the actual
+processing tag if present. Check that the input is already in SH, SV, P
+order. For cardinal ENZ inputs, apply the current native free-surface
+transformation using the local propagation direction away from the source.
+Convert back azimuth in degrees to radians before evaluating trigonometric
+functions. Historical transforms can have different P/SV coupling.
+Compare direct P leakage using the same independently selected stations
+before trusting a previously transformed collection.
+
+The detector works on temporary copies of the longitudinal trace after
+optional detrending and before any solver filter. It applies a third-order
+Butterworth bandpass forward and backward to the full record for each band.
+Leave margins around the measurement windows. Zero-phase filtering can
+spread energy before the arrival, especially at low frequencies. Keep the
+noise window well separated from P and inspect matched pre-P control windows.
+
+Within each band, the detector compares demeaned P RMS to the median
+demeaned RMS of contiguous nonoverlapping noise blocks of equal sample
+count. It uses all complete blocks starting at the noise window's first
+sample, discards the remainder and requires at least six blocks. P RMS must
+exceed both the largest background RMS and ``min_ratio`` times the median.
+A long or transient-contaminated noise window can make the test stricter.
+
+Both bands passing gives ``accept``. One passing gives ``review``, excluded
+from the beam and inversion unless ``include_review=True``. Neither passing
+or an unmeasurable band gives ``reject``. Inspect ``rejected`` for structural
+failures before detection. The indexed reports are also available under
+``result["diagnostics"]["p_detection"]`` and on retained members in
+``RF_p_detection``. A subsequent solver failure can still remove a member.
+The two bands can be correlated. These decisions neither estimate a false
+alarm probability nor establish SV quality or migration resolution.
 
 Automatic screening of receiver functions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

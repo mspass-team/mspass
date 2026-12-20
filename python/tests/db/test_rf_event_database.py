@@ -211,3 +211,25 @@ def test_rf_event_rejects_mixed_source_cursor(event_files):
     )
     with pytest.raises(ValueError, match="mixed|event"):
         RFdecon_event(mixed, min_p_snr=3.0, method="ns_gid", arrival_key="Ptime")
+
+
+def test_two_band_screen_survives_gridfs(event_files):
+    from mspasspy.algorithms.rf_event import RFdecon_event
+    from mspasspy.algorithms.rf_p_detection import PDetectionConfig
+
+    db, first, _, _ = event_files
+    event = select(db, first)
+    result = RFdecon_event(
+        event,
+        p_detection=PDetectionConfig(target_band=(0.05, 0.25)),
+        arrival_key="Ptime",
+        detrend="linear",
+        min_stations=2,
+    )
+    assert result["indices"].tolist() == [0, 1]
+    assert result["diagnostics"]["p_detection"][3]["decision"] != "accept"
+    expected = [m["RF_p_detection"] for m in result["ensemble"].member]
+    store(db, result["ensemble"], "two_band")
+    restored = select(db, first, "two_band")
+    assert [m["RF_p_detection"] for m in restored.member] == expected
+    assert all(row["decision"] == "accept" for row in expected)
