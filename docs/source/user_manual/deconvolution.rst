@@ -2992,6 +2992,49 @@ on independent events and adjacent depth intervals. This optional
 diagnostic does not change station selection or the default stack.
 
 
+One way to set a common scale is to compute the median power within
+each training event's supported volume, take its square root, and then
+take the median across training events. This gives each event one
+vote regardless of footprint size. Use the same solver, shaping and
+amplitude convention throughout. The result is a reference scale for
+the weights, not a calibrated noise standard deviation.
+
+.. code-block:: python
+
+   import numpy as np
+
+   def training_floor(events):
+       scales = []
+       for probe, support in events:
+           # One normalized, signed probe volume per training event.
+           data = np.asarray(probe, dtype=float)
+           mask = np.asarray(support)
+           if mask.dtype != bool or mask.shape != data.shape:
+               raise ValueError("Expected a matching boolean mask")
+           values = data[mask]
+           if values.size == 0 or not np.isfinite(values).all():
+               raise ValueError("Missing or invalid training support")
+           scales.append(np.sqrt(np.median(values**2)))
+       if not scales or not np.isfinite(scales).all() or min(scales) <= 0:
+           raise ValueError("Inspect empty or degenerate probe images")
+       return float(np.median(scales))
+
+   events = [(np.array([1., 1., 0.]), np.array([True, True, False])),
+             (np.array([3.]), np.array([True]))]
+   assert training_floor(events) == 2.0
+
+Keep this floor fixed on the test events. Re-estimating it separately
+for each test event would cancel any common amplitude multiplier on
+that event's probe. Recompute the floor when deleting a training event.
+
+Use a transverse RF passed through the SV imaging operator as a diagnostic
+probe. Keep its original sample times and
+station order. Check a control with the depth order of the supported
+probe samples reversed in each column. Compare the illumination factor
+alone and the precision factor alone against the product. A gain in the
+regional mean need not imply better lateral resolution.
+
+
 Calibrating depth-band repeatability
 """"""""""""""""""""""""""""""""""""
 
