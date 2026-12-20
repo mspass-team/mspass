@@ -107,6 +107,32 @@ def test_relative_floor_neutralizes_roundoff_coda_and_preserves_coverage():
         np.testing.assert_allclose(rescaled[field], result[field])
 
 
+def test_full_trace_reference_neutralizes_tiny_coda_that_crop_would_amplify():
+    template = waveform()
+    full = np.zeros((3, TIMES.size))
+    pre_coda = TIMES < 30.0
+    in_coda = (TIMES >= 30.0) & (TIMES <= 100.0)
+    full[:, pre_coda] = template[pre_coda]
+    full[:, in_coda] = 1e-13 * template[in_coda]
+
+    complete = score(full)
+    cropped = score(
+        full[:, in_coda],
+        t0=30.0,
+        config=CONFIG,
+    )
+
+    assert complete["valid"].all()
+    assert complete["coverage"].all()
+    assert not complete["coda_valid"].any()
+    np.testing.assert_allclose(complete["coherence_factor"], 1.0)
+    np.testing.assert_allclose(complete["effective_neighbors"], 0.0)
+
+    assert cropped["coda_valid"].all()
+    assert cropped["coherence"].min() > 0.99
+    assert cropped["coherence_factor"].min() > 3.0
+
+
 def test_relative_floor_uses_sparsity_safe_reference():
     tiny_coda = np.zeros_like(TIMES)
     tiny_coda[np.isclose(TIMES, 0.0)] = 1.0

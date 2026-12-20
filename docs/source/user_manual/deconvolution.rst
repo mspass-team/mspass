@@ -2578,6 +2578,14 @@ traces have ``coda_valid=False`` with a neutral coherence factor and
 remain eligible for illumination weighting. Set the floor to zero to
 disable this relative amplitude check.
 
+Pass complete SV traces to ``rf_array_weights`` and select the comparison
+window with ``RFArrayWeightConfig(window=(30.0, 70.0))`` or
+``comparison_times``. Cropping first lets a numerical tail set its own
+amplitude reference. It can then pass the relative floor and affect
+neighboring stations' weights. Check ``coda_valid`` to identify the
+traces contributing to coherence. The ``valid`` flag alone checks the
+input samples, timing and geometry before applying the station mask.
+
 For an optional moveout-aware comparison, supply ``comparison_times``
 with one row per SV trace and at least three columns. Each column is the
 modeled P-relative Ps delay in seconds at the same depth for every row, in
