@@ -1535,6 +1535,36 @@ frequency-domain GID impulse response uses a unit L2 norm. If a synthetic
 reference has unit peak instead, correct the gain for that scale before
 interpreting amplitude loss. Keep station and event weights fixed from
 the original data and propagate the ideal pulse through the same geometry.
+
+For three live P-relative MsPASS RFs on the same grid, use
+``rf_probe_response`` to measure a single delay. The inputs can be three
+``Seismogram`` objects in SH/SV/L order or three SV ``TimeSeries`` objects.
+The reference is a ``TimeSeries`` with the **unit-coefficient** shaped
+pulse at the modeled lag, sampled on that same grid. Do not multiply
+the reference by the injected coefficient. The example assumes the
+positive and negative inputs used coefficients +0.02 and −0.02.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_probe_response
+
+   result = rf_probe_response(
+       original_rf, positive_rf, negative_rf, reference_pulse,
+       amplitude=0.02, window=(delay - 8.0, delay + 8.0),
+   )
+
+The closed window is in seconds. No shift or polarity is fitted. For
+reference samples :math:`h` and odd response :math:`D=(R_+-R_-)/(2a)`,
+``gain`` is the signed projection :math:`D^T h/(h^T h)` and
+``relative_error`` is :math:`\|D-h\|_2/\|h\|_2`. The even component
+``relative_even`` reports
+:math:`\|R_+ + R_- - 2R_0\|_2/(2a\|h\|_2)`.
+``npts`` counts the samples used. A gain near one can coexist with
+large waveform error. Check residual energy outside the window
+separately. Repeat with different incident pulse durations. An accurate
+longitudinal self response or agreement with a radial reference does
+not guarantee recovery on SV.
+
 Finally compare unperturbed images across disjoint source families and
 adjacent background bands. Better pulse recovery alone cannot establish
 an improvement in the observed image.

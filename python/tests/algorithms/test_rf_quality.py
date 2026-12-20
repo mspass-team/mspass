@@ -1,6 +1,7 @@
 """Public receiver-function QC contract and physical invariance tests."""
 
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -9,12 +10,18 @@ import pytest
 from mspasspy.algorithms.RFdeconProcessor import RFdecon
 from mspasspy.algorithms.rf_quality import (
     RFQualityConfig,
+    rf_probe_response,
     rf_quality,
     rf_stability,
     score_rf,
     select_receiver_functions,
 )
-from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
+from mspasspy.ccore.seismic import (
+    Seismogram,
+    SeismogramEnsemble,
+    TimeReferenceType,
+    TimeSeries,
+)
 from test_TimeDomainGIDDecon import _make_external_wavelet_3c_data
 
 
@@ -681,3 +688,187 @@ def test_inconsistent_scalar_sample_count_and_native_storage_is_rejected():
     result = rf_quality(data)
     assert result["decision"] == "reject"
     assert result["reasons"] == ["invalid_shape"]
+
+
+_PROBE_T0 = -0.013
+
+
+def _probe_trace(values, three_components=False):
+    if three_components:
+        samples = np.vstack((5 + values, values, 2 - values))
+        trace = make_seismogram(samples, "PROBE")
+    else:
+        trace = TimeSeries(len(values))
+        trace.dt = DT
+        trace.tref = TimeReferenceType.Relative
+        trace.set_live()
+        np.asarray(trace.data)[:] = values
+    trace.t0 = _PROBE_T0
+    return trace
+
+
+@pytest.mark.parametrize("three_components", [False, True])
+def test_probe_signed_gain_shape_error_even_contamination_and_native_clock(
+    three_components,
+):
+    amplitude = 0.02
+    reference = np.array([0.0, 1.0, 2.0, 0.0, 0.0])
+    orthogonal = np.array([0.0, 2.0, -1.0, 0.0, 0.0])
+    baseline = np.array([0.06, 0.01, 0.02, 0.05, 0.1])
+    odd = -0.5 * reference + 0.25 * orthogonal
+    even = 0.125 * reference
+    traces = (
+        _probe_trace(baseline, three_components),
+        _probe_trace(baseline + amplitude * (odd + even), three_components),
+        _probe_trace(baseline + amplitude * (-odd + even), three_components),
+        _probe_trace(reference),
+    )
+    snapshots = [
+        (np.asarray(trace.data).copy(), trace.t0, trace.dt) for trace in traces
+    ]
+    lower = _PROBE_T0 + DT
+    upper = _PROBE_T0 + 3 * DT
+    result = rf_probe_response(*traces, amplitude=amplitude, window=(lower, upper))
+    assert result == pytest.approx(
+        {
+            "gain": -0.5,
+            "relative_error": np.hypot(1.5, 0.25),
+            "relative_even": 0.125,
+            "npts": 3,
+        }
+    )
+    assert type(result["npts"]) is int
+    assert all(
+        type(result[key]) is float
+        for key in ("gain", "relative_error", "relative_even")
+    )
+    json.dumps(result, allow_nan=False)
+    for trace, (data, t0, dt) in zip(traces, snapshots, strict=True):
+        np.testing.assert_array_equal(trace.data, data)
+        assert (trace.t0, trace.dt, trace.live) == (t0, dt, True)
+    swapped = rf_probe_response(
+        traces[0],
+        traces[2],
+        traces[1],
+        traces[3],
+        amplitude=amplitude,
+        window=(lower, upper),
+    )
+    assert swapped["gain"] == pytest.approx(0.5)
+    assert swapped["relative_even"] == pytest.approx(result["relative_even"])
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.0e-200, 1.0e200])
+def test_probe_perfect_response_and_amplitude_units(scale):
+    raw = scale * np.array([4.0, 1.0, -2.0, 3.0])
+    reference = scale * np.array([0.0, 2.0, -3.0, 0.0])
+    amplitude = 0.125
+    result = rf_probe_response(
+        _probe_trace(raw),
+        _probe_trace(raw + amplitude * reference),
+        _probe_trace(raw - amplitude * reference),
+        _probe_trace(reference),
+        amplitude=amplitude,
+        window=(_PROBE_T0, _PROBE_T0 + 3 * DT),
+    )
+    assert result == pytest.approx(
+        {"gain": 1.0, "relative_error": 0.0, "relative_even": 0.0, "npts": 4}, abs=1e-14
+    )
+
+
+def _probe_inputs():
+    return [_probe_trace(np.array([0.0, 1.0, -2.0, 0.0])) for _ in range(4)]
+
+
+@pytest.mark.parametrize("amplitude", [0, -1, np.inf, np.nan, True, "0.02"])
+def test_probe_rejects_invalid_amplitude(amplitude):
+    with pytest.raises(ValueError, match="amplitude"):
+        rf_probe_response(*_probe_inputs(), amplitude=amplitude, window=(0.0, 0.1))
+
+
+@pytest.mark.parametrize(
+    "window",
+    [None, (0.0,), (0.1, 0.0), (np.nan, 0.02), (-0.02, 0.1), (0.1, 0.2), (0.0, 0.02)],
+)
+def test_probe_rejects_invalid_window(window):
+    with pytest.raises(ValueError, match="window"):
+        rf_probe_response(*_probe_inputs(), amplitude=0.02, window=window)
+
+
+@pytest.mark.parametrize(
+    "key,value", [("t0", _PROBE_T0 + 1e-4), ("dt", 0.06), ("npts", 3)]
+)
+def test_probe_rejects_mismatched_sample_grid(key, value):
+    traces = _probe_inputs()
+    setattr(traces[2], key, value)
+    with pytest.raises(ValueError, match="identical"):
+        rf_probe_response(*traces, amplitude=0.02, window=(0.0, 0.1))
+
+
+def test_probe_rejects_mixed_waveform_types_and_seismogram_reference():
+    baseline, p, m, h = _probe_inputs()
+    seis = _probe_trace(np.ones(4), three_components=True)
+    with pytest.raises(TypeError, match="share a waveform type"):
+        rf_probe_response(baseline, seis, m, h, amplitude=0.02, window=(0.0, 0.1))
+    with pytest.raises(TypeError, match="reference"):
+        rf_probe_response(baseline, p, m, seis, amplitude=0.02, window=(0.0, 0.1))
+
+
+def test_probe_rejects_dead_nonrelative_nonfinite_and_zero_reference():
+    for change, explanation in (
+        (lambda trace: trace.kill(), "live and P-relative"),
+        (
+            lambda trace: setattr(trace, "tref", TimeReferenceType.UTC),
+            "live and P-relative",
+        ),
+        (lambda trace: np.asarray(trace.data).__setitem__(0, np.nan), "finite sample"),
+        (lambda trace: np.asarray(trace.data).__setitem__(slice(1, 3), 0.0), "nonzero"),
+    ):
+        traces = _probe_inputs()
+        change(traces[-1])
+        with pytest.raises(ValueError, match=explanation):
+            rf_probe_response(*traces, amplitude=0.02, window=(0.0, 0.1))
+
+
+def test_probe_rejects_overflow_in_signed_response():
+    traces = _probe_inputs()
+    np.asarray(traces[1].data)[1] = np.finfo(float).max
+    with pytest.raises(ValueError, match="overflow"):
+        rf_probe_response(*traces, amplitude=0.02, window=(0.0, 0.1))
+
+
+@pytest.mark.parametrize(
+    "t0, dt, window, expected_npts",
+    [
+        (0.0, 0.1, (0.3, 0.3), 1),
+        (0.0, 0.1, (0.1, 0.3), 3),
+        (0.0, 0.1, (0.1, 0.3 - 1e-10), 2),
+        (0.0, 0.1, (0.1 + 1e-10, 0.3), 2),
+        (-0.3, 0.1, (0.0, 0.0), 1),
+    ],
+)
+def test_probe_window_includes_only_closed_bounds_with_roundoff(
+    t0, dt, window, expected_npts
+):
+    traces = [_probe_trace(np.ones(4)) for _ in range(4)]
+    for trace in traces:
+        trace.t0 = t0
+        trace.dt = dt
+    result = rf_probe_response(*traces, amplitude=Fraction(1, 50), window=window)
+    assert result == pytest.approx(
+        {
+            "gain": 0.0,
+            "relative_error": 1.0,
+            "relative_even": 0.0,
+            "npts": expected_npts,
+        }
+    )
+
+
+def test_probe_window_tolerance_is_bounded_for_small_sample_intervals():
+    traces = [_probe_trace(np.ones(4)) for _ in range(4)]
+    for trace in traces:
+        trace.t0 = 0.0
+        trace.dt = 1e-12
+    with pytest.raises(ValueError, match="window must contain a sample"):
+        rf_probe_response(*traces, amplitude=0.02, window=(1.001e-12, 1.001e-12))

@@ -291,6 +291,116 @@ def rf_stability(sv_a, sv_b, *, max_distance=1.0):
     return result
 
 
+def rf_probe_response(baseline, positive, negative, reference, *, amplitude, window):
+    """Measure recovery of a signed conversion probe on its existing P-time grid.
+
+    Supply matched live Seismograms and use their SV component (index 1), or
+    supply matched live TimeSeries. The reference is a live TimeSeries with
+    the expected response to a unit-coefficient probe, already on the same
+    grid. All clocks must be relative to P. No alignment, resampling,
+    normalization by a direct P peak, or modification of the inputs occurs.
+
+    For the positive and negative amplitudes +a and -a, the odd response is
+    (positive - negative) / (2a). Return its projection coefficient onto the
+    reference, its relative L2 error, the relative L2 norm of the even
+    response (positive + negative - 2 * baseline) / (2a), and the number of
+    samples in the closed physical time window. Both window bounds must be
+    inside the trace support, and the reference must be nonzero in the window.
+    Invalid inputs or nonfinite computations raise an exception.
+    """
+    from mspasspy.ccore.seismic import Seismogram, TimeSeries
+
+    if not _finite_real(amplitude) or float(amplitude) <= 0:
+        raise ValueError("amplitude must be a positive finite real number")
+    amplitude = float(amplitude)
+    try:
+        lower, upper = window
+    except (TypeError, ValueError) as exc:
+        raise ValueError("window must contain two finite times") from exc
+    if not all(_finite_real(bound) for bound in (lower, upper)) or lower > upper:
+        raise ValueError("window must have finite, ordered bounds")
+
+    if isinstance(baseline, Seismogram):
+        rf_type = Seismogram
+    elif isinstance(baseline, TimeSeries):
+        rf_type = TimeSeries
+    else:
+        raise TypeError("baseline must be a Seismogram or TimeSeries")
+    if not isinstance(positive, rf_type) or not isinstance(negative, rf_type):
+        raise TypeError("baseline, positive, and negative must share a waveform type")
+    if not isinstance(reference, TimeSeries):
+        raise TypeError("reference must be a TimeSeries")
+
+    grid = (baseline.t0, baseline.dt, baseline.npts)
+    t0, dt, npts = grid
+    if not isfinite(t0) or not isfinite(dt) or dt <= 0 or npts < 1:
+        raise ValueError(
+            "the sample grid must have finite times and positive dt and npts"
+        )
+    arrays = []
+    for trace in (baseline, positive, negative, reference):
+        if trace.dead() or not trace.time_is_relative():
+            raise ValueError("all waveforms must be live and P-relative")
+        if (trace.t0, trace.dt, trace.npts) != grid:
+            raise ValueError("all waveforms must have identical t0, dt, and npts")
+        samples = np.asarray(trace.data)
+        shape = (3, npts) if isinstance(trace, Seismogram) else (npts,)
+        if samples.shape != shape or not np.isfinite(samples).all():
+            raise ValueError(
+                "all waveforms must have the expected finite sample arrays"
+            )
+        arrays.append(samples[1] if isinstance(trace, Seismogram) else samples)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        times = t0 + dt * np.arange(npts)
+    if not np.isfinite(times[-1]) or np.any(times[1:] <= times[:-1]):
+        raise ValueError("the sample times must be finite and strictly increasing")
+    # Include endpoints within floating-point roundoff without snapping a
+    # genuinely off-grid bound to its nearest sample. Include the origin's
+    # scale because t0 + i * dt can nearly cancel near zero.
+    lower, upper = float(lower), float(upper)
+    epsilon = 8 * float(np.finfo(float).eps)
+    maximum_tolerance = dt * 1e-6
+    lower_roundoff = min(maximum_tolerance, epsilon * max(1.0, abs(t0), abs(lower)))
+    upper_roundoff = min(maximum_tolerance, epsilon * max(1.0, abs(t0), abs(upper)))
+    if lower + lower_roundoff < times[0] or upper - upper_roundoff > times[-1]:
+        raise ValueError("window must lie inside the waveform support")
+    start = np.searchsorted(times, lower - lower_roundoff)
+    end = np.searchsorted(times, upper + upper_roundoff, side="right")
+    if start == end:
+        raise ValueError("window must contain a sample")
+    b, p, m, h = (values[start:end] for values in arrays)
+    reference_scale = np.max(np.abs(h))
+    if reference_scale == 0:
+        raise ValueError("reference must be nonzero in the window")
+
+    # Scale the reference before dot products to avoid squaring extreme units.
+    # Halve the signed samples before subtracting to avoid avoidable overflow.
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            h = h / reference_scale
+            ref_energy = np.dot(h, h)
+            ref_norm = sqrt(ref_energy)
+            p_half, m_half, b_half = p * 0.5, m * 0.5, b * 0.5
+            odd = ((p_half - m_half) / amplitude) / reference_scale
+            even = (
+                ((p_half - b_half) + (m_half - b_half)) / amplitude
+            ) / reference_scale
+            gain = np.dot(odd, h / ref_energy)
+            relative_error = np.hypot.reduce((odd - h) / ref_norm)
+            relative_even = np.hypot.reduce(even / ref_norm)
+    except FloatingPointError as exc:
+        raise ValueError("probe response computation overflowed") from exc
+    if not all(isfinite(value) for value in (gain, relative_error, relative_even)):
+        raise ValueError("probe response computation produced nonfinite metrics")
+    return {
+        "gain": float(gain),
+        "relative_error": float(relative_error),
+        "relative_even": float(relative_even),
+        "npts": int(end - start),
+    }
+
+
 def _record_stability(result, replicates, max_distance, npts):
     if replicates is None:
         return
