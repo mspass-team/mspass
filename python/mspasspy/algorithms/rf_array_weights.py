@@ -1,5 +1,6 @@
 """Soft quality weights for spatially distributed P-relative receiver functions."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from math import isfinite
 from numbers import Integral, Real
@@ -157,6 +158,67 @@ def _modeled_grid(comparison_times, trace_count, config):
     return grid, time_valid
 
 
+def _source_lag_ranges(values, count):
+    name = "full_source_lag_ranges"
+    shape_error = f"{name} must have one inclusive pair or None per trace"
+    if isinstance(values, Mapping):
+        raise ValueError(shape_error)
+    if isinstance(values, np.ndarray):
+        limits = _array(values, name)
+        if limits.shape != (count, 2):
+            raise ValueError(shape_error)
+    else:
+        try:
+            rows = list(values)
+        except TypeError as exc:
+            raise ValueError(shape_error) from exc
+        if len(rows) != count:
+            raise ValueError(shape_error)
+        limits = np.full((count, 2), np.nan)
+        for i, row in enumerate(rows):
+            if row is None or row is np.ma.masked:
+                continue
+            if isinstance(row, Mapping):
+                raise ValueError(shape_error)
+            try:
+                pair = tuple(row)
+            except TypeError as exc:
+                raise ValueError(shape_error) from exc
+            if len(pair) != 2:
+                raise ValueError(shape_error)
+            if any(
+                item is not np.ma.masked
+                and (not isinstance(item, Real) or isinstance(item, (bool, np.bool_)))
+                for item in pair
+            ):
+                raise ValueError(f"{name} must contain real numbers")
+            if not any(item is np.ma.masked for item in pair):
+                limits[i] = _array(pair, name)
+    finite = np.isfinite(limits).all(axis=1)
+    if np.any(finite & (limits[:, 0] > limits[:, 1])):
+        raise ValueError(f"{name} requires ordered lower and upper endpoints")
+    return limits, finite
+
+
+def _full_source_support(values, count, grid, time_valid):
+    limits, finite = _source_lag_ranges(values, count)
+    supported = np.zeros(count, dtype=bool)
+    if grid is not None:
+        rows = finite & time_valid
+        bounds = limits[rows]
+        times = grid[:, [0, -1]][rows]
+        tolerance = (
+            8
+            * np.finfo(float).eps
+            * np.maximum(1.0, np.maximum(np.abs(bounds), np.abs(times)))
+        )
+        with np.errstate(over="ignore"):
+            supported[rows] = ((bounds[:, 0] - times[:, 0]) <= tolerance[:, 0]) & (
+                (times[:, 1] - bounds[:, 1]) <= tolerance[:, 1]
+            )
+    return supported
+
+
 def _reference_amplitude(trace):
     """Return a robust positive full-trace scale for a nonzero SV trace."""
     amplitude = np.abs(trace)
@@ -304,6 +366,7 @@ def rf_array_weights(
     illumination=None,
     config=None,
     comparison_times=None,
+    full_source_lag_ranges=None,
 ):
     """Compute soft weights on SV receiver functions of one earthquake.
 
@@ -327,8 +390,20 @@ def rf_array_weights(
     times replace `config.window` for similarity and leave coverage, illumination,
     and the input waveforms unchanged.
 
+    Optionally supply inclusive `full_source_lag_ranges` in seconds, one
+    (first, last) pair per input trace. For native GID output these can
+    come from the aligned station diagnostics of `RFdecon_event`.
+    The full common or per-trace modeled comparison grid must fit within
+    the supplied range for the row to participate in coherence. A None
+    row or a pair with masked or nonfinite endpoints has no full source
+    support. Missing support gives a neutral coherence factor and excludes
+    the row from peer comparisons. Waveform validity, predicted-time
+    validity and illumination coverage are evaluated separately.
+
     Optionally supply depth-integrated predicted illumination per trace.
-    Nonfinite or nonpositive predicted illumination indicates no coverage.
+    Nonfinite or nonpositive predicted illumination indicates no migration
+    coverage. Those rows can still contribute to spatial coherence if
+    they meet the waveform and comparison support criteria.
     Without a prediction, the illumination proxy is the summed Gaussian
     station density within the same radius, including a unit self term.
 
@@ -338,7 +413,9 @@ def rf_array_weights(
     usable positive illumination. `comparison_grid_source` identifies
     `common_time` or `modeled`, and `comparison_npts` gives the number of grid
     samples. For a modeled grid, `comparison_time_valid` marks complete rows
-    of predictions, independent of waveform support. The common time-grid
+    of predictions, independent of waveform support. `full_source_supported`
+    marks rows whose comparison grid fits the supplied full source range,
+    or is None when no ranges were supplied. The common time-grid
     diagnostics are unset for a modeled grid. The coherence weight is
     exponential in a signed, distance-weighted similarity, shrunk according to
     the effective number of coda neighbors. All calculations use the supplied
@@ -383,6 +460,14 @@ def rf_array_weights(
     else:
         grid, time_valid = _modeled_grid(comparison_times, count, config)
         common_npts = 0
+    source_supported = (
+        None
+        if full_source_lag_ranges is None
+        else _full_source_support(full_source_lag_ranges, count, grid, time_valid)
+    )
+    coherence_time_valid = (
+        time_valid if source_supported is None else time_valid & source_supported
+    )
     proxy = illumination is None
     illumination_value = (
         np.zeros(count)
@@ -399,7 +484,7 @@ def rf_array_weights(
             starts,
             intervals,
             grid,
-            time_valid,
+            coherence_time_valid,
             config.min_coda_relative_rms,
         )
         xyz = _unit_xyz(lats[active], lons[active])
@@ -437,6 +522,7 @@ def rf_array_weights(
         ),
         "comparison_npts": grid.shape[1] if grid is not None else 0,
         "comparison_time_valid": None if comparison_times is None else time_valid,
+        "full_source_supported": source_supported,
         "common_dt": interval if comparison_times is None else None,
         "common_t0": config.window[0] if common_npts else None,
         "common_npts": common_npts,

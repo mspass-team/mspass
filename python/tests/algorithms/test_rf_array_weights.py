@@ -599,3 +599,120 @@ def test_invalid_modeled_grid_is_rejected(grid, message):
             comparison_times=grid,
             config=replace(CONFIG, max_grid_samples=4),
         )
+
+
+def test_common_time_full_source_support_preserves_illumination_and_neutralizes_peers():
+    trace = waveform()
+    values = np.stack([trace, trace, -trace, -trace, -trace])
+    light = [1.0, 2.0, 4.0, 8.0, 16.0]
+    original = score(values, illumination=light)
+    result = score(
+        values,
+        illumination=light,
+        full_source_lag_ranges=[
+            (30.0, 100.0),
+            (29.0, 101.0),
+            None,
+            (30.0, 99.99),
+            (30.0, np.nan),
+        ],
+    )
+    assert original["full_source_supported"] is None
+    assert result["full_source_supported"].tolist() == [True, True, False, False, False]
+    assert result["comparison_time_valid"] is None
+    assert result["coda_valid"].tolist() == [True, True, False, False, False]
+    np.testing.assert_array_equal(result["effective_neighbors"], [1, 1, 0, 0, 0])
+    np.testing.assert_allclose(result["coherence"], [1, 1, 0, 0, 0])
+    np.testing.assert_array_equal(
+        result["weights"][2:], result["illumination_factor"][2:]
+    )
+    for key in ("valid", "coverage", "illumination", "illumination_factor"):
+        np.testing.assert_array_equal(result[key], original[key])
+
+
+def test_modeled_full_source_support_uses_row_bounds_with_fractional_clocks():
+    trace = waveform()
+    values = np.stack([trace, trace, -trace, -trace, -trace])
+    grid = np.tile([30.037, 31.037, 37.437], (len(values), 1))
+    grid[2] += 0.137
+    grid[4, 1] = np.nan
+    limits = np.ma.array(
+        [
+            [30.037, 37.437],
+            [np.nextafter(30.037, np.inf), np.nextafter(37.437, -np.inf)],
+            [30.037, 37.437],
+            [30.037, 37.437],
+            [30.037, 37.437],
+        ],
+        mask=False,
+    )
+    limits.mask[3, 1] = True
+    result = score(
+        values,
+        t0=T0 + 0.037,
+        comparison_times=grid,
+        full_source_lag_ranges=limits,
+    )
+    assert result["comparison_time_valid"].tolist() == [True, True, True, True, False]
+    assert result["full_source_supported"].tolist() == [True, True, False, False, False]
+    assert result["coda_valid"].tolist() == [True, True, False, False, False]
+    np.testing.assert_array_equal(result["effective_neighbors"], [1, 1, 0, 0, 0])
+    np.testing.assert_allclose(result["coherence"], [1, 1, 0, 0, 0])
+    assert result["coverage"].all()
+
+
+def test_source_support_no_eligible_traces_keeps_illumination_weights():
+    trace = waveform()
+    result = score(
+        np.stack([trace, -trace]),
+        illumination=[1.0, 3.0],
+        full_source_lag_ranges=[None, (60.0, 60.0)],
+    )
+    assert not result["full_source_supported"].any()
+    assert not result["coda_valid"].any()
+    assert result["coverage"].all()
+    np.testing.assert_array_equal(result["weights"], result["illumination_factor"])
+
+
+def test_source_range_support_is_independent_of_waveform_validity():
+    trace = waveform()
+    result = score(
+        np.stack([trace, np.zeros_like(trace)]),
+        full_source_lag_ranges=np.array([[30.0, 100.0], [30.0, 100.0]]),
+    )
+    assert result["full_source_supported"].tolist() == [True, True]
+    assert result["valid"].tolist() == [True, False]
+    assert result["coda_valid"].tolist() == [True, False]
+    np.testing.assert_array_equal(result["weights"], [1.0, 0.0])
+
+
+def test_source_range_support_does_not_change_zero_illumination_peer_policy():
+    trace = waveform()
+    result = score(
+        np.stack([trace, -trace]),
+        illumination=[1.0, 0.0],
+        full_source_lag_ranges=[(30.0, 100.0), (30.0, 100.0)],
+    )
+    assert result["coverage"].tolist() == [True, False]
+    assert result["coda_valid"].tolist() == [True, True]
+    np.testing.assert_allclose(result["coherence"], [-1.0, -1.0])
+    assert result["weights"][1] == 0
+
+
+@pytest.mark.parametrize(
+    ("ranges", "message"),
+    [
+        ([(30.0, 100.0)], "inclusive pair"),
+        ([(30.0, 100.0), (31.0,)], "inclusive pair"),
+        ([(30.0, 100.0), 31.0], "inclusive pair"),
+        (np.ones((2, 3)), "inclusive pair"),
+        ({(30.0, 100.0): 0, (31.0, 100.0): 1}, "inclusive pair"),
+        ([(30.0, 100.0), ("31", "100")], "real numbers"),
+        ([(30.0, 100.0), (True, 100.0)], "real numbers"),
+        (np.ones((2, 2), dtype=complex), "real numbers"),
+        ([(30.0, 100.0), (100.0, 30.0)], "ordered"),
+    ],
+)
+def test_invalid_full_source_ranges_are_rejected(ranges, message):
+    with pytest.raises(ValueError, match=f"full_source_lag_ranges.*{message}"):
+        score(np.stack([waveform(), waveform()]), full_source_lag_ranges=ranges)

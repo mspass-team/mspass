@@ -2422,14 +2422,53 @@ the original SV records with the returned weights and the migration
 operator's own travel times. Interpret any apparent improvement using
 target and nearby background in the migrated image.
 
+An RF can extend beyond the delays for which the original analysis
+window contained the entire shifted source. To require that extra
+condition for spatial comparison, pass one inclusive pair of lag
+bounds per trace in ``full_source_lag_ranges``. The following example
+uses the native ``RFdecon_event`` result before further selection or
+reordering. Supply the station coordinates on the input members.
+The output index list maps each surviving RF to its original member.
+
+.. code-block:: python
+
+   by_input = {
+       item["index"]: item["full_source_lag_range_s"]
+       for item in result["diagnostics"]["stations"]
+       if item["status"] == "ok"
+   }
+   members = list(result["ensemble"].member)
+   if not members:
+       raise ValueError("No receiver functions to compare")
+   limits = [by_input[i] for i in result["indices"]]
+   estimate = rf_array_weights(
+       np.stack([np.asarray(m.data)[1] for m in members]),
+       [m.dt for m in members],
+       [m.t0 for m in members],
+       [m["site_lat"] for m in members],
+       [m["site_lon"] for m in members],
+       full_source_lag_ranges=limits,
+   )
+
+Check ``full_source_supported`` alongside ``coda_valid``. A missing
+range or a comparison grid extending outside the range gives neutral
+coherence and excludes that station from comparisons by its neighbors.
+The same rule applies to a modeled delay grid. The waveform remains
+eligible for illumination weighting. If all stations share a long
+source window, the entire event may lose its coherence adjustment.
+Partial source coverage can still capture most of the energy. Omit
+the optional argument to leave this check disabled.
+
 An optional ``illumination`` vector supplies nonnegative relative coverage
 predicted for the same event, station order, and configuration by the
 imaging operator. Supply it only if it measures the sampling or sensitivity
 you intend to balance, on a comparable scale across the gather. The
 illumination factor uses the square root of the ratio of median positive
 illumination to a station's illumination, bounded to [0.5, 2.0] by default.
-An explicit zero or an invalid value gives zero contribution. With no
-supplied vector, illumination is approximated as one plus the sum of Gaussian
+An explicit zero or an invalid value gives zero migration weight. A
+station with usable coda samples can still contribute to its neighbors’
+coherence even when it has no illumination. With no supplied vector,
+illumination is approximated as one plus the sum of Gaussian
 neighbor weights from structurally valid traces. The fraction of this density
 supplied by the neighbors controls how much of the adjustment away from one
 is applied. An isolated station's factor is one. The proxy describes
