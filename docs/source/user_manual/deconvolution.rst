@@ -2102,6 +2102,49 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Limiting concentration within an aperture or an event stack
+"""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
+
+The same stations can contribute to an aperture even when a few of them
+carry most of its weight. To bound this effect, compare the proposed
+weights to the original positive weights on the same support.
+``limit_weight_concentration`` returns normalized shares.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import limit_weight_concentration
+
+   # Three supported receivers and one outside the aperture.
+   native = np.array([1., 1., 1., 0.])
+   proposed = np.array([8., 1., 1., 0.])
+   result = limit_weight_concentration(native, proposed,
+                                       min_effective_fraction=0.8)
+   adjusted = result["shares"] * native.sum()
+   assert result["effective_fold"] >= 0.8 * 3 - 1.e-12
+   assert adjusted[-1] == 0.0
+
+The function mixes the two normalized distributions and retains as much
+of the proposal as the requested fold allows. For normalized shares
+:math:`s_i`, effective fold is :math:`1/\sum_i s_i^2`. The example uses
+80 percent of the original effective fold, an illustrative choice.
+A weight of zero in only one input is a support change. Resolve exclusions
+before applying this bound.
+
+When related earthquakes should count as one source family, sum the
+event weights within each family before calling the function. Pass
+arrays shaped as families by image points, with zero mass for absent
+families. Use the returned ``mixing_fraction`` to combine the original
+and proposed event stacks at each point, after normalizing each stack
+by its own weight sum. For example, if two events belong to the first
+family and one to the second, the family masses are the sums of weights
+for those two groups. Averaging the event amplitudes within each group
+first would define a different estimator. Recompute the bound on each
+subset in a split or deletion test. The bound controls concentration
+only. Inspect illumination, directional coverage and image repeatability
+separately.
+
+
 Estimating how RF noise propagates into an image
 """"""""""""""""""""""""""""""""""""""""""""""""
 

@@ -501,6 +501,107 @@ def combine_aperture_weights(aperture_weights, quality_weights, *, axis=-1):
     }
 
 
+def limit_weight_concentration(reference, proposed, *, min_effective_fraction, axis=0):
+    """Blend proposed and reference shares to preserve effective fold.
+
+    Both inputs must have matching shapes and positive support. The
+    `axis` dimension contains the contributions being combined, such as
+    source-family masses at each grid cell. Normalize each input
+    independently along that axis. Then move as far from the reference
+    shares toward the proposed shares as the fold constraint permits.
+    Set `min_effective_fraction` in (0, 1] to specify the fraction of the
+    reference effective fold to preserve. For normalized shares, fold
+    equals the reciprocal of the sum of squared shares.
+
+    The dict contains `shares` of the input shape, and `mixing_fraction`,
+    `effective_fold`, `reference_effective_fold`, and
+    `proposed_effective_fold` with `axis` removed. A mixing fraction of
+    one uses the proposed shares. Empty bins have zero shares and zero
+    fold, with mixing fraction one. Input masses remain unchanged.
+    """
+
+    def validated_mass(values, name):
+        if np.ma.isMaskedArray(values):
+            raise ValueError(f"{name} must be unmasked")
+        mass = _array(values, name)
+        if not np.isfinite(mass).all() or (mass < 0).any():
+            raise ValueError(f"{name} must contain finite nonnegative weights")
+        if np.any((np.asarray(values) != 0) & (mass == 0)):
+            raise ValueError(f"{name} exceeds the representable weight range")
+        return mass
+
+    reference = validated_mass(reference, "reference")
+    proposed = validated_mass(proposed, "proposed")
+    if reference.shape != proposed.shape:
+        raise ValueError("reference and proposed must have identical shapes")
+    if (
+        not isinstance(axis, Integral)
+        or isinstance(axis, (bool, np.bool_))
+        or not -reference.ndim <= axis < reference.ndim
+    ):
+        raise ValueError("axis must identify a contribution dimension")
+    axis %= reference.ndim
+    if not reference.shape[axis]:
+        raise ValueError("the contribution dimension cannot be empty")
+    if (
+        not _finite_real(min_effective_fraction)
+        or not 0 < float(min_effective_fraction) <= 1
+        or min_effective_fraction > 1
+    ):
+        raise ValueError("min_effective_fraction must be in (0, 1]")
+    fraction = float(min_effective_fraction)
+    support = reference > 0
+    if not np.array_equal(support, proposed > 0):
+        raise ValueError("reference and proposed must have identical positive support")
+
+    def normalize(mass):
+        peak = mass.max(axis=axis, keepdims=True)
+        with np.errstate(under="ignore"):
+            scaled = np.divide(mass, peak, out=np.zeros_like(mass), where=peak > 0)
+            shares, _, fold = _shares_and_fold(scaled, axis)
+        if np.any(support & (shares == 0)):
+            raise ValueError("normalization underflows positive weight shares")
+        return shares, fold
+
+    base, reference_fold = normalize(reference)
+    target, proposed_fold = normalize(proposed)
+    # The quadratic concentration along the interpolation path is convex.
+    # Only bins whose proposed concentration exceeds the budget need a root.
+    with np.errstate(under="ignore"):
+        base_concentration = np.sum(base**2, axis=axis)
+        target_concentration = np.sum(target**2, axis=axis)
+        delta = target - base
+        curvature = np.sum(delta**2, axis=axis)
+        slope = np.sum(base * delta, axis=axis)
+        exceeds = (target_concentration * fraction > base_concentration) & (
+            curvature > 0
+        )
+        # Compute the allowance only where bounded by the proposed
+        # concentration. This avoids overflow for small fold fractions.
+        allowance = np.zeros_like(base_concentration)
+        np.divide(
+            base_concentration * (1 - fraction),
+            fraction,
+            out=allowance,
+            where=exceeds,
+        )
+        root = np.sqrt(slope**2 + curvature * allowance)
+        mixing = np.ones_like(base_concentration)
+        np.divide(allowance, root + slope, out=mixing, where=exceeds & (slope > 0))
+        np.divide(root - slope, curvature, out=mixing, where=exceeds & (slope <= 0))
+        mixing = np.clip(mixing, 0, 1)
+        step = np.expand_dims(mixing, axis=axis)
+        shares, fold = normalize((1 - step) * base + step * target)
+
+    return {
+        "shares": shares,
+        "mixing_fraction": mixing,
+        "effective_fold": fold,
+        "reference_effective_fold": reference_fold,
+        "proposed_effective_fold": proposed_fold,
+    }
+
+
 def rf_moveout_resolution(delays, shaping_wavelet, dt, aperture_weights):
     """Return the dimensionless moveout resolution of a common pulse.
 
