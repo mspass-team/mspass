@@ -1379,6 +1379,37 @@ field.  Benchmark threshold sweeps are therefore important: disabling the
 adaptive upper-tail cutoff can leave many retained coefficients, while an
 overly large fixed floor can remove weak converted phases.
 
+Checking weak arrivals before changing weights
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A converged solve can still omit weak arrivals. To isolate support
+selection, compare the same record with the same regularization and
+iteration limit, changing only ``group_sparse_active_threshold`` to zero.
+This removes the absolute floor. The scaled quantile still applies.
+Inspect ``group_sparse_active_threshold_quantile_value``,
+``group_sparse_active_threshold_used`` and the final number of active
+groups. The floor and the injected amplitude are in different domains.
+Equal numerical values do not imply a detection boundary.
+
+A paired test can measure transfer through the complete processing chain.
+Add and subtract the same small, delayed copy of the local P wavelet on
+SV outside the source and noise windows. Preserve fractional delays and
+the original sample clock. For injected coefficient :math:`a>0`, compare
+the signed response :math:`(R_+ - R_-)/(2a)` with the expected shaped
+pulse. Also inspect :math:`(R_+ + R_-)/2 - R_0`, where :math:`R_0` is the
+unperturbed RF. A large even response indicates that a single linear
+gain does not describe the perturbation well.
+
+Use the solver's ``output_shaping_wavelet()`` for the reference. The native
+frequency-domain GID impulse response uses a unit L2 norm. If a synthetic
+reference has unit peak instead, correct the gain for that scale before
+interpreting amplitude loss. Keep station and event weights fixed from
+the original data and propagate the ideal pulse through the same geometry.
+Finally compare unperturbed images across disjoint source families and
+adjacent background bands. Better pulse recovery alone cannot establish
+an improvement in the observed image.
+
+
 QC and interpretation
 ~~~~~~~~~~~~~~~~~~~~~
 
