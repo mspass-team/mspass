@@ -209,7 +209,8 @@ def test_prepare_rf_event_rejects_mixed_events_and_preserves_dead_ensemble():
 
 
 @pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
-def test_gid_excludes_incompatible_records_before_source_estimation(method):
+@pytest.mark.parametrize("source", ["local", "robust"])
+def test_gid_excludes_incompatible_records_before_source_estimation(method, source):
     def station(i, t0, dt):
         data = _trace(n=7001, dt=dt, t0=t0, seed=i)
         return _member(data, dt=dt, t0=t0, sta=f"N{i}")
@@ -219,20 +220,92 @@ def test_gid_excludes_incompatible_records_before_source_estimation(method):
         + [station(6, -196.0, 0.05), station(7, -200.0, 0.06)]
     )
     before = _snapshot(event)
-    result = rf_event.RFdecon_event(
-        event, min_p_snr=2.0, method=method, source="robust"
-    )
+    result = rf_event.RFdecon_event(event, min_p_snr=2.0, method=method, source=source)
     _assert_unchanged(event, before)
     assert result["status"] == "ok"
     assert result["indices"].tolist() == list(range(6))
-    assert result["diagnostics"]["wavelet"]["robust"].shape == (6, 501)
+    if source == "robust":
+        assert result["diagnostics"]["wavelet"]["robust"].shape == (6, 501)
     assert result["rejected"] == [
         {"index": 6, "reason": "gid_window_coverage"},
         {"index": 7, "reason": "gid_sample_interval"},
     ]
-    for member in result["ensemble"].member:
+    for member, row in zip(
+        result["ensemble"].member, result["diagnostics"]["stations"], strict=True
+    ):
         assert member.live
-        assert member["RFdecon_properties"]["gid_external_wavelet_used"]
+        qc = member["RFdecon_properties"]
+        assert qc["gid_external_wavelet_used"] is (source == "robust")
+        assert qc["gid_analysis_t0"] == pytest.approx(-10.0 + row["index"] * 0.003)
+        assert qc["gid_wavelet_t0"] == pytest.approx(-5.0 + row["index"] * 0.003)
+        assert row["full_source_lag_range_s"] == pytest.approx((-5.0, 100.0))
+        assert "full_source_lag_range_s" not in qc
+
+
+@pytest.mark.parametrize(
+    ("qc", "expected"),
+    [
+        ({}, None),
+        (None, None),
+        ({"gid_wavelet_samples": 9}, None),
+        ({"gid_wavelet_samples": 8}, (-1.28, -1.28)),
+        ({"gid_wavelet_samples": 0}, None),
+        ({"gid_wavelet_samples": True}, None),
+        ({"gid_analysis_t0": np.nan}, None),
+        ({"gid_wavelet_t0": np.inf}, None),
+    ],
+)
+def test_native_lag_range_missing_empty_or_single_lag(monkeypatch, qc, expected):
+    def solve(datum, *, engine, wavelet):
+        if qc is not None:
+            data = {
+                "gid_analysis_t0": -2.015,
+                "gid_analysis_samples": 8,
+                "gid_wavelet_t0": -0.735,
+                "gid_wavelet_samples": 4,
+            }
+            if not qc:
+                del data["gid_wavelet_t0"]
+            datum["RFdecon_properties"] = data | qc
+        return datum
+
+    monkeypatch.setattr(rf_event, "RFdecon", solve)
+    member = _member(_trace(n=7001, dt=0.05, t0=-200.0), dt=0.05, t0=-200.0)
+    result = rf_event.RFdecon_event(_ensemble([member]), min_p_snr=0.0, min_stations=1)
+    assert result["status"] == "ok"
+    assert result["indices"].tolist() == [0]
+    row = result["diagnostics"]["stations"][0]
+    if expected is None:
+        assert row["full_source_lag_range_s"] is None
+    else:
+        assert row["full_source_lag_range_s"] == pytest.approx(expected)
+
+
+def test_native_lag_range_uses_only_final_retry_metadata(monkeypatch):
+    def solve(datum, *, engine, wavelet):
+        retry = engine.md.get_long("maximum_iterations") == 2
+        datum["RFdecon_properties"] = {
+            "gid_stop_reason": "converged" if retry else "max_iterations",
+            "gid_analysis_t0": -2.015,
+            "gid_analysis_samples": 8 if retry else 3,
+            "gid_wavelet_t0": -0.735,
+            "gid_wavelet_samples": 4,
+        }
+        return datum
+
+    monkeypatch.setattr(rf_event, "RFdecon", solve)
+    member = _member(_trace(n=7001, dt=0.05, t0=-200.0), dt=0.05, t0=-200.0)
+    result = rf_event.RFdecon_event(
+        _ensemble([member]),
+        min_p_snr=0.0,
+        min_stations=1,
+        gid_options={"gid_parameters": {"maximum_iterations": 1}},
+        retry_max_iterations=2,
+    )
+    assert result["diagnostics"]["retried_indices"].tolist() == [0]
+    row = result["diagnostics"]["stations"][0]
+    assert row["initial_qc"]["gid_analysis_samples"] == 3
+    assert row["full_source_lag_range_s"] == pytest.approx((-1.28, -1.08))
 
 
 def test_conditioning_precedes_cropping_and_preserves_original():

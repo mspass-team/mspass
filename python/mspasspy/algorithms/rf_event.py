@@ -1,6 +1,7 @@
 """Prepare one event of preprocessed FST seismograms for array RF estimation."""
 
 from collections import Counter
+from collections.abc import Mapping
 from hashlib import sha256
 from math import isfinite
 from numbers import Integral, Real
@@ -827,6 +828,33 @@ def _event_retry_processor(method, processor, limit):
     return retry
 
 
+def _full_source_lag_range(qc, dt):
+    if not isinstance(qc, Mapping):
+        return None
+    analysis_t0 = qc.get("gid_analysis_t0")
+    wavelet_t0 = qc.get("gid_wavelet_t0")
+    analysis_samples = qc.get("gid_analysis_samples")
+    wavelet_samples = qc.get("gid_wavelet_samples")
+    if not (_finite(dt) and dt > 0 and _finite(analysis_t0) and _finite(wavelet_t0)):
+        return None
+    if (
+        any(
+            not isinstance(value, Integral) or isinstance(value, (bool, np.bool_))
+            for value in (analysis_samples, wavelet_samples)
+        )
+        or not 1 <= wavelet_samples <= analysis_samples
+    ):
+        return None
+    start = float(analysis_t0) - float(wavelet_t0)
+    # Sample counts determine the difference between the two grid spans.
+    # Computing that difference directly preserves a single-lag interval.
+    try:
+        end = start + (int(analysis_samples) - int(wavelet_samples)) * float(dt)
+    except OverflowError:
+        return None
+    return (start, end) if isfinite(start) and isfinite(end) else None
+
+
 def _native_event_solve(member, processor, external, row):
     processor.clear_external_wavelet()
     processor.clear_external_noise()
@@ -875,6 +903,10 @@ def _native_event_rows(
                     retry_processor,
                     external,
                     {"index": row["index"], "initial_qc": row["qc"]},
+                )
+            if rf is not None:
+                row["full_source_lag_range_s"] = _full_source_lag_range(
+                    row.get("qc"), rf.dt
                 )
             yield rf, row
     finally:
@@ -938,6 +970,15 @@ def RFdecon_event(
     diagnostics. diagnostics["retried_indices"] identifies these stations
     in the input order. The returned RF and its QC come from the final
     solve, which can still hit the cap. The default performs no retry.
+
+    Each successful native GID station diagnostic includes
+    ``full_source_lag_range_s``, an inclusive (first, last) pair of
+    P-relative delays in seconds. These are the shifts for which the
+    entire selected source fits inside the analysis samples. The range
+    uses the source and analysis grid metadata from the final solve
+    and is None for unavailable or invalid metadata or empty support.
+    It describes physical source coverage. The native solver's search
+    uses its own effective impulse response and lag rules.
 
     Preparation options follow prepare_rf_event, including exclusive
     min_p_snr or p_detection options. See diagnostics["p_detection"] for the

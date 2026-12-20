@@ -1949,6 +1949,33 @@ positive excess energy from 0 to 100 s gives a station duration.
 The event end is the upper median duration plus five seconds, limited
 to 20 through 100 s. The start remains at −5 s.
 
+For a successful NS-GID or group sparse solve, check whether a
+conversion of interest could contain the complete source waveform.
+Use its modeled delay at each input station, in seconds relative to P.
+The example keeps the original ensemble indices, including when
+preparation rejected some stations.
+
+.. code-block:: python
+
+   if estimate["status"] == "ok":
+       for row in result["diagnostics"].get("stations", []):
+           if row["status"] != "ok":
+               continue
+           i = row["index"]
+           limits = row["full_source_lag_range_s"]
+           delay = modeled_delays[i]
+           covered = limits is not None and limits[0] <= delay <= limits[1]
+           print(i, limits, covered)
+
+Here ``modeled_delays`` contains one predicted delay per original member.
+The lower bound is the analysis start minus the wavelet start. The upper
+bound is the difference of their last sample times. Both use the actual
+sample grids of the final solve, including a retry. A single possible
+delay has equal bounds. Missing or invalid timing information or a
+source longer than the analysis interval yields ``None``. The diagnostic
+does not reject the station. Partial coverage may still include most of
+the source energy, and full coverage alone cannot establish RF quality.
+
 Inspect ``estimate["median_early_energy_fraction"]`` before comparing
 source windows. For each contributing station, the estimator subtracts
 the same pre-P longitudinal median and divides energy from −5 to 20 s
