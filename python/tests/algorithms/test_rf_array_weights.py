@@ -763,3 +763,105 @@ def test_source_range_support_does_not_change_zero_illumination_peer_policy():
 def test_invalid_full_source_ranges_are_rejected(ranges, message):
     with pytest.raises(ValueError, match=f"full_source_lag_ranges.*{message}"):
         score(np.stack([waveform(), waveform()]), full_source_lag_ranges=ranges)
+
+
+@pytest.mark.parametrize("predicted", [False, True])
+@pytest.mark.parametrize("modeled", [False, True])
+def test_station_mask_matches_running_on_the_retained_rows(predicted, modeled):
+    trace = waveform()
+    values = np.stack([trace, -trace, 2 * trace, trace, np.zeros_like(trace)])
+    mask = np.array([True, False, True, False, True])
+    parameters = {
+        "dt": np.array([DT, 0.7, DT, 0.5, DT]),
+        "t0": np.full(len(values), T0),
+        "latitudes": np.zeros(len(values)),
+        "longitudes": np.array([0.0, 0.1, 0.6, 0.2, 0.3]),
+        "full_source_lag_ranges": np.array(
+            [[30.0, 100.0], [31.0, 99.0], [30.0, 100.0], [30.0, 100.0], [31.0, 99.0]]
+        ),
+    }
+    if predicted:
+        parameters["illumination"] = np.array([1.0, 0.125, 4.0, 32.0, 2.0])
+    if modeled:
+        parameters["comparison_times"] = np.tile([30.0, 60.0, 100.0], (len(values), 1))
+        parameters["comparison_times"][3, 1] = np.nan
+
+    result = score(values, station_mask=mask, **parameters)
+    subset = score(
+        values[mask], **{key: value[mask] for key, value in parameters.items()}
+    )
+    np.testing.assert_array_equal(result["valid"], [True, True, True, True, False])
+    for key, reference in subset.items():
+        if isinstance(reference, np.ndarray):
+            np.testing.assert_array_equal(result[key][mask], reference, err_msg=key)
+        else:
+            assert result[key] == reference, key
+    for key in (
+        "weights",
+        "illumination",
+        "coverage",
+        "coda_valid",
+        "effective_neighbors",
+    ):
+        assert not np.any(result[key][~mask]), key
+    returned = result["station_mask"]
+    assert not np.shares_memory(returned, mask)
+    mask[:] = False
+    np.testing.assert_array_equal(returned, [True, False, True, False, True])
+
+
+@pytest.mark.parametrize("illumination", [None, [1.0, 2.0, 4.0, 8.0]])
+def test_excluding_stations_changes_neighbor_votes_before_masking_weights(illumination):
+    trace = waveform()
+    values = np.stack([trace, trace, -trace, -trace])
+    mask = np.array([True, True, False, False])
+    initial = score(values, illumination=illumination)
+    screened = score(values, illumination=illumination, station_mask=mask)
+    after_voting = np.where(mask, initial["weights"], 0.0)
+
+    np.testing.assert_array_equal(initial["station_mask"], True)
+    assert np.all(initial["coherence"][mask] < 0)
+    np.testing.assert_allclose(screened["coherence"][mask], 1.0)
+    assert np.all(screened["weights"][mask] > after_voting[mask])
+
+
+@pytest.mark.parametrize("modeled", [False, True])
+@pytest.mark.parametrize("illumination", [None, [1.0, 2.0]])
+def test_all_false_station_mask_preserves_row_identity(modeled, illumination):
+    trace = waveform()
+    delays = [[30.0, 50.0, 90.0]] * 2 if modeled else None
+    result = score(
+        np.stack([trace, -trace]),
+        dt=[DT, 0.5],
+        illumination=illumination,
+        comparison_times=delays,
+        full_source_lag_ranges=[(30.0, 100.0)] * 2,
+        station_mask=[False, False],
+    )
+    np.testing.assert_array_equal(result["valid"], True)
+    for key in ("station_mask", "coverage", "coda_valid", "weights", "illumination"):
+        np.testing.assert_array_equal(result[key], np.zeros(2), err_msg=key)
+    np.testing.assert_array_equal(result["full_source_supported"], modeled)
+    assert result["common_dt"] is None
+    assert result["comparison_npts"] == (3 if modeled else 0)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        False,
+        [True],
+        [True, True, False],
+        [[True, True]],
+        [True, 1],
+        [1, 0],
+        [1.0, 0.0],
+        [True, None],
+        [False, np.nan],
+        ["yes", "no"],
+        np.ma.array([True, False], mask=[False, True]),
+    ],
+)
+def test_station_mask_requires_one_present_boolean_per_trace(invalid):
+    with pytest.raises(ValueError, match="station_mask.*Boolean"):
+        score(np.stack([waveform(), waveform()]), station_mask=invalid)

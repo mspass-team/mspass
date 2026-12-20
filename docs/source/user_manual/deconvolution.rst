@@ -2517,6 +2517,19 @@ The output index list maps each surviving RF to its original member.
        full_source_lag_ranges=limits,
    )
 
+To keep the original row order while applying a QC or operator selection,
+pass ``station_mask=accepted`` to ``rf_array_weights``. Construct
+``accepted`` as a Boolean vector with one entry per output member. If
+the mask was built on the input ensemble before deconvolution, index it
+with ``result["indices"]`` before passing it here. Align illumination,
+modeled delays, source lag limits and the migration aperture with these
+same output members. False rows have zero weight and take no part in
+sample-interval matching, neighbor comparisons, proxy station density
+or estimation of the median predicted illumination. The returned
+``station_mask`` records this selection independently of input
+``valid``. Apply the mask during estimation to keep rejected waveforms
+from influencing their neighbors.
+
 Check ``full_source_supported`` alongside ``coda_valid``. A missing
 range or a comparison grid extending outside the range gives neutral
 coherence and excludes that station from comparisons by its neighbors.
@@ -2566,15 +2579,15 @@ for comparison.
 Matching the output rays alone can leave a different set of stations
 inside each stack. To isolate weighting from station selection, apply
 the same Boolean acceptance mask to the native taper before normalizing
-either arm. For a station vector ``accepted`` in the same order as the
-last axis of ``native_aperture``, use
+either arm. With the last axis of ``native_aperture`` following the
+order of the rows used to compute ``estimate``, use
 
 .. code-block:: python
 
    import numpy as np
 
    factors = np.asarray(estimate["weights"])
-   keep = np.asarray(accepted, dtype=bool) & (factors > 0)
+   keep = estimate["station_mask"] & (factors > 0)
    common = np.where(keep, native_aperture, 0.0)
    control = combine_aperture_weights(common, np.ones_like(factors))
    candidate = combine_aperture_weights(common, factors)

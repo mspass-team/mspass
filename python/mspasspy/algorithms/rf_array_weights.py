@@ -367,6 +367,7 @@ def rf_array_weights(
     config=None,
     comparison_times=None,
     full_source_lag_ranges=None,
+    station_mask=None,
 ):
     """Compute soft weights on SV receiver functions of one earthquake.
 
@@ -379,6 +380,13 @@ def rf_array_weights(
     contribute to migration. The same applies when coda RMS is below
     min_coda_relative_rms times a robust amplitude of the full SV trace.
     Invalid traces receive zero weight.
+
+    Supply an optional one-dimensional Boolean `station_mask` in the
+    input station order. False rows remain in the output but take no part
+    in interval matching, neighbor comparisons, station density or the
+    illumination adjustment. Those rows have zero weight, with
+    `coda_valid` and `coverage` false. Missing mask entries are invalid.
+    All rows are selected when the mask is omitted.
 
     Optionally supply `comparison_times` as a trace-by-grid array of modeled
     P-relative delays in seconds. Each column must represent the same ordered
@@ -408,7 +416,8 @@ def rf_array_weights(
     station density within the same radius, including a unit self term.
 
     Return a dict of trace-aligned diagnostics and unnormalized weights.
-    `valid` identifies usable waveform and geometry inputs, `coda_valid`
+    `valid` identifies usable waveform and geometry inputs independently
+    of the returned Boolean `station_mask`. `coda_valid`
     identifies traces eligible for comparisons, and `coverage` indicates
     usable positive illumination. `comparison_grid_source` identifies
     `common_time` or `modeled`, and `comparison_npts` gives the number of grid
@@ -429,6 +438,13 @@ def rf_array_weights(
     if sv.ndim != 2 or sv.shape[1] == 0:
         raise ValueError("sv must be a trace-by-sample array")
     count, npts = sv.shape
+    if station_mask is None:
+        selected = np.ones(count, dtype=bool)
+    else:
+        mask = np.asanyarray(station_mask)
+        if mask.shape != (count,) or mask.dtype.kind != "b" or np.ma.is_masked(mask):
+            raise ValueError("station_mask must have one Boolean value per trace")
+        selected = np.array(mask, dtype=bool, copy=True)
     intervals = _vector(dt, count, "dt", allow_scalar=True)
     starts = _vector(t0, count, "t0", allow_scalar=True)
     lats = _vector(latitudes, count, "latitudes")
@@ -448,7 +464,8 @@ def rf_array_weights(
         & np.isfinite(sv).all(axis=1)
         & np.any(sv != 0, axis=1)
     )
-    active = np.flatnonzero(valid)
+    eligible = valid & selected
+    active = np.flatnonzero(eligible)
     interval = _matching_interval(intervals[active])
     if comparison_times is None:
         common_grid = _common_grid(config, interval)
@@ -493,7 +510,7 @@ def rf_array_weights(
         )
         if proxy:
             illumination_value[active] = density
-    coverage = valid & (illumination_value > 0) & np.isfinite(illumination_value)
+    coverage = eligible & (illumination_value > 0) & np.isfinite(illumination_value)
     illumination_value[~coverage] = 0
     factor = _illumination_correction(illumination_value, coverage, config, proxy)
     shrink = np.divide(
@@ -513,6 +530,7 @@ def rf_array_weights(
         "illumination": illumination_value,
         "illumination_factor": factor,
         "valid": valid,
+        "station_mask": selected,
         "coda_valid": coherent_coda,
         "coverage": coverage,
         "configuration": asdict(config),
