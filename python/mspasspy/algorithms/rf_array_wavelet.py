@@ -43,6 +43,11 @@ def _rms(array, axis=-1):
     return np.sqrt(np.mean(array**2, axis=axis))
 
 
+def _centered_rms(array):
+    residual = array - array[0]
+    return _rms(residual - residual.mean())
+
+
 def _window_filter(rows, sos):
     if sos is None:
         return rows
@@ -247,8 +252,11 @@ def estimate_array_wavelets(
         - `shared` places the training template on the held receiver's grid
           with the signed gain and residual lag estimated in its early window.
         - `mean` is the signed arithmetic mean of the unit-RMS training
-          traces on the common P grid, rescaled to the receiver's early-window
-          RMS without a residual lag or polarity fit.
+          traces on the common P grid. Scale the full template by the ratio
+          of centered RMS amplitudes of the raw receiver and the resampled
+          template over their common early samples. The diagnostic uses
+          the original grid and polarity. A flat early trace, a flat
+          template or insufficient common support returns zeros.
         - `local` is the receiver's centered, end-tapered input.
 
         The per-station diagnostics are `lag` in seconds (positive means
@@ -366,7 +374,8 @@ def estimate_array_wavelets(
         )
     snr = np.maximum(snr, -1e4)
 
-    result = {key: source.copy() for key in ("robust", "shared", "mean", "local")}
+    result = {key: source.copy() for key in ("robust", "shared", "local")}
+    result["mean"] = np.zeros_like(source)
     result["shared"] *= local_scale[:, None]
     result["fallback"] = np.ones(n, dtype=bool)
     result.update(
@@ -402,9 +411,17 @@ def estimate_array_wavelets(
         for i in held:
             if simple is not None:
                 mean = _resample(simple, common, time[i])
-                rms = _rms(mean[native_fit[i]])
-                if rms:
-                    result["mean"][i] = mean * (local_rms[i] / rms)
+                mean_fit = (
+                    native_fit[i] & (time[i] >= common[0]) & (time[i] <= common[-1])
+                )
+                if np.count_nonzero(mean_fit) >= 4:
+                    target, scale = _scaled(wavelets[i, mean_fit])
+                    target_rms = _centered_rms(target)
+                    template_rms = _centered_rms(mean[mean_fit])
+                    if target_rms > 0 and template_rms > 0:
+                        result["mean"][i] = (
+                            mean * (target_rms / template_rms) * scale.item()
+                        )
             result["training_ess"][i] = ess
             if shared is None:
                 continue
@@ -440,7 +457,7 @@ def estimate_array_wavelets(
                 abs(corr),
                 dt,
             )
-    for key in ("robust", "mean", "local"):
+    for key in ("robust", "local"):
         result[key] *= local_scale[:, None]
     if any(not np.isfinite(values).all() for values in result.values()):
         raise ValueError("estimated source wavelets exceed the floating point range")

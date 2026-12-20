@@ -2673,6 +2673,15 @@ that taper would allow a late pulse to affect the early gain and lag.
 The held fit therefore uses untapered early samples. The training
 beam and local wavelet keep their original taper.
 
+For a simple control use ``mean``, the arithmetic average of the
+normalized training traces on their common P grid. It uses neither
+a fitted residual shift nor a polarity correction at the held station.
+Its scale matches the centered RMS of the held early samples on the
+overlap with the training grid. Samples outside the fit interval
+cannot set the amplitude of this control. A flat early target, a
+constant training mean in the overlap or insufficient overlap gives
+a zero control. Exclude such rows when computing normalized similarity.
+
 To test a forecast on later samples, use ``shared`` and exclude rows
 marked ``fallback``. A fallback copies the local waveform and would
 give spurious agreement. The blended ``robust`` output uses later

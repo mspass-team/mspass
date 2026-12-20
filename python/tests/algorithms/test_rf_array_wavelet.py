@@ -151,7 +151,15 @@ def test_long_window_fit_is_independent_of_held_tail(tail_size):
     actual = estimate_array_wavelets(altered, noise, DT, t0, folds)
 
     assert not first["fallback"][held].any()
-    for key in ("lag", "gain", "correlation", "shared", "training_ess", "fallback"):
+    for key in (
+        "lag",
+        "gain",
+        "correlation",
+        "shared",
+        "mean",
+        "training_ess",
+        "fallback",
+    ):
         np.testing.assert_array_equal(actual[key][held], first[key][held])
     assert not np.array_equal(actual["local"][held], first["local"][held])
 
@@ -172,10 +180,14 @@ def test_long_window_held_fit_preserves_physical_affine_gain():
         ("correlation", -1),
         ("gain", -2.5),
         ("shared", -2.5),
+        ("mean", 2.5),
     ):
         np.testing.assert_allclose(
             changed[key][held], factor * initial[key][held], atol=2e-12
         )
+    np.testing.assert_allclose(
+        np.std(changed["mean"][held, fit]), np.std(wavelets[held, fit]), rtol=1e-14
+    )
 
 
 def test_flat_held_fit_with_nonzero_full_waveform_falls_back():
@@ -186,10 +198,23 @@ def test_flat_held_fit_with_nonzero_full_waveform_falls_back():
         wavelets, np.zeros_like(wavelets), DT, time[0], [0, 0, 1]
     )
     assert result["fallback"][2]
+    np.testing.assert_array_equal(result["mean"][2], 0.0)
     for key in ("lag", "gain", "correlation", "shared_fraction"):
         assert result[key][2] == 0.0
     for key in ("shared", "robust"):
         np.testing.assert_array_equal(result[key][2], result["local"][2])
+
+
+def test_cancelling_training_mean_returns_zero_diagnostic():
+    time = -5.0 + DT * np.arange(2101)
+    pulse = _pulse(time)
+    wavelets = np.stack([pulse, -pulse, pulse])
+    result = estimate_array_wavelets(
+        wavelets, np.zeros_like(wavelets), DT, time[0], [0, 0, 1]
+    )
+    assert not result["fallback"][2]
+    np.testing.assert_array_equal(result["mean"][2], 0.0)
+    assert np.any(result["local"][2])
 
 
 def test_no_common_fit_support_is_rejected():
