@@ -371,6 +371,11 @@ def rf_array_weights(
 ):
     """Compute soft weights on SV receiver functions of one earthquake.
 
+    Estimating coherence from the same samples used in a stack can
+    increase its power even for random station polarities. Check the
+    result against independent weights and held-out events before
+    interpreting an amplitude increase as signal recovery.
+
     Supply a real trace-by-sample array, one station latitude and longitude
     per trace in degrees (longitudes in [-180, 360]), and sample intervals
     dt and P-relative start times

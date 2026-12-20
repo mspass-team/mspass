@@ -2882,6 +2882,63 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Checking for bias from reusing the coda
+"""""""""""""""""""""""""""""""""""""""
+
+When the samples used to estimate coherence also enter the stack,
+chance agreement can increase the stacked power. This can happen even
+when the station set, illumination and distribution of effective fold
+are identical. The following example enumerates all eight assignments
+of independent random polarities to three stations with a common pulse.
+The expected signed stack is zero by symmetry.
+
+.. code-block:: python
+
+   from itertools import product
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import rf_array_weights
+
+   # Each row is a possible assignment of independent station polarities.
+   signs = np.array(list(product([-1.0, 1.0], repeat=3)))
+   time = np.arange(0.0, 120.0, 0.1)
+   pulse = np.exp(-((time - 55.0) / 2.0) ** 2)
+   shares = []
+   for sign in signs:
+       estimate = rf_array_weights(
+           sign[:, None] * pulse,
+           0.1, 0.0, [0.0, 0.0, 0.0], [-0.5, 0.0, 0.5],
+           illumination=np.ones(3),
+       )
+       weights = estimate["weights"]
+       shares.append(weights / weights.sum())
+
+   # Rows choose the data to stack. Columns choose the weight estimate.
+   amplitudes = signs @ np.asarray(shares).T
+   reuse_power = np.mean(np.diag(amplitudes) ** 2)
+   independent_power = np.mean(amplitudes ** 2)
+   np.testing.assert_allclose(
+       independent_power, np.mean(np.sum(np.square(shares), axis=1))
+   )
+   assert reuse_power > independent_power
+
+The diagonal pairs each stack with its own coherence weights. Averaging
+over the entire matrix instead pairs every stack with every possible
+weight vector, so the weights and polarities are independent. Both
+comparisons use each weight vector equally often. With the default
+configuration the mean squared amplitude is about 0.65 on the diagonal
+and 0.38 over the entire matrix.
+
+For a migration check, draw two independent sets of station polarities
+per event. Migrate the first signed gather twice, once with weights
+estimated on that gather and once with weights estimated on the other
+signed gather. Hold the station mask, ray geometry, aperture and
+illumination fixed. Repeat the draws and compare the resulting image
+power on common support. Random signs disrupt coherent noise as well
+as conversions, so this diagnostic cannot supply a correction factor
+for observed amplitudes. Check repeatability on independent events
+before interpreting larger amplitudes as better recovery.
+
+
 Comparing precision across events
 """""""""""""""""""""""""""""""""
 
