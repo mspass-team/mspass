@@ -1,5 +1,6 @@
 """Estimate cross-fitted incident-P source wavelets for receiver functions."""
 
+from itertools import combinations
 from numbers import Real
 
 import numpy as np
@@ -11,7 +12,7 @@ from scipy.signal.windows import tukey
 from .rf_array_decon import _real_array
 
 
-__all__ = ["estimate_array_wavelets"]
+__all__ = ["estimate_array_wavelets", "estimate_array_wavelet_consensus"]
 
 
 _ITERATIONS = 3
@@ -439,3 +440,127 @@ def estimate_array_wavelets(
     if any(not np.isfinite(values).all() for values in result.values()):
         raise ValueError("estimated source wavelets exceed the floating point range")
     return result
+
+
+def _consensus_support(result, max_shift):
+    supported = ~result["fallback"]
+    if max_shift > 0:
+        tolerance = min(1e-10, max_shift * 0.01)
+        supported = supported & (np.abs(result["lag"]) < max_shift - tolerance)
+    return supported
+
+
+def _pair_agreement(left, right, supported):
+    left_peak = np.max(np.abs(left), axis=1)
+    right_peak = np.max(np.abs(right), axis=1)
+    use = supported & (left_peak > 0) & (right_peak > 0)
+    scale = np.maximum(left_peak[use], right_peak[use])[:, None]
+    a, b = left[use] / scale, right[use] / scale
+    result = np.zeros(len(left))
+    result[use] = np.clip(2 * (a * b).sum(axis=1) / (a**2 + b**2).sum(axis=1), 0, 1)
+    return result
+
+
+def estimate_array_wavelet_consensus(
+    wavelets,
+    noise,
+    dt,
+    t0,
+    folds,
+    *,
+    fit_window=(-2.0, 6.0),
+    max_shift=1.0,
+    alignment_band=(0.05, 1.0),
+    quality_weights=None,
+):
+    """Estimate a raw-anchored incident-P wavelet using split agreement.
+
+    Inputs follow :func:`estimate_array_wavelets`, with exactly five
+    distinct integer station-fold labels. Direct-P wavelets and disjoint
+    pre-event noise must be in common native units. The caller supplies the
+    actual fractional P-relative start of each wavelet and the fold labels.
+    The source estimate remains on each receiver's unchanged input grid.
+
+    For each held fold, partition the other four folds into two groups of
+    two in each of the three possible ways. Run the same beam estimator
+    for each of the ten distinct training pairs, retaining predictions
+    only for stations outside that training pair. For a pair of predictions
+    u and v, agreement is max(0, 2 dot(u, v) / (dot(u, u) + dot(v, v))).
+    Zero-energy predictions and fallbacks give zero. Positive shift limits
+    also exclude estimates at the boundary. With max_shift=0, the clock
+    is fixed and there is no boundary exclusion.
+
+    Returns the original four-fold estimator dictionary plus `consensus`
+    (n_stations, n_samples), `agreement` (n_stations,) and
+    `pair_agreement` (n_stations, 3). The three columns are ordered by the
+    sorted label paired with the smallest of the four training labels.
+    Relabelling folds can permute these columns. The final agreement is
+    their median, set to zero if the four-fold estimate falls back or hits
+    the shift boundary. Consensus equals the raw input plus agreement
+    times (robust minus local). At agreement zero it exactly preserves the
+    original wavelet values in the working precision.
+
+    Both predictions in each pair fit gain and lag on the same held
+    receiver's early P. Their training stations are disjoint, but their
+    seismic paths and noise can be correlated. Agreement measures
+    reproducibility of the fitted shared predictions and cannot establish
+    ground-truth source recovery. This method makes eleven estimator calls
+    per event, including the original four-fold estimate.
+    """
+    labels = np.asanyarray(folds)
+    if (
+        labels.ndim != 1
+        or np.ma.is_masked(labels)
+        or labels.dtype.kind not in "iu"
+        or len(np.unique(labels)) != 5
+    ):
+        raise ValueError(
+            "folds must contain exactly five distinct integer station groups"
+        )
+
+    wavelets = _real_array(wavelets, "wavelets")
+    options = dict(
+        fit_window=fit_window,
+        max_shift=max_shift,
+        alignment_band=alignment_band,
+        quality_weights=quality_weights,
+    )
+    original = estimate_array_wavelets(wavelets, noise, dt, t0, labels, **options)
+    unique = np.unique(labels).tolist()
+    predictions = {}
+    for pair in combinations(unique, 2):
+        training = np.isin(labels, np.asarray(pair, dtype=labels.dtype))
+        binary = (~training).astype(int)
+        result = estimate_array_wavelets(wavelets, noise, dt, t0, binary, **options)
+        predictions[pair] = (
+            result["shared"],
+            ~training & _consensus_support(result, max_shift),
+        )
+
+    pair_agreement = np.zeros((len(labels), 3))
+    for held in unique:
+        other = [label for label in unique if label != held]
+        target = labels == held
+        for column, partner in enumerate(other[1:]):
+            a = (other[0], partner)
+            b = tuple(label for label in other if label not in a)
+            u, valid_u = predictions[a]
+            v, valid_v = predictions[b]
+            pair_agreement[target, column] = _pair_agreement(
+                u[target], v[target], (valid_u & valid_v)[target]
+            )
+    agreement = np.where(
+        _consensus_support(original, max_shift), np.median(pair_agreement, axis=1), 0.0
+    )
+    consensus = wavelets.copy()
+    use = agreement > 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        consensus[use] += agreement[use, None] * (
+            original["robust"][use] - original["local"][use]
+        )
+    if not np.isfinite(consensus).all():
+        raise ValueError("consensus wavelets exceed the floating point range")
+    original.update(
+        consensus=consensus, agreement=agreement, pair_agreement=pair_agreement
+    )
+    return original

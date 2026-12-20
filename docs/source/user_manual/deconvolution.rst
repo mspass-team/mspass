@@ -2033,6 +2033,52 @@ perturbations and compare migration on the same geometric support
 before changing production settings.
 
 
+Checking the beam with disjoint station groups
+""""""""""""""""""""""""""""""""""""""""""""""
+
+Use the experimental ``estimate_array_wavelet_consensus`` when you want to
+check how much the fitted P waveform depends on the choice of training
+stations. It takes the same inputs as ``estimate_array_wavelets`` and
+requires exactly five populated station groups. Keep repeated records
+from the same station together. Distribute the aperture across the groups
+if you want to compare estimates with similar illumination.
+
+For each held group, divide the other four groups into two pairs in all
+three possible ways. Each pair supplies a separate prediction of the
+incident P wave at the receiver. A signed, energy-normalized inner product
+penalizes differences in waveform, polarity and amplitude. A failed
+prediction or a fit at a positive search limit gives that comparison
+zero weight. Both predictions use the held receiver's early P to fit
+gain and lag. They can also share source-side coda or coherent noise.
+
+The median of the three nonnegative scores controls how much of the
+array correction to apply. An unusable fit from the full set of training
+stations sets this median to zero. The returned ``consensus`` wavelet
+equals the **original input** plus ``agreement`` times the difference
+between ``robust`` and ``local``. At zero agreement the input is preserved,
+including its original mean and ends. At unit agreement the correction
+still retains the difference between the original and tapered inputs.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_array_wavelet import estimate_array_wavelet_consensus
+
+   # Reuse the synthetic records above, with one record per station.
+   five_groups = np.arange(n) % 5
+   checked = estimate_array_wavelet_consensus(direct, noise, dt, starts, five_groups)
+   assert checked["pair_agreement"].shape == (n, 3)
+   keep = checked["agreement"] == 0
+   np.testing.assert_array_equal(checked["consensus"][keep], direct[keep])
+
+To use this result with either GID solver, set ``samples`` in
+``external_source`` above to ``checked["consensus"][i]``. This check
+calls the beam estimator eleven times per event. Use ``agreement`` to
+inspect the stability of the fitted predictions. It is neither a
+probability of a correct source estimate nor a reason to reject a trace
+by itself. A stable source estimate can still yield a poor RF. Check
+solver convergence, zero outputs and independent image repeatability.
+
+
 Joint array deconvolution for a single event
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -101,7 +101,7 @@ rf_array_wavelet
 ----------------
 
 .. automodule:: mspasspy.algorithms.rf_array_wavelet
-   :members: estimate_array_wavelets
+   :members: estimate_array_wavelets, estimate_array_wavelet_consensus
 
 
 rf_array_weights
