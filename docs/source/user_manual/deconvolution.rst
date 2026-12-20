@@ -1472,6 +1472,43 @@ Gaussian and the reference RF with the Ricker. Both then have the
 same combined response. This check does not require inverse filtering.
 
 
+The following example takes one real RF with sample interval ``dt`` in
+seconds. It assumes the reference Gaussian has unit DC gain and scales
+the target Ricker to unit discrete energy. Use the archived width
+convention and a well sampled target. Check edge effects by increasing
+the padding and exclude unsupported lags. The output keeps the input
+sample times, including any fractional offset from zero.
+
+.. code-block:: python
+
+   import numpy as np
+   from scipy.fft import irfft, rfft, rfftfreq
+
+   def gaussian_to_ricker(samples, dt, a, f0):
+       x = np.asarray(samples, dtype=float)
+       if x.ndim != 1 or x.size < 2 or not np.isfinite(x).all():
+           raise ValueError("Expected a finite RF vector")
+       if not np.isfinite([dt, a, f0]).all() or dt <= 0:
+           raise ValueError("Check sampling interval and frequencies")
+       if not 0 < f0 < min(a / np.pi, 0.5 / dt):
+           raise ValueError("Choose a narrower, sub-Nyquist Ricker")
+       n = 2 * x.size
+       f = rfftfreq(n, dt)
+       u = (f / f0) ** 2
+       scale = np.linalg.norm(irfft(u * np.exp(-u), n))
+       if not np.isfinite(scale) or scale == 0:
+           raise ValueError("Target wavelet is unresolved")
+       h = u * np.exp(-u * (1 - (np.pi * f0 / a) ** 2))
+       return irfft(rfft(x, n) * (h / scale), n)[:x.size]
+
+For a zero-lag diagnostic, plot R/Z and Z/Z in station order beside the
+reshaped radial reference. Use a common lag grid without moving peaks.
+Normalize each trace over a fixed long interval for display only. A
+short source window can leave a later, stronger pulse in Z/Z and make
+the direct peak look small. Report how many traces lack a measurable
+positive peak and keep them in waveform comparisons where defined.
+
+
 Checking weak arrivals before changing weights
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
