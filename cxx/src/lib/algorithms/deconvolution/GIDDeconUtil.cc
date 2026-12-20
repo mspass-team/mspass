@@ -1412,7 +1412,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   result.active_threshold_quantile = active_threshold_quantile;
   result.objective_initial = objective(x);
   double prev_objective = result.objective_initial;
-  for (int iter = 1; iter <= max_iterations; ++iter) {
+  auto update_gradient = [&]() {
     fill(gradient.begin(), gradient.end(), 0.0);
     double *g0 = gradient.data();
     double *g1 = g0 + npts;
@@ -1439,6 +1439,9 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       g2[j] = sum2;
     }
 
+  };
+  for (int iter = 1; iter <= max_iterations; ++iter) {
+    update_gradient();
     const double shrink_threshold = lambda * step;
     fill(xnew.begin(), xnew.end(), 0.0);
     const double *x0 = x.data();
@@ -1478,6 +1481,34 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       break;
     }
     prev_objective = current_objective;
+  }
+
+  // Audit the last proximal iterate, before support thresholding or refit.
+  // objective(xnew) left residual = Kx - y for the iterate now in x.
+  // With r = y - Kx, any u = c r such that max_j ||K_j' u|| <= lambda
+  // is dual feasible. Maximize y' u - ||u||^2 / 2 on that interval.
+  result.proximal_objective = prev_objective;
+  if (prev_objective > 0.0) {
+    update_gradient();
+    double max_correlation = 0.0;
+    for (int j = 0; j < npts; ++j)
+      max_correlation = max(max_correlation,
+                            hypot(gradient[j], gradient[npts + j],
+                                  gradient[2 * npts + j]));
+    long double rr = 0.0L, yr = 0.0L;
+    for (int i = 0; i < ncoef; ++i) {
+      const long double r = -residual[i];
+      rr += r * r;
+      yr += target_vec[i] * r;
+    }
+    long double c = rr > 0.0L ? yr / rr : 0.0L;
+    if (max_correlation > 0.0) {
+      const long double bound = static_cast<long double>(lambda) / max_correlation;
+      c = clamp(c, -bound, bound);
+    }
+    const long double dual = c * (yr - 0.5L * c * rr);
+    result.relative_duality_gap =
+        static_cast<double>(max(0.0L, 1.0L - dual / prev_objective));
   }
 
   vector<double> xnorm(npts, 0.0);

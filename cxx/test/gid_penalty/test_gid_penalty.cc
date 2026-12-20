@@ -11,6 +11,36 @@ using namespace std;
 using namespace mspass::algorithms::deconvolution;
 
 int main() {
+  // A single legal two-tap column [1,1] and y = [3,4]. One proximal
+  // step gives x = 1.5, residual [1.5,2.5] and feasible dual r/4.
+  mspass::seismic::CoreSeismogram data(2);
+  data.u.zero();
+  data.set_live();
+  data.u(1, 0) = 3.0;
+  data.u(1, 1) = 4.0;
+  const auto early = SolveGroupSparseDecon(data, {1.0, 1.0}, 1, 1.0, 1,
+                                           1.e-8, 50.0, 0.0, 0.5, "gap");
+  assert(!early.converged);
+  assert(early.active_groups == 0);
+  assert(early.objective_final == 12.5);
+  assert(early.proximal_objective == 5.75);
+  assert(abs(early.relative_duality_gap - (1.0 - 3.359375 / 5.75)) < 1.e-13);
+
+  // Identity kernel, norm five, unit group penalty. Exact soft threshold.
+  data.u.zero();
+  data.u(0, 0) = 3.0;
+  data.u(2, 0) = 4.0;
+  const auto exact = SolveGroupSparseDecon(data, {1.0}, 0, 1.0, 5, 1.e-8,
+                                           0.0, 0.0, 0.5, "gap");
+  assert(exact.converged);
+  assert(abs(exact.proximal_objective - 4.5) < 1.e-13);
+  assert(exact.relative_duality_gap < 1.e-13);
+  data.u.zero();
+  const auto zero = SolveGroupSparseDecon(data, {1.0}, 0, 0.0, 2, 1.e-8,
+                                          0.0, 0.0, 0.5, "gap");
+  assert(zero.proximal_objective == 0.0);
+  assert(zero.relative_duality_gap == 0.0);
+
   cout << "Testing GID adaptive-memory penalty saturation" << endl;
 
   vector<double> lag_weights(1, 1.0);

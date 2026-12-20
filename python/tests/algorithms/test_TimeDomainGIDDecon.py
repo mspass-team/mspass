@@ -2236,6 +2236,12 @@ def _assert_group_sparse_qc(qc):
         qc["gid_actual_o_fir_npts"] - 1
     )
     assert qc["group_sparse_objective_final"] <= qc["group_sparse_objective_initial"]
+    assert 0.0 <= qc["group_sparse_relative_duality_gap"] <= 1.0
+    assert (
+        0.0
+        <= qc["group_sparse_proximal_objective"]
+        <= qc["group_sparse_objective_initial"]
+    )
     assert qc["group_sparse_fractional_improvement_final"] >= 0.0
     assert np.isfinite(qc["group_sparse_debiased_objective_final"])
     assert np.isfinite(qc["group_sparse_debiased_fractional_improvement_final"])

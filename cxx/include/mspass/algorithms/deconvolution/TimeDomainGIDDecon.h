@@ -396,6 +396,7 @@ private:
   double group_sparse_active_threshold_quantile_value;
   double group_sparse_active_threshold_used;
   double group_sparse_objective_initial, group_sparse_objective_final;
+  double group_sparse_proximal_objective, group_sparse_relative_duality_gap;
   double group_sparse_fractional_improvement_final;
   double group_sparse_debiased_objective_final;
   double group_sparse_debiased_fractional_improvement_final;

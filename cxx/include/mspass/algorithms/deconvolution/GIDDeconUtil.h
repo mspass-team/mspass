@@ -32,6 +32,8 @@ struct GroupSparseDeconResult {
   double active_threshold_quantile_value = 0.0; /*!< Value at the selected quantile. */
   double active_threshold_used = 0.0; /*!< Final threshold used by the solver. */
   double objective_initial = 0.0; /*!< Objective value before iteration. */
+  double proximal_objective = 0.0; /*!< Objective before thresholding. */
+  double relative_duality_gap = 0.0; /*!< Relative primal-dual gap before thresholding. */
   double objective_final = 0.0; /*!< Objective value after iteration. */
   double fractional_improvement_final = 0.0; /*!< Final fractional objective improvement. */
 };

@@ -470,6 +470,8 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   group_sparse_lambda_used = 0.0;
   group_sparse_objective_initial = 0.0;
   group_sparse_objective_final = 0.0;
+  group_sparse_proximal_objective = 0.0;
+  group_sparse_relative_duality_gap = 0.0;
   group_sparse_fractional_improvement_final = 0.0;
   group_sparse_debiased_objective_final = 0.0;
   group_sparse_debiased_fractional_improvement_final = 0.0;
@@ -1301,6 +1303,8 @@ void FrequencyDomainGIDDecon::process() {
       group_sparse_converged = gs.converged;
       group_sparse_objective_initial = gs.objective_initial;
       group_sparse_objective_final = gs.objective_final;
+      group_sparse_proximal_objective = gs.proximal_objective;
+      group_sparse_relative_duality_gap = gs.relative_duality_gap;
       group_sparse_fractional_improvement_final =
           gs.fractional_improvement_final;
       group_sparse_active_threshold_quantile_value =
@@ -2352,6 +2356,8 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_active_groups", group_sparse_active_groups);
     md.put("group_sparse_objective_initial", group_sparse_objective_initial);
     md.put("group_sparse_objective_final", group_sparse_objective_final);
+    md.put("group_sparse_proximal_objective", group_sparse_proximal_objective);
+    md.put("group_sparse_relative_duality_gap", group_sparse_relative_duality_gap);
     md.put("group_sparse_fractional_improvement_final",
            group_sparse_fractional_improvement_final);
     md.put("group_sparse_refit_gram_condition_number",

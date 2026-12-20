@@ -1975,6 +1975,24 @@ Useful first-pass fields are:
   regularized objective evaluated after the debiased amplitude update on the
   selected support.  These fields are present only for
   ``deconvolution_type group_sparse``.
+* ``group_sparse_proximal_objective`` and ``group_sparse_relative_duality_gap``
+  describe the last proximal iterate **before** support thresholding or
+  amplitude refitting. Both time- and frequency-domain GID report these
+  fields for group-sparse solves. The existing convergence flag tests
+  the change in objective between iterations. A small change can occur
+  while the iterate still has room to improve.
+
+  For data :math:`y`, kernel matrix :math:`K`, and coefficient groups
+  :math:`x_j`, set :math:`r=y-Kx`. The primal objective is
+  :math:`P=\|r\|_2^2/2+\lambda\sum_j\|x_j\|_2`. The diagnostic maximizes
+  :math:`D=y^T u-\|u\|_2^2/2` along :math:`u=c r` subject to
+  :math:`\max_j\|K_j^T u\|_2\leq\lambda` on the valid lag columns.
+  The reported gap :math:`(P-D)/P` bounds the possible fractional
+  reduction of the objective, up to roundoff. A zero objective gives a
+  zero gap. A large bound can be loose. Even a small bound cannot
+  establish unique spike locations or reliable recovery of a weak
+  phase. Compare shaped waveforms and signed probes as well. This
+  diagnostic does not change the stopping rule.
 * ``ns_gid_gain_max_actual``, ``ns_gid_noise_amplification``, and
   ``ns_gid_effective_bandwidth_fraction`` help audit inverse-operator stability
   for ``deconvolution_type ns_gid``.

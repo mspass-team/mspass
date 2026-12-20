@@ -71,6 +71,16 @@ def test_penalized_ignores_active_threshold_and_preserves_proximal_fit():
     assert before["group_sparse_refit_attempted"]
     assert before["group_sparse_active_threshold_used"] >= 50
     assert before["group_sparse_active_groups"] == 0
+    assert 0.0 <= after["group_sparse_relative_duality_gap"] <= 1.0
+    assert after["group_sparse_proximal_objective"] == pytest.approx(
+        after["group_sparse_objective_final"]
+    )
+    assert (
+        before["group_sparse_proximal_objective"]
+        < before["group_sparse_objective_final"]
+    )
+    for key in ("group_sparse_proximal_objective", "group_sparse_relative_duality_gap"):
+        assert before[key] == after[key] == small_threshold[QC_KEY][key]
     assert not np.any(refit.data)
 
     assert after[MODE_KEY] == "penalized"
