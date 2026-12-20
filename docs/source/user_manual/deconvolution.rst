@@ -2389,6 +2389,32 @@ models from nearby stations while keeping its own slowness fixed. Compare
 the differences by earthquake. Success on this test alone does not justify
 giving a trace more weight in mantle migration.
 
+Comparing receiver functions with an external reference
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Before comparing an archived receiver function with a new solve, verify that
+both represent the same component and polarity convention. Match their
+effective shaping wavelets, gain convention, sample interval, and P-relative
+lag grid. If both shaping filters are known, cross-convolve each RF with the
+other record's shaping wavelet. A common target wavelet is another option
+when the transfer to that target is stable over the retained frequency band.
+Do not align RF peaks by shifting traces.
+
+UTC identifies when a waveform was recorded. An RF lag is time relative to
+the direct-P reference used by its solve. A difference between UTC picks and
+an RF lag therefore does not, by itself, specify a shift to apply to the RF.
+Compare measured arrivals on a common P-relative grid and record how the
+direct-P reference was selected.
+
+Equal sample counts do not guarantee equal usable support. Check the time
+coordinates, finite or masked samples, gaps, and any zero padding or tapering
+in the original records. Inspect padding before applying a shaping filter,
+since filtering across a padded edge can alter nearby samples. Choose the
+common comparison window from the support available in all records before
+scoring them, and repeat the comparison with an earlier end time. Report how
+the result changes with that cutoff. Quiet coda alone is not evidence that a
+record is unusable.
+
 Array weights for a single-event receiver-function gather
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -2496,6 +2522,13 @@ bounds per trace in ``full_source_lag_ranges``. The following example
 uses the native ``RFdecon_event`` result before further selection or
 reordering. Supply the station coordinates on the input members.
 The output index list maps each surviving RF to its original member.
+These bounds are P-relative lag limits measured from the solve's source
+and analysis-window metadata. They describe modeled full-source support,
+not a check that every original input sample was observed. For older RF
+archives without those diagnostics, the source-support condition cannot be
+verified by ``rf_array_weights``. Omit ``full_source_lag_ranges``. Check the
+original input and its validity metadata separately. Cropped RF endpoints do
+not establish whether the input had complete source support.
 
 .. code-block:: python
 
