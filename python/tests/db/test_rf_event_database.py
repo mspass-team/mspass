@@ -344,3 +344,51 @@ def test_duration_from_gridfs_event_controls_native_window(mongo_database, metho
         np.testing.assert_array_equal(weights["effective_neighbors"], supported)
         for key in ("coverage", "illumination", "illumination_factor"):
             np.testing.assert_array_equal(weights[key], baseline[key])
+
+
+def test_audit_rf_input_on_raw_gridfs_event(mongo_database):
+    from mspasspy.algorithms.rf_event import audit_rf_input
+
+    db = mongo_database
+    source_id = ObjectId()
+    original = {}
+    for i in (3, 0, 2, 1, 4):
+        station = f"S{i}"
+        datum = Seismogram(400)
+        datum.dt = 0.025
+        datum.t0 = 1_450_000_001.013
+        datum.tref = TimeReferenceType.UTC
+        datum["source_id"] = source_id
+        datum["net"] = "XX"
+        datum["sta"] = station
+        x = np.asarray(datum.data)
+        x[:] = np.random.default_rng(i).integers(-1000, 1001, size=x.shape)
+        if i == 1:
+            x[0, 190:230] = 0
+        elif i == 2:
+            datum["has_gap"] = True
+        elif i == 3:
+            x[2, 35:39] = 4095
+        datum.set_live()
+        original[station] = audit_rf_input(datum)
+        store(db, datum, "raw")
+
+    raw = select(db, source_id, "raw")
+    assert [d["sta"] for d in raw.member] == sorted(original)
+    reports = [audit_rf_input(d) for d in raw.member]
+    assert reports == [original[key] for key in sorted(original)]
+    assert [r["decision"] for r in reports] == [
+        "accept",
+        "review",
+        "reject",
+        "review",
+        "accept",
+    ]
+    assert reports[1]["runs"][0] == dict(
+        component=0, reason="possible_zero_fill", start=190, stop=230, value=0.0
+    )
+    assert reports[2]["reasons"] == ["gapped"]
+    assert reports[3]["runs"][0]["reason"] == "extreme_plateau"
+    usable = [i for i, r in enumerate(reports) if r["decision"] == "accept"]
+    assert [raw.member[i]["sta"] for i in usable] == ["S0", "S4"]
+    assert all(d.live for d in raw.member)
