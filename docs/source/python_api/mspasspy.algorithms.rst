@@ -101,7 +101,7 @@ rf_event
 --------
 
 .. automodule:: mspasspy.algorithms.rf_event
-   :members: prepare_rf_event, RFdecon_event
+   :members: audit_rf_input, prepare_rf_event, RFdecon_event
 
 rf_p_detection
 --------------

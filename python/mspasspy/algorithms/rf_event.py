@@ -30,6 +30,7 @@ from mspasspy.ccore.seismic import (
     DoubleVector,
     Seismogram,
     SeismogramEnsemble,
+    TimeSeries,
     TimeSeriesEnsemble,
 )
 from mspasspy.ccore.utility import Metadata, MsPASSError, dmatrix
@@ -83,7 +84,7 @@ def _gapped(datum, gap_key):
     gap_test = getattr(datum, "has_gap", None)
     if callable(gap_test) and gap_test():
         return True
-    for key in (gap_key, "has_gap"):
+    for key in (gap_key, "has_gap", "has_gaps"):
         if key is not None and datum.is_defined(key):
             state = datum[key]
             if isinstance(state, str) and state.strip().lower() in (
@@ -100,6 +101,85 @@ def _gapped(datum, gap_key):
             except ValueError:
                 return True
     return False
+
+
+def audit_rf_input(datum, *, flat_seconds=1.0, extreme_samples=4, gap_key="gaps"):
+    """Screen a raw TimeSeries or Seismogram before filtering or rotation.
+
+    Inspect the entire supplied record including its edges. Supply the
+    intended processing windows and filter margins. UTC and relative
+    clocks are supported. This read-only check cannot certify continuity
+    or establish that an instrument saturated.
+
+    Reject dead records, recorded gaps, invalid samples or clocks, and
+    wholly constant components. Request review for identical samples
+    spanning at least flat_seconds (sample count times dt, minimum two
+    samples) or at least extreme_samples consecutive identical values
+    at a component minimum or maximum. Quantization can cause plateaus.
+
+    Return decision, reasons and runs. For each component and reason,
+    report the longest qualifying run, breaking ties by first occurrence.
+    Component and sample indices start at zero, stop is exclusive, and
+    a TimeSeries has component zero. Rejected inputs skip run analysis.
+    """
+    if not isinstance(datum, (TimeSeries, Seismogram)):
+        raise TypeError("datum must be a TimeSeries or Seismogram")
+    if not _finite(flat_seconds) or flat_seconds <= 0:
+        raise ValueError("flat_seconds must be finite and positive")
+    if not isinstance(extreme_samples, Integral) or extreme_samples < 2:
+        raise ValueError("extreme_samples must be an integer of at least two")
+    if gap_key is not None and not (isinstance(gap_key, str) and gap_key):
+        raise ValueError("gap_key must be a nonempty string or None")
+
+    def reject(reason):
+        return dict(decision="reject", reasons=[reason], runs=[])
+
+    if datum.dead():
+        return reject("dead")
+    if _gapped(datum, gap_key):
+        return reject("gapped")
+    if not (_finite(datum.t0) and _finite(datum.dt) and datum.dt > 0):
+        return reject("invalid_clock")
+    values = np.atleast_2d(np.asarray(datum.data))
+    ncomp = 1 if isinstance(datum, TimeSeries) else 3
+    if (
+        datum.npts < 2
+        or values.shape != (ncomp, datum.npts)
+        or not np.isfinite(values).all()
+    ):
+        return reject("invalid_samples")
+    if np.any(np.all(values == values[:, :1], axis=1)):
+        return reject("flat_component")
+
+    runs = []
+    for component, x in enumerate(values):
+        starts = np.r_[0, np.flatnonzero(x[1:] != x[:-1]) + 1]
+        lengths = np.diff(np.r_[starts, x.size])
+        levels = x[starts]
+        long_run = (lengths >= 2) & (lengths * datum.dt >= flat_seconds)
+        extreme = (levels == x.min()) | (levels == x.max())
+        for reason, mask in (
+            ("possible_zero_fill", long_run & (levels == 0)),
+            ("constant_run", long_run & (levels != 0)),
+            ("extreme_plateau", extreme & (lengths >= extreme_samples)),
+        ):
+            indices = np.flatnonzero(mask)
+            if indices.size:
+                i = indices[np.argmax(lengths[indices])]
+                runs.append(
+                    dict(
+                        reason=reason,
+                        component=component,
+                        start=int(starts[i]),
+                        stop=int(starts[i] + lengths[i]),
+                        value=float(levels[i]),
+                    )
+                )
+    return dict(
+        decision="review" if runs else "accept",
+        reasons=list(dict.fromkeys(r["reason"] for r in runs)),
+        runs=runs,
+    )
 
 
 def _zero_fill(array, interval, windows):

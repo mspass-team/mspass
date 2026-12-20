@@ -2036,6 +2036,51 @@ normalizers on read or populate them before screening. Inspect read errors
 and compare the returned count with the query count. Indices in the report
 refer to the input ensemble, not to documents discarded during database I/O.
 
+Check raw samples before response removal, detrending, resampling or
+rotation. Any of these steps can obscure a zero-filled gap or a clipped
+peak. Apply ``audit_rf_input`` to each raw ``TimeSeries`` before bundling,
+or to an unfiltered ``Seismogram`` if its rows still represent the
+original channels. Supply a segment covering the processing windows and
+filter margins. Inspect the whole segment, including padded edges.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import audit_rf_input
+
+   query = {"source_id": source_id, "data_tag": "raw"}
+   cursor = db.wf_Seismogram.find(query).sort([("net", 1), ("sta", 1)])
+   raw = db.read_data(cursor, collection="wf_Seismogram")
+   reports = [audit_rf_input(d) for d in raw.member]
+   usable = [i for i, r in enumerate(reports) if r["decision"] == "accept"]
+   for i, report in enumerate(reports):
+       if report["decision"] != "accept":
+           print(i, report["decision"], report["reasons"], report["runs"])
+
+The function leaves data and metadata unchanged. Select the usable
+indices before estimating an event wavelet or applying neighborhood
+weights. Keep the other reports for review. For single-channel inputs,
+require all three channels to pass or resolve their flags before
+bundling. Record the original station and event identifiers with the
+reports when changing member order.
+
+Dead records, known gaps, invalid clocks or samples and entire flat
+components are rejected. The default review flags identify at least one
+second of identical samples on any channel, or at least four consecutive
+equal samples at a channel minimum or maximum. The longest run per
+component and flag uses a zero-based start and an exclusive stop.
+Adjust ``flat_seconds`` and ``extreme_samples`` for the acquisition system.
+Quantization can produce repeated values. Inspect the original counts
+and gap metadata before attributing a plateau to saturation. Filtered
+data can pass this check even when the original counts contained a gap.
+
+The extrema are relative to the supplied record. A larger excursion
+elsewhere can hide a short plateau near P. When checking the direct
+arrival, also audit a separate raw segment around the pick. Compare
+its indices to the start of that segment. This supplemental check
+does not replace the full-record audit. Preserve gap metadata through
+preprocessing. Both this check and ``prepare_rf_event`` recognize
+``has_gap``, ``has_gaps`` and the configured gap key (default ``gaps``).
+
 This example assumes instrument-corrected, consistently band-limited
 seismograms in transverse, SV, longitudinal order. For unrotated data,
 check channel orientation, gains, timing and gaps first. Apply anti-alias

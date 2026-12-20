@@ -570,3 +570,89 @@ def test_event_precision_ignores_sv_and_does_not_reward_silent_sh():
     np.asarray(gather.member[0].data)[0] = 0.0
     with pytest.raises(ValueError, match="nonconstant"):
         _precision(gather)
+
+
+def test_audit_rf_input_before_mixing_and_in_native_sample_order():
+    x = np.random.default_rng(211).normal(size=(3, 400))
+    x[0, :40] = 0
+    x[0, 70:110] = 0
+    x[1, 250:291] = 0.25
+    x[2, -4:] = -20
+    datum = _member(x, dt=0.025, pick=50.0)
+    before = np.asarray(datum.data).copy()
+    report = rf_event.audit_rf_input(datum)
+    assert report["decision"] == "review"
+    assert report["reasons"] == [
+        "possible_zero_fill",
+        "constant_run",
+        "extreme_plateau",
+    ]
+    assert report["runs"] == [
+        dict(reason="possible_zero_fill", component=0, start=0, stop=40, value=0),
+        dict(reason="constant_run", component=1, start=250, stop=291, value=0.25),
+        dict(reason="extreme_plateau", component=2, start=396, stop=400, value=-20),
+    ]
+    assert datum.live and datum.time_is_UTC()
+    np.testing.assert_array_equal(datum.data, before)
+    assert (
+        rf_event.audit_rf_input(datum, flat_seconds=2, extreme_samples=5)["decision"]
+        == "accept"
+    )
+
+
+def test_audit_rf_input_scalar_and_independent_repeated_extremes():
+    from mspasspy.ccore.seismic import TimeSeries
+
+    d = TimeSeries(100)
+    d.dt = 0.01
+    d.t0 = 0.0
+    d.set_live()
+    a = np.asarray(d.data)
+    a[:] = np.arange(100)
+    a[::10] = 321
+    assert rf_event.audit_rf_input(d)["decision"] == "accept"
+    a[22:26] = 321
+    a[61:67] = 321
+    assert rf_event.audit_rf_input(d)["runs"] == [
+        dict(reason="extreme_plateau", component=0, start=60, stop=67, value=321)
+    ]
+    d["filled"] = True
+    assert rf_event.audit_rf_input(d, gap_key="filled")["reasons"] == ["gapped"]
+    d.kill()
+    assert rf_event.audit_rf_input(d)["reasons"] == ["dead"]
+
+
+@pytest.mark.parametrize("key", ["has_gap", "has_gaps", "gaps"])
+def test_audit_rf_input_respects_gap_flags_before_and_after_processing(key):
+    d = _member()
+    d[key] = True
+    assert rf_event.audit_rf_input(d)["reasons"] == ["gapped"]
+    ens = _ensemble([d])
+    assert (
+        rf_event.prepare_rf_event(ens, min_p_snr=0.0)["rejected"][0]["reason"]
+        == "gapped"
+    )
+    d[key] = False
+    assert rf_event.audit_rf_input(d)["decision"] == "accept"
+
+
+def test_audit_rf_input_rejects_invalid_inputs_and_options():
+    d = _member()
+    np.asarray(d.data)[1, :] = 0
+    assert rf_event.audit_rf_input(d)["reasons"] == ["flat_component"]
+    np.asarray(d.data)[1, 5] = np.nan
+    assert rf_event.audit_rf_input(d)["reasons"] == ["invalid_samples"]
+    d.dt = 0.0
+    assert rf_event.audit_rf_input(d)["reasons"] == ["invalid_clock"]
+    with pytest.raises(TypeError):
+        rf_event.audit_rf_input(np.ones(100))
+    for args in (
+        dict(flat_seconds=True),
+        dict(flat_seconds=0),
+        dict(flat_seconds=np.inf),
+        dict(extreme_samples=1),
+        dict(extreme_samples=2.4),
+        dict(gap_key=""),
+    ):
+        with pytest.raises(ValueError):
+            rf_event.audit_rf_input(d, **args)
