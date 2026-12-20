@@ -2041,6 +2041,34 @@ The default checks use these measurements.
   A valid sparse result can also meet the rule. Consult source gap
   information before discarding a flagged trace.
 
+Inspect the source response over the full RF as well as near P. For
+example, a strong later packet outside the source window can dominate
+the longitudinal RF even if the local P-window peak is well centered.
+For a P-relative three-component RF, inspect these diagnostics before
+choosing a different source interval:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_quality
+
+   report = rf_quality(rf)
+   metrics = report["metrics"]
+   print(metrics["longitudinal_global_peak_lag_s"],
+         metrics["longitudinal_global_peak_sign"],
+         metrics["longitudinal_p_to_global_peak"])
+
+The first two values locate the largest absolute longitudinal sample
+in the entire supplied RF and report its sign. Ties favor the sample
+nearest zero. The third value divides the absolute peak in the P search
+window by the global absolute peak. It ranges from zero to one when
+both windows are measurable and the global peak is nonzero. An
+unavailable value is returned as ``None``. These diagnostics leave the
+score and decision unchanged. Compare identical output windows and
+sample rates. A longer source estimate can include the same late
+energy as the data, producing a strong zero-lag response through
+self-correlation. Check the raw source component, independent weak
+perturbations and the migrated images before adopting a new window.
+
 The direct-P measurement uses absolute amplitude and supports either
 longitudinal polarity. The screen requires usable longitudinal and SV data
 on a valid time grid with enough samples for both windows. If output windows

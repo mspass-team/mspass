@@ -112,6 +112,9 @@ def _output(config):
         "metrics": {
             "longitudinal_p_lag_s": None,
             "longitudinal_p_peak_sign": None,
+            "longitudinal_global_peak_lag_s": None,
+            "longitudinal_p_to_global_peak": None,
+            "longitudinal_global_peak_sign": None,
             "longitudinal_p_dominance": None,
             "longitudinal_p_energy_fraction": None,
             "sv_negative_energy_fraction": None,
@@ -322,7 +325,11 @@ def score_rf(
     waveform checks on a 0 to 1 scale and is a diagnostic, with higher
     values indicating better alignment, stronger concentration of the
     longitudinal energy around P, and lower pre-event SV leakage.
-    Accepted records can have either longitudinal polarity.
+    Accepted records can have either longitudinal polarity. The absolute
+    longitudinal peak over the available record, its sign and the ratio of
+    the P-window peak to it are diagnostics only. Equal absolute peaks
+    prefer the one nearest zero. If the P window contains only zeros and
+    another sample is nonzero, the ratio is zero.
 
     Solver QC may be omitted. It contributes review flags and diagnostics
     when available. Neither the score nor the waveform decision depends
@@ -355,28 +362,43 @@ def score_rf(
     if dt <= 0.0 or not isfinite(t0 + (values.shape[1] - 1) * dt):
         return _reject(result, "invalid_time_axis")
 
+    times = t0 + dt * np.arange(values.shape[1])
+    longitudinal = values[2]
+    absolute_longitudinal = np.abs(longitudinal)
+    global_peak = float(np.max(absolute_longitudinal))
+    if global_peak:
+        candidates = np.flatnonzero(absolute_longitudinal == global_peak)
+        global_index = candidates[np.argmin(np.abs(times[candidates]))]
+        metrics.update(
+            longitudinal_global_peak_lag_s=float(times[global_index]),
+            longitudinal_global_peak_sign=1 if longitudinal[global_index] > 0 else -1,
+        )
+
     pre_start, pre_end = config.pre_event_window
     p_search = config.p_search_s
-    # Allow sample rounding at the outer edges of the required support.
-    if (
-        t0 > pre_start + 0.5 * dt
-        or t0 + (values.shape[1] - 1) * dt < p_search - 0.5 * dt
-    ):
-        return _reject(result, "insufficient_time_support")
-    times = t0 + dt * np.arange(values.shape[1])
-    pre_first, pre_last = _window_indices(times, pre_start, pre_end)
     p_first, p_last = _window_indices(times, -p_search, p_search)
+    abs_p = absolute_longitudinal[p_first:p_last]
+    peak = float(np.max(abs_p, initial=0.0))
+    if (
+        global_peak
+        and p_last - p_first >= 3
+        and t0 <= -p_search + 0.5 * dt
+        and times[-1] >= p_search - 0.5 * dt
+    ):
+        metrics["longitudinal_p_to_global_peak"] = peak / global_peak
+
+    # Allow sample rounding at the outer edges of the required support.
+    if t0 > pre_start + 0.5 * dt or times[-1] < p_search - 0.5 * dt:
+        return _reject(result, "insufficient_time_support")
+    pre_first, pre_last = _window_indices(times, pre_start, pre_end)
     halfwidth = config.p_energy_halfwidth_s
     core_first, core_last = _window_indices(times, -halfwidth, halfwidth)
     if min(pre_last - pre_first, p_last - p_first, core_last - core_first) < 3:
         return _reject(result, "insufficient_time_support")
 
     sv = values[1]
-    longitudinal = values[2]
     p_samples = longitudinal[p_first:p_last]
-    abs_p = np.abs(p_samples)
     # For equal absolute peaks, prefer the sample nearest the reference pick.
-    peak = float(np.max(abs_p))
     if not peak:
         reason = "missing_p_peak" if np.any(longitudinal) else "zero_longitudinal"
         return _reject(result, reason)
