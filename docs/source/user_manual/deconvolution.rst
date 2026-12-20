@@ -2824,6 +2824,54 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Comparing precision across events
+"""""""""""""""""""""""""""""""""
+
+Use the experimental ``rf_event_precision`` on one event at a time
+after deconvolution. Supply a database gather of P-relative SH/SV/L
+receiver functions or an ensemble of their SH components. Preserve a
+common shaping wavelet, amplitude convention, sampling and processing
+window across events. Store each station's nonnegative full-depth
+migration leverage on the matching member, joining by record ID.
+Use the same membership and geometry for the event image. Station
+identifiers must distinguish physical sites. For example:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import rf_event_precision
+
+   estimates = rf_event_precision(
+       gather, event_key="source_id", station_key="site_id",
+       leverage_key="native_illumination", window=(30.0, 98.0),
+   )
+   candidate_precision = estimates["joint"]
+
+The function interpolates transverse RFs on a common time grid and
+removes their individual means. If :math:`C` is the resulting population
+covariance across stations and :math:`a` is the vector of leverage
+shares, ``joint`` returns :math:`1/(a^T C a)`. Compare with ``diagonal``
+(independent stations), ``uniform`` (equal illuminated station shares),
+and ``effective_stations`` (unit independent variance). Check the indices
+of dead and zero-leverage records. At least two illuminated stations
+are required. A vanishing stack power does not establish a noiseless
+image. Inspect low powers, sign conventions and station coverage before
+combining events.
+
+Use these factors across normalized event images, masking unsupported
+samples before normalizing the event shares. Recompute the same
+weighted stack for synthetic calibration pulses. This scalar proxy
+omits ray-dependent time shifts and differences in local aperture
+coverage. Transverse energy may contain anisotropic or dipping
+conversions. Compare against equal event shares on independent
+earthquakes and check the effective event fold within every image.
+A quiet transverse stack can coincide with an SV image that agrees
+with a reference at one depth and has the opposite polarity at another.
+Check the signed response and adjacent backgrounds separately at each
+depth. Avoid adopting a single event factor across the volume from
+transverse power alone. Do not use this estimate to reject a trace
+automatically.
+
+
 Limiting concentration within an aperture or an event stack
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 

@@ -147,6 +147,119 @@ def _log_rms(values):
     return np.log(peak) + np.log(rms) if rms > 0 else -np.inf
 
 
+def rf_event_precision(
+    ensemble,
+    *,
+    event_key,
+    station_key,
+    leverage_key,
+    window=(30.0, 98.0),
+):
+    """Estimate experimental whole-event image weights from transverse RFs.
+
+    Pass one live SH/SV/L SeismogramEnsemble or SH TimeSeriesEnsemble.
+    Use P-relative seconds, the same shaping and amplitude units across
+    events, one identifier per physical station and nonnegative station
+    leverage from the same migration. Dead and zero-leverage members
+    are reported but do not contribute. No input samples are changed.
+
+    Return inverse mean square of the demeaned SH stack using normalized
+    leverage (joint) and equal weights (uniform). The diagonal estimate
+    omits cross-station covariance. effective_stations is the reciprocal
+    of the squared leverage shares summed over stations. Indices refer to
+    ensemble.member. These estimates are proxies for comparing normalized
+    event images, not station weights or probabilities of a valid RF.
+    """
+    from mspasspy.algorithms.rf_array_weights import (
+        RFArrayWeightConfig,
+        _common_grid,
+        _matching_interval,
+    )
+
+    if not isinstance(ensemble, (SeismogramEnsemble, TimeSeriesEnsemble)):
+        raise TypeError("expected a SeismogramEnsemble or TimeSeriesEnsemble")
+    if ensemble.dead():
+        raise ValueError("ensemble must be live")
+    keys = (event_key, station_key, leverage_key)
+    for key in keys:
+        _key(key, "member key")
+    if len(set(keys)) != 3:
+        raise ValueError("require three distinct metadata keys")
+    config = RFArrayWeightConfig(window=window)
+    event = _identity(ensemble, event_key)
+    stations = set()
+    used, dead, omitted, mass, intervals = [], [], [], [], []
+    for i, tr in enumerate(ensemble.member):
+        if tr.dead():
+            dead.append(i)
+            continue
+        source = _identity(tr, event_key)
+        station = _identity(tr, station_key)
+        if source is None or station is None:
+            raise ValueError(f"missing event or station identifier at member {i}")
+        if event is None:
+            event = source
+        if event != source or station in stations:
+            raise ValueError("require one event and distinct physical stations")
+        stations.add(station)
+        value = tr[leverage_key] if tr.is_defined(leverage_key) else None
+        if not _finite(value) or value < 0:
+            raise ValueError(f"invalid station leverage at member {i}")
+        if value == 0:
+            omitted.append(i)
+            continue
+        if not tr.time_is_relative() or _gapped(tr, "gaps"):
+            raise ValueError(f"require ungapped P-relative data at member {i}")
+        if not (_finite(tr.t0) and _finite(tr.dt) and tr.dt > 0 and tr.npts >= 3):
+            raise ValueError(f"invalid sample grid at member {i}")
+        used.append(i)
+        intervals.append(tr.dt)
+        mass.append(float(value))
+    if len(used) < 2:
+        raise ValueError("require at least two illuminated stations")
+    grid = _common_grid(config, _matching_interval(np.asarray(intervals)))
+    weights = np.asarray(mass) / max(mass)
+    weights /= weights.sum()
+    if np.any(weights == 0):
+        raise ValueError("leverage shares exceed floating point range")
+    traces = []
+    for i in used:
+        tr = ensemble.member[i]
+        samples = np.asarray(tr.data)
+        if isinstance(tr, Seismogram):
+            samples = samples[0]
+        if samples.shape != (tr.npts,):
+            raise ValueError(f"inconsistent data size at member {i}")
+        times = tr.t0 + tr.dt * np.arange(tr.npts)
+        # Allow a last-sample rounding difference, never a missing sample.
+        tolerance = 8 * np.finfo(float).eps * max(abs(tr.t0), abs(grid[-1]), tr.dt)
+        if grid[0] < times[0] - tolerance or grid[-1] > times[-1] + tolerance:
+            raise ValueError(f"incomplete SH window at member {i}")
+        y = np.interp(grid, times, samples)
+        if not np.isfinite(y).all() or np.ptp(y) == 0:
+            raise ValueError(f"require finite nonconstant SH window at member {i}")
+        traces.append(y - y.mean())
+    x = np.asarray(traces)
+    # Accumulate stack power directly to avoid forming a dense covariance.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        variance = np.mean(x**2, axis=1)
+        diagonal = (weights**2) @ variance
+        joint = np.mean((weights @ x) ** 2)
+        uniform = np.mean(x.mean(axis=0) ** 2)
+        precision = 1.0 / np.array([joint, diagonal, uniform])
+    if not np.isfinite(precision).all() or np.any(precision <= 0):
+        raise ValueError("degenerate SH stack power or unrepresentable precision")
+    return dict(
+        joint=float(precision[0]),
+        diagonal=float(precision[1]),
+        uniform=float(precision[2]),
+        effective_stations=float(1.0 / (weights @ weights)),
+        used_indices=used,
+        dead_indices=dead,
+        zero_leverage_indices=omitted,
+    )
+
+
 def prepare_rf_event(
     ensemble,
     *,

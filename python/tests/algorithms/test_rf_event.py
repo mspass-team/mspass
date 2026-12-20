@@ -467,3 +467,106 @@ def test_RFdecon_event_array_passes_member_times_and_keeps_original_indices(
     )
     assert [member.npts for member in result["ensemble"].member] == [5, 5, 5]
     assert all(np.allclose(member.data, 0.25) for member in result["ensemble"].member)
+
+
+def _precision(gather):
+    return rf_event.rf_event_precision(
+        gather, event_key="source_id", station_key="sta", leverage_key="illumination"
+    )
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+def test_event_precision_matches_covariance_on_native_clocks(scalar):
+    from mspasspy.ccore.algorithms.basic import _ExtractComponent
+    from mspasspy.ccore.seismic import TimeSeriesEnsemble
+
+    traces = []
+    for j, leverage in enumerate([1.0, 3.0, 4.0, 0.0, 1.0]):
+        tr = _member(_trace(seed=j), t0=-220 + j * 0.08, sta=str(j))
+        tr["illumination"] = leverage
+        traces.append(tr)
+    if scalar:
+        gather = TimeSeriesEnsemble()
+        gather.member.extend([_ExtractComponent(tr, 0) for tr in traces])
+        gather.set_live()
+    else:
+        gather = _ensemble(traces)
+    gather.member[4].kill()
+    before = _snapshot(gather)
+    y = np.stack(
+        [
+            np.interp(
+                np.arange(30, 98.01, 0.5),
+                tr.t0 + tr.dt * np.arange(tr.npts),
+                np.asarray(tr.data)[0],
+            )
+            for tr in traces[:3]
+        ]
+    )
+    c = np.cov(y, bias=True)
+    a = np.array([1, 3, 4]) / 8
+    got = _precision(gather)
+    np.testing.assert_allclose(got["joint"], 1 / (a @ c @ a))
+    np.testing.assert_allclose(got["diagonal"], 1 / ((a * a) @ np.diag(c)))
+    np.testing.assert_allclose(got["uniform"], 1 / c.mean())
+    assert got["effective_stations"] == pytest.approx(1 / (a @ a))
+    assert got["used_indices"] == [0, 1, 2]
+    assert got["zero_leverage_indices"] == [3]
+    assert got["dead_indices"] == [4]
+    _assert_unchanged(gather, before)
+
+
+def test_event_precision_rejects_invalid_support_and_cancellation():
+    a, b = _member(), _member(sta="S01")
+    for tr in [a, b]:
+        tr["illumination"] = 1.0
+    d = _ensemble([a, b])
+    original = _precision(d)
+    assert original["diagonal"] == pytest.approx(2 * original["joint"])
+    np.asarray(d.member[1].data)[0] *= -1
+    with pytest.raises(ValueError, match="degenerate"):
+        _precision(d)
+    for key, value, reason in [
+        ("source_id", "other", "one event"),
+        ("sta", "S00", "distinct"),
+        ("illumination", -1.0, "leverage"),
+        ("illumination", 0.0, "two illuminated"),
+        ("has_gap", True, "ungapped"),
+    ]:
+        d = _ensemble([a, b])
+        d.member[1][key] = value
+        with pytest.raises(ValueError, match=reason):
+            _precision(d)
+    d = _ensemble([a, b])
+    d.member[1].tref = TimeReferenceType.UTC
+    with pytest.raises(ValueError, match="relative"):
+        _precision(d)
+    d = _ensemble([a, b])
+    d.member[1].t0 = -260.0
+    with pytest.raises(ValueError, match="incomplete SH window"):
+        _precision(d)
+    d = _ensemble([a, b])
+    d.member[1].dt = 0.4
+    with pytest.raises(ValueError, match="resample"):
+        _precision(d)
+    d.kill()
+    with pytest.raises(ValueError, match="live"):
+        _precision(d)
+
+
+def test_event_precision_ignores_sv_and_does_not_reward_silent_sh():
+    a, b = _member(), _member(_trace(seed=3), sta="S01")
+    for tr in (a, b):
+        tr["illumination"] = 3.0
+    gather = _ensemble([a, b])
+    initial = _precision(gather)
+    for tr in gather.member:
+        np.asarray(tr.data)[1:] *= -100.0
+        tr["illumination"] = 0.5
+    assert _precision(gather) == initial
+    for tr in gather.member:
+        np.asarray(tr.data)[0] *= 2
+    assert _precision(gather)["joint"] == pytest.approx(initial["joint"] / 4)
+    np.asarray(gather.member[0].data)[0] = 0.0
+    with pytest.raises(ValueError, match="nonconstant"):
+        _precision(gather)
