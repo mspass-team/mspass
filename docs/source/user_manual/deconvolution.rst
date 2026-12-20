@@ -2666,6 +2666,22 @@ that receiver's original grid. A positive lag means a later arrival.
 The sign is relative to the training beam, whose orientation can vary
 between folds. A reversal warrants a check of geometry and polarity.
 
+Scale and center the held receiver's early samples independently
+of its complete wavelet. In a long source window the end taper can
+overlap the fit interval. Centering the whole record before applying
+that taper would allow a late pulse to affect the early gain and lag.
+The held fit therefore uses untapered early samples. The training
+beam and local wavelet keep their original taper.
+
+To test a forecast on later samples, use ``shared`` and exclude rows
+marked ``fallback``. A fallback copies the local waveform and would
+give spurious agreement. The blended ``robust`` output uses later
+samples from the receiver by design. Choose a prediction interval
+outside the alignment window and inside the flat part of the taper.
+Report support and check how the result changes when nearby stations
+are also excluded from training. Coherent later arrivals can include
+energy unrelated to the earthquake source.
+
 The blended output moves the local spectrum toward the template most
 where early alignment is reliable and the spectral difference can be
 explained by pre-event noise. A strong local difference relative to

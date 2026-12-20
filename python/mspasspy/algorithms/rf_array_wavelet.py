@@ -269,6 +269,9 @@ def estimate_array_wavelets(
     cross-correlation with parabolic lag refinement and robust residual
     downweighting. Clip the training signal-to-noise weights relative to
     their median to [0.25, 4]. Time interpolation uses zero extension.
+    For held alignment, scale the raw early samples separately and
+    apply the bandpass and centering only within the fit window. The
+    held fit uses no end taper.
 
     For a fitted receiver, the shared weight in each padded FFT bin is
     `rho**2 * min(1, noise_power / residual_power)`, where `rho` is the
@@ -364,6 +367,7 @@ def estimate_array_wavelets(
     snr = np.maximum(snr, -1e4)
 
     result = {key: source.copy() for key in ("robust", "shared", "mean", "local")}
+    result["shared"] *= local_scale[:, None]
     result["fallback"] = np.ones(n, dtype=bool)
     result.update(
         {
@@ -404,28 +408,29 @@ def estimate_array_wavelets(
             result["training_ess"][i] = ess
             if shared is None:
                 continue
-            # The target alignment does not filter or use its late source
-            # samples. Recenter this early window independently of its tail.
-            target_fit = (
-                fit
-                & (common >= time[i, native_fit[i]][0])
-                & (common <= time[i, native_fit[i]][-1])
-            )
+            # Prepare the held target independently of the full-row
+            # centering, taper and amplitude scale used by the local source.
+            early = native_fit[i]
+            early_time = time[i, early]
+            target_fit = fit & (common >= early_time[0]) & (common <= early_time[-1])
             if np.count_nonzero(target_fit) < 4:
                 continue
+            early_samples, early_scale = _scaled(wavelets[i, early])
+            fit_samples = _resample(early_samples, early_time, common[target_fit])
             station = np.zeros(m)
-            station[target_fit] = _resample(
-                source[i, native_fit[i]], time[i, native_fit[i]], common[target_fit]
-            )
+            station[target_fit] = fit_samples - fit_samples[0]
             lag, corr, gain = _align(shared, station, common, target_fit, shifts, sos)
             result["lag"][i] = lag
             result["correlation"][i] = corr
-            result["gain"][i] = gain * local_scale[i]
+            physical_gain = gain * early_scale.item()
+            result["gain"][i] = physical_gain
             if abs(corr) < _MIN_COHERENCE:
                 continue
-            predicted = gain * _resample(shared, common, time[i] - lag)
+            aligned_shared = _resample(shared, common, time[i] - lag)
+            normalized_gain = gain * (early_scale.item() / local_scale[i])
+            predicted = normalized_gain * aligned_shared
             result["fallback"][i] = False
-            result["shared"][i] = predicted
+            result["shared"][i] = physical_gain * aligned_shared
             result["robust"][i], result["shared_fraction"][i] = _blend(
                 source[i],
                 predicted,
@@ -435,7 +440,7 @@ def estimate_array_wavelets(
                 abs(corr),
                 dt,
             )
-    for key in ("robust", "shared", "mean", "local"):
+    for key in ("robust", "mean", "local"):
         result[key] *= local_scale[:, None]
     if any(not np.isfinite(values).all() for values in result.values()):
         raise ValueError("estimated source wavelets exceed the floating point range")

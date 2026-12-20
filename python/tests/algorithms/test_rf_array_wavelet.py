@@ -139,6 +139,59 @@ def test_late_held_signal_cannot_change_shared_fit_and_noninteger_lag_bound():
     assert first["fallback"].dtype == bool
 
 
+@pytest.mark.parametrize("tail_size", [0.25, 1.0e120])
+def test_long_window_fit_is_independent_of_held_tail(tail_size):
+    short, noise, t0, folds, _ = _event()
+    wavelets = np.pad(short, ((0, 0), (0, 1600)))
+    time = t0[:, None] + DT * np.arange(wavelets.shape[1])
+    held = folds == 1
+    first = estimate_array_wavelets(wavelets, noise, DT, t0, folds)
+    altered = wavelets.copy()
+    altered[held[:, None] & (time > 10)] += tail_size
+    actual = estimate_array_wavelets(altered, noise, DT, t0, folds)
+
+    assert not first["fallback"][held].any()
+    for key in ("lag", "gain", "correlation", "shared", "training_ess", "fallback"):
+        np.testing.assert_array_equal(actual[key][held], first[key][held])
+    assert not np.array_equal(actual["local"][held], first["local"][held])
+
+
+def test_long_window_held_fit_preserves_physical_affine_gain():
+    short, noise, t0, folds, _ = _event()
+    wavelets = np.pad(short, ((0, 0), (0, 1600)))
+    time = t0[:, None] + DT * np.arange(wavelets.shape[1])
+    initial = estimate_array_wavelets(wavelets, noise, DT, t0, folds)
+    held = 4
+    fit = (time[held] >= -2) & (time[held] <= 6)
+    wavelets[held, fit] = -2.5 * wavelets[held, fit] + 4.0
+    changed = estimate_array_wavelets(wavelets, noise, DT, t0, folds)
+
+    assert not (initial["fallback"][held] or changed["fallback"][held])
+    for key, factor in (
+        ("lag", 1),
+        ("correlation", -1),
+        ("gain", -2.5),
+        ("shared", -2.5),
+    ):
+        np.testing.assert_allclose(
+            changed[key][held], factor * initial[key][held], atol=2e-12
+        )
+
+
+def test_flat_held_fit_with_nonzero_full_waveform_falls_back():
+    time = -5.0 + DT * np.arange(2101)
+    wavelets = np.stack([_pulse(time), _pulse(time), np.sin(time)])
+    wavelets[2, (time >= -2) & (time <= 6)] = 0.011
+    result = estimate_array_wavelets(
+        wavelets, np.zeros_like(wavelets), DT, time[0], [0, 0, 1]
+    )
+    assert result["fallback"][2]
+    for key in ("lag", "gain", "correlation", "shared_fraction"):
+        assert result[key][2] == 0.0
+    for key in ("shared", "robust"):
+        np.testing.assert_array_equal(result[key][2], result["local"][2])
+
+
 def test_no_common_fit_support_is_rejected():
     wavelets, noise, t0, folds, _ = _event()
     t0[0] = 5.8
