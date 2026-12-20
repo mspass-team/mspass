@@ -97,6 +97,12 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_event
+--------
+
+.. automodule:: mspasspy.algorithms.rf_event
+   :members: prepare_rf_event, RFdecon_event
+
 rf_array_wavelet
 ----------------
 

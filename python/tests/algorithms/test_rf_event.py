@@ -1,0 +1,337 @@
+"""Screening, clock and station-order contracts for event receiver functions."""
+
+import numpy as np
+import pytest
+from scipy.signal import butter, detrend, sosfiltfilt
+
+from mspasspy.algorithms import rf_event
+from mspasspy.ccore.seismic import (
+    Seismogram,
+    SeismogramEnsemble,
+    TimeReferenceType,
+)
+from mspasspy.ccore.utility import dmatrix
+
+
+def _trace(n=701, dt=0.5, t0=-220.0, seed=1, scale=1.0):
+    rng = np.random.default_rng(seed)
+    times = t0 + dt * np.arange(n)
+    transverse = 0.025 * rng.standard_normal(n)
+    sv = 0.45 * np.exp(-0.5 * ((times - 4.0) / 1.2) ** 2)
+    sv += 0.02 * rng.standard_normal(n)
+    longitudinal = 0.9 * np.exp(-0.5 * (times / 1.0) ** 2)
+    longitudinal += 0.025 * rng.standard_normal(n)
+    return scale * np.stack((transverse, sv, longitudinal))
+
+
+def _member(values=None, *, dt=0.5, t0=-220.0, event="ev0", sta="S00", pick=None):
+    values = _trace(dt=dt, t0=t0) if values is None else np.asarray(values, dtype=float)
+    datum = Seismogram()
+    datum.set_live()
+    datum.dt = dt
+    datum.t0 = t0
+    datum.npts = values.shape[1]
+    datum.tref = TimeReferenceType.Relative if pick is None else TimeReferenceType.UTC
+    datum.data = dmatrix(values)
+    datum["source_id"] = event
+    datum["net"] = "XX"
+    datum["sta"] = sta
+    if pick is not None:
+        datum["P_utc"] = float(pick)
+    return datum
+
+
+def _ensemble(members, *, event="ev0"):
+    ensemble = SeismogramEnsemble()
+    ensemble["source_id"] = event
+    ensemble.member.extend(members)
+    ensemble.set_live()
+    return ensemble
+
+
+def _snapshot(ensemble):
+    return [
+        (
+            datum.t0,
+            datum.dt,
+            datum.npts,
+            dict(datum),
+            np.array(datum.data, copy=True),
+            datum.live,
+            datum.time_is_UTC(),
+        )
+        for datum in ensemble.member
+    ]
+
+
+def _assert_unchanged(ensemble, before):
+    assert len(ensemble.member) == len(before)
+    for datum, original in zip(ensemble.member, before, strict=True):
+        assert datum.t0 == original[0]
+        assert datum.dt == original[1]
+        assert datum.npts == original[2]
+        assert dict(datum) == original[3]
+        np.testing.assert_array_equal(datum.data, original[4])
+        assert datum.live == original[5]
+        assert datum.time_is_UTC() == original[6]
+
+
+def test_prepare_rf_event_aligns_relative_and_utc_picks_on_native_sample_grid():
+    epoch = 1_700_000_000.0
+    relative = _member(_trace(seed=10), t0=-220.0, sta="A")
+    absolute = _member(
+        _trace(t0=-220.25, seed=11),
+        t0=epoch - 220.25,
+        sta="B",
+        pick=epoch,
+    )
+    ensemble = _ensemble([relative, absolute])
+    original = _snapshot(ensemble)
+
+    result = rf_event.prepare_rf_event(
+        ensemble,
+        min_p_snr=2.0,
+        arrival_key="P_utc",
+    )
+
+    _assert_unchanged(ensemble, original)
+    assert result["status"] == "insufficient_stations"  # default threshold is 3
+    assert result["indices"].tolist() == [0, 1]
+    assert result["rejected"] == []
+    assert result["ensemble"].dead()
+    assert result["ensemble"].member[0].time_is_relative()
+    assert result["ensemble"].member[1].time_is_relative()
+    assert result["ensemble"].member[0].t0 == pytest.approx(-220.0)
+    assert result["ensemble"].member[1].t0 == pytest.approx(-220.25)
+    assert result["dt"] == pytest.approx(0.5)
+    assert result["t0"].tolist() == pytest.approx([-10.0, -9.75])
+    assert result["wavelet_t0"].tolist() == pytest.approx([-5.0, -4.75])
+    assert result["wavelet_zero"].tolist() == [10, 10]
+    assert result["sv"].shape == (2, 261)
+    assert result["wavelets"].shape == (2, 51)
+    assert result["noise"].shape == (2, 261)
+    assert result["sv_noise"].shape == (2, 261)
+    # The selected crops are native samples at the rounded physical window
+    # endpoints. The fractional UTC offset is carried by each member's t0.
+    np.testing.assert_array_equal(
+        result["sv"][0], np.asarray(relative.data)[1, 420:681]
+    )
+    np.testing.assert_array_equal(
+        result["sv"][1], np.asarray(absolute.data)[1, 421:682]
+    )
+
+
+def test_prepare_rf_event_hard_excludes_bad_rows_and_maps_survivors_to_input_indices():
+    rows = [
+        _member(_trace(seed=20), sta="A"),
+        _member(_trace(seed=21), sta="B"),
+        _member(_trace(seed=22), sta="C"),
+    ]
+
+    missing = _member(_trace(seed=23), sta="D")
+    del missing["net"]
+    rows.append(missing)
+
+    low_snr_values = _trace(seed=24)
+    low_snr_values[2] = 0.025 * np.random.default_rng(25).standard_normal(701)
+    rows.append(_member(low_snr_values, sta="E"))
+
+    gap_values = _trace(seed=26)
+    gap_values[:, 470:475] = 0.0  # 2.5 s all-axis zero-filled interior gap
+    rows.append(_member(gap_values, sta="F"))
+
+    dead = _member(_trace(seed=27), sta="G")
+    dead.kill()
+    rows.append(dead)
+
+    flat_sv_values = _trace(seed=28)
+    flat_sv_values[1, 420:681] = 0.0
+    rows.append(_member(flat_sv_values, sta="H"))
+
+    flat_l_values = _trace(seed=29)
+    flat_l_values[2, 430:481] = 0.0
+    rows.append(_member(flat_l_values, sta="I"))
+
+    zero_noise_values = _trace(seed=30)
+    zero_noise_values[2, 50:311] = 0.0
+    rows.append(_member(zero_noise_values, sta="J"))
+
+    nonfinite_values = _trace(seed=31)
+    nonfinite_values[1, 500] = np.nan
+    rows.append(_member(nonfinite_values, sta="K"))
+
+    # A valid but different native interval loses the event's modal grid.
+    rows.append(_member(_trace(n=1401, dt=0.25, seed=32), dt=0.25, sta="L"))
+
+    # Both copies of this identity must be excluded as duplicates.
+    rows.extend((_member(_trace(seed=33), sta="A"), _member(_trace(seed=34), sta="A")))
+    ensemble = _ensemble(rows)
+    original = _snapshot(ensemble)
+
+    result = rf_event.prepare_rf_event(ensemble, min_p_snr=5.0, min_stations=2)
+
+    _assert_unchanged(ensemble, original)
+    assert result["status"] == "ok"
+    assert result["indices"].tolist() == [1, 2]
+    rejected = {item["index"]: item for item in result["rejected"]}
+    assert set(rejected) == set(range(len(rows))) - {1, 2}
+    assert rejected[0]["reason"] == "duplicate_station"
+    assert rejected[3]["reason"] == "missing_station"
+    assert rejected[4]["reason"] == "low_p_snr"
+    assert rejected[4]["snr"] > 0
+    assert rejected[5]["reason"] == "interior_zero_fill"
+    assert rejected[6]["reason"] == "dead"
+    assert rejected[7]["reason"] == "flat_sv_window"
+    assert rejected[8]["reason"] == "flat_l_wavelet"
+    assert rejected[9]["reason"] == "zero_l_noise"
+    assert rejected[10]["reason"] == "invalid_samples"
+    assert rejected[11]["reason"] == "inconsistent_dt"
+    assert rejected[12]["reason"] == "duplicate_station"
+
+
+def test_prepare_rf_event_rejects_mixed_events_and_preserves_dead_ensemble():
+    mixed = _ensemble(
+        [
+            _member(_trace(seed=40), event="ev0", sta="A"),
+            _member(_trace(seed=41), event="ev1", sta="B"),
+        ]
+    )
+    with pytest.raises(ValueError, match="more than one event"):
+        rf_event.prepare_rf_event(mixed, min_p_snr=0.0)
+
+    dead_ensemble = _ensemble([_member(_trace(seed=42), sta="A")])
+    dead_ensemble.kill()
+    result = rf_event.prepare_rf_event(dead_ensemble, min_p_snr=0.0)
+    assert result["status"] == "insufficient_stations"
+    assert result["indices"].size == 0
+    assert result["rejected"] == [{"index": 0, "reason": "dead_ensemble"}]
+    assert result["dt"] != result["dt"]  # no accepted interval: NaN
+
+
+@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
+def test_gid_excludes_incompatible_records_before_source_estimation(method):
+    def station(i, t0, dt):
+        data = _trace(n=7001, dt=dt, t0=t0, seed=i)
+        return _member(data, dt=dt, t0=t0, sta=f"N{i}")
+
+    event = _ensemble(
+        [station(i, -200.0 + i * 0.003, 0.05) for i in range(6)]
+        + [station(6, -196.0, 0.05), station(7, -200.0, 0.06)]
+    )
+    before = _snapshot(event)
+    result = rf_event.RFdecon_event(
+        event, min_p_snr=2.0, method=method, source="robust"
+    )
+    _assert_unchanged(event, before)
+    assert result["status"] == "ok"
+    assert result["indices"].tolist() == list(range(6))
+    assert result["diagnostics"]["wavelet"]["robust"].shape == (6, 501)
+    assert result["rejected"] == [
+        {"index": 6, "reason": "gid_window_coverage"},
+        {"index": 7, "reason": "gid_sample_interval"},
+    ]
+    for member in result["ensemble"].member:
+        assert member.live
+        assert member["RFdecon_properties"]["gid_external_wavelet_used"]
+
+
+def test_conditioning_precedes_cropping_and_preserves_original():
+    event = _ensemble([_member()])
+    before = _snapshot(event)
+    result = rf_event.prepare_rf_event(
+        event, min_p_snr=0.0, min_stations=1, detrend="linear", bandpass=(0.05, 0.7)
+    )
+    expected = sosfiltfilt(
+        butter(3, (0.05, 0.7), btype="bandpass", fs=2.0, output="sos"),
+        detrend(np.asarray(event.member[0].data)),
+    )
+    np.testing.assert_allclose(result["sv"][0], expected[1, 420:681])
+    np.testing.assert_allclose(result["noise"][0], expected[2, 50:311])
+    _assert_unchanged(event, before)
+    invalid = rf_event.prepare_rf_event(event, min_p_snr=0.0, bandpass=(0.1, 1.0))
+    assert invalid["rejected"] == [{"index": 0, "reason": "unsupported_bandpass"}]
+
+
+def test_joint_nonconvergence_is_visible_on_each_output():
+    event = _ensemble([_member(_trace(seed=i), sta=f"A{i}") for i in range(3)])
+    result = rf_event.RFdecon_event(
+        event,
+        min_p_snr=2.0,
+        method="array",
+        comparison_times_key=lambda m: [2.0, 4.0, 6.0],
+        group_penalty=0.001,
+        array_options={"max_iterations": 1},
+    )
+    assert result["status"] == "review_nonconvergence"
+    assert result["ensemble"].live
+    assert all(
+        not m["RFdecon_properties"]["converged"] for m in result["ensemble"].member
+    )
+
+
+def test_RFdecon_event_array_passes_member_times_and_keeps_original_indices(
+    monkeypatch,
+):
+    starts = (-220.0, -220.125, -220.25, -220.375)
+    members = [
+        _member(_trace(t0=start, seed=60 + i), t0=start, sta=f"A{i}")
+        for i, start in enumerate(starts)
+    ]
+    members[1].kill()
+    for i, member in enumerate(members):
+        member["conversion_times"] = [2.0 + 0.1 * i, 4.0 + 0.1 * i, 6.0 + 0.1 * i]
+    ensemble = _ensemble(members)
+    original = _snapshot(ensemble)
+    calls = []
+
+    def fake_array(sv, wavelets, dt, t0, zero, times, *, group_penalty, **kwargs):
+        calls.append(
+            dict(
+                sv=np.array(sv, copy=True),
+                wavelets=np.array(wavelets, copy=True),
+                dt=dt,
+                t0=np.array(t0, copy=True),
+                zero=zero,
+                times=np.array(times, copy=True),
+                group_penalty=group_penalty,
+                kwargs=kwargs,
+            )
+        )
+        return {
+            "receiver_functions": np.full((len(sv), 5), 0.25),
+            "converged": True,
+            "iterations": 3,
+            "optimality": 1.0e-9,
+        }
+
+    monkeypatch.setattr(rf_event, "array_deconvolution", fake_array)
+    result = rf_event.RFdecon_event(
+        ensemble,
+        min_p_snr=2.0,
+        method="array",
+        comparison_times_key="conversion_times",
+        group_penalty=0.1,
+    )
+
+    _assert_unchanged(ensemble, original)
+    assert result["indices"].tolist() == [0, 2, 3]
+    assert result["rejected"] == [{"index": 1, "reason": "dead"}]
+    assert result["diagnostics"]["status"] == "ok"
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["sv"].shape == (3, 261)
+    assert call["wavelets"].shape == (3, 51)
+    assert call["dt"] == pytest.approx(0.5)
+    assert call["zero"] == 10
+    assert call["t0"].shape == (3,)
+    assert len(np.unique(call["t0"])) == 3
+    np.testing.assert_allclose(
+        call["times"],
+        np.array([[2.0, 4.0, 6.0], [2.2, 4.2, 6.2], [2.3, 4.3, 6.3]]),
+    )
+    assert call["group_penalty"] == pytest.approx(0.1)
+    assert [member.t0 for member in result["ensemble"].member] == pytest.approx(
+        call["t0"].tolist()
+    )
+    assert [member.npts for member in result["ensemble"].member] == [5, 5, 5]
+    assert all(np.allclose(member.data, 0.25) for member in result["ensemble"].member)

@@ -1615,6 +1615,92 @@ Useful first-pass fields are:
   inverse branch used internally by ``deconvolution_type group_sparse``.  These
   fields are absent for other GID modes.
 
+From a database event to receiver functions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Start with one processing version of a single earthquake. Use the event
+identifier as stored in MongoDB (often a BSON ObjectId). Read three-component
+records with the station codes and picks on each member. If these fields
+live in normalized collections, join them with the appropriate MsPASS
+normalizers on read or populate them before screening. Inspect read errors
+and compare the returned count with the query count. Indices in the report
+refer to the input ensemble, not to documents discarded during database I/O.
+
+This example assumes instrument-corrected, consistently band-limited
+seismograms in transverse, SV, longitudinal order. For unrotated data,
+check channel orientation, gains, timing and gaps first. Apply anti-alias
+filtering before downsampling. For a free-surface transformation, use
+``mspasspy.algorithms.basic.free_surface_transformation`` with east and north
+incident slowness components in s/km and local surface P and S speeds in
+km/s for each receiver. Verify the component order and P polarity.
+The event routine cannot infer physical orientation, station response
+or the validity of a pick from three sample rows.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import prepare_rf_event, RFdecon_event
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+
+   query = {"source_id": source_id, "data_tag": "fst"}
+   cursor = db.wf_Seismogram.find(query).sort([("net", 1), ("sta", 1)])
+   event = db.read_data(cursor, collection="wf_Seismogram")
+   options = dict(arrival_key="Ptime", min_p_snr=3.0, detrend="linear")
+   audit = prepare_rf_event(event, **options)
+   print(audit["status"], audit["indices"], audit["snr"], audit["rejected"])
+
+   # RFdecon_event repeats the screen and checks the GID parameter file.
+   result = RFdecon_event(event, method="ns_gid", source="robust", **options)
+   if result["ensemble"].live:
+       selected = select_receiver_functions(result["ensemble"])
+       if selected.live:
+           db.save_data(selected, collection="wf_Seismogram",
+                        storage_mode="gridfs", data_tag="rf_ns_gid")
+
+For UTC data, ``Ptime`` is the station arrival epoch in seconds. Relative
+clocks must already place P at zero. The routine works on copies. Optional
+detrending applies to each complete component before window extraction.
+For optional zero-phase filtering, pass
+``bandpass=(low_hz, high_hz)``. This affects both screening and inversion.
+The example uses a **linear amplitude ratio** of 3 for demonstration.
+Choose the cutoff with independently reviewed events for the applicable
+passband. Compare retained counts and geographic coverage by event as well
+as the rejection reasons. A high longitudinal P-to-noise ratio alone does
+not establish a detectable SV conversion. Assess the resulting RFs separately.
+
+With the default settings, compare demeaned longitudinal RMS in −2 to +6 s
+with that in −195 to −65 s. Preserve enough data for all solver windows
+as well. The shipped long-window GID preset uses 0.05 s sampling and noise
+starting at −200 s. Supply a margin for off-grid picks. Pass the same configured GID ``engine`` to both functions
+for identical sample interval and window checks during the audit. Resolve duplicates
+before calling if multiple versions exist for one station. The screen
+excludes duplicate station identities and records with unusable samples,
+missing coverage or insufficient P signal before any shared wavelet fit.
+An event with fewer than three survivors by default returns a dead ensemble.
+Keep the report even for these events.
+
+Use ``method="group_sparse"`` for the other station-wise GID solver. Both
+GID modes can share information through the incident wavelet estimate.
+For a joint inversion of SV over the surviving array, provide a modeled
+delay vector for each receiver. For example, store P-relative delay times
+in seconds in the member field ``Ps_times``, evaluated on the same increasing
+depth grid with the appropriate station ray geometry.
+
+.. code-block:: python
+
+   joint = RFdecon_event(event, method="array", comparison_times_key="Ps_times",
+                         **options)
+   print(joint["status"], joint["rejected"])
+   if joint["status"] == "ok" and joint["ensemble"].live:
+       db.save_data(joint["ensemble"], collection="wf_TimeSeries",
+                    storage_mode="gridfs", data_tag="rf_joint_sv")
+
+This path returns scalar SV receiver functions in a ``TimeSeriesEnsemble``.
+It uses pre-P SV noise for automatic penalty estimation when no group
+penalty is supplied. Use equal-length noise and SV windows for that option.
+Check ``review_nonconvergence`` results before use. The three-component
+RF selector below needs the longitudinal component and
+cannot be applied directly to these scalar outputs.
+
 Automatic screening of receiver functions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

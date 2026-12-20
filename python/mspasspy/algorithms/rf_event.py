@@ -1,0 +1,834 @@
+"""Prepare one event of preprocessed FST seismograms for array RF estimation."""
+
+from collections import Counter
+from hashlib import sha256
+from math import isfinite
+from numbers import Integral, Real
+
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+from scipy.signal import detrend as detrend_samples
+
+from mspasspy.algorithms.RFdeconProcessor import (
+    RFdecon,
+    RFdeconProcessor,
+    _as_gid_timeseries,
+)
+from mspasspy.algorithms.rf_array_decon import (
+    array_deconvolution,
+    estimate_array_penalties,
+)
+from mspasspy.algorithms.rf_array_wavelet import (
+    estimate_array_wavelet_consensus,
+    estimate_array_wavelets,
+)
+from mspasspy.ccore.algorithms.basic import _ExtractComponent
+from mspasspy.ccore.seismic import (
+    DoubleVector,
+    Seismogram,
+    SeismogramEnsemble,
+    TimeSeriesEnsemble,
+)
+from mspasspy.ccore.utility import Metadata, MsPASSError, dmatrix
+
+
+def _finite(value):
+    if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _window(values, name):
+    try:
+        start, stop = values
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must contain two finite increasing endpoints"
+        ) from exc
+    if not (_finite(start) and _finite(stop) and start < stop):
+        raise ValueError(f"{name} must contain two finite increasing endpoints")
+    return float(start), float(stop)
+
+
+def _key(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty metadata key")
+    return value
+
+
+def _identity(datum, key):
+    if not datum.is_defined(key):
+        return None
+    value = datum[key]
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, Real) and not _finite(value):
+        return None
+    try:
+        hash(value)
+    except TypeError:
+        return None
+    return value
+
+
+def _gapped(datum, gap_key):
+    gap_test = getattr(datum, "has_gap", None)
+    if callable(gap_test) and gap_test():
+        return True
+    for key in (gap_key, "has_gap"):
+        if key is not None and datum.is_defined(key):
+            state = datum[key]
+            if isinstance(state, str) and state.strip().lower() in (
+                "",
+                "0",
+                "false",
+                "[]",
+                "none",
+            ):
+                continue
+            try:
+                if bool(state):
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
+def _zero_fill(array, interval, windows):
+    zeros = np.all(array == 0.0, axis=0)
+    if not zeros.any():
+        return False
+    edges = np.flatnonzero(np.diff(np.r_[False, zeros, False]))
+    for start, stop in edges.reshape(-1, 2):
+        if (
+            start > 0
+            and stop < len(zeros)
+            and (stop - start) * interval >= 1.0
+            and any(start < window.stop and stop > window.start for window in windows)
+        ):
+            return True
+    return False
+
+
+def _nearest(value):
+    return int(np.floor(value + 0.5))
+
+
+def _samples(window, start, interval, size):
+    nominal = (window[1] - window[0]) / interval
+    if not np.isfinite(nominal) or nominal > size:
+        return None
+    requested = _nearest(nominal)
+    if requested < 1 or not np.isclose(nominal, requested, rtol=0, atol=1.0e-7):
+        return None
+    offset = (window[0] - start) / interval
+    if not np.isfinite(offset) or not -0.5 <= offset < size - 0.5:
+        return None
+    first = _nearest(offset)
+    stop = first + requested + 1
+    return slice(first, stop) if stop <= size else None
+
+
+def _log_rms(values):
+    peak = np.max(np.abs(values))
+    if peak == 0:
+        return -np.inf
+    scaled = values / peak
+    centered = scaled - scaled.mean()
+    rms = np.sqrt(np.mean(centered**2))
+    return np.log(peak) + np.log(rms) if rms > 0 else -np.inf
+
+
+def prepare_rf_event(
+    ensemble,
+    *,
+    min_p_snr,
+    event_key="source_id",
+    station_keys=("net", "sta"),
+    arrival_key=None,
+    components=(0, 1, 2),
+    noise_window=(-195.0, -65.0),
+    data_window=(-10.0, 120.0),
+    wavelet_window=(-5.0, 20.0),
+    p_window=(-2.0, 6.0),
+    min_stations=3,
+    gap_key="gaps",
+    detrend=None,
+    bandpass=None,
+    engine=None,
+):
+    """Prepare one preprocessed event without changing any input records.
+
+    Inputs must already be corrected and rotated to the intended
+    transverse, SV and longitudinal basis. The component tuple specifies
+    the input-axis indices of those three components in that order.
+    The function does not rotate, resample, interpolate or fill gaps.
+    Optional linear or constant detrending conditions all three full
+    traces. If supplied, bandpass=(low_hz, high_hz) applies a third-order
+    Butterworth bandpass forward and backward after detrending. Both
+    steps precede screening and cropping and are disabled by default.
+    A record whose sampling rate or length cannot support the requested
+    filter is rejected. Returned full seismograms retain their input channel ordering
+    and orientation. An algorithm that requires canonical FST axes for
+    full records must supply them as such.
+
+    Relative input clocks must already place P at zero. For absolute
+    (UTC) input, supply the metadata key of the finite P epoch on each
+    member. Only accepted full records are copied and converted to a
+    P-relative clock. Starts returned for each crop are actual native
+    sample times, including fractional P offsets. Windows have inclusive
+    endpoints and require a duration of whole sample intervals. Select
+    the nearest native sample, with half-sample ties toward later time.
+
+    The screening SNR is demeaned longitudinal P-window RMS divided by
+    demeaned longitudinal noise-window RMS. The noise crop is also
+    returned in its original amplitude units without demeaning. This
+    screening window is independent of any later solver PF setting.
+    Pass a configured GID RFdeconProcessor as engine to check its sample
+    interval and full signal and noise coverage before station selection.
+    A flat trace, nonfinite data, recorded gaps, interior all-component
+    zero filling of at least one second in a used window, missing identities
+    and repeated live station identities are rejected. A
+    gather with multiple available intervals retains the most frequent
+    exact interval among otherwise accepted records, breaking ties by
+    first input order. A mixed event identity raises ValueError. Members
+    without an event identity may inherit the ensemble event identity.
+
+    The result contains the copied ensemble, input indices, rejected
+    index/reason rows, SV, direct L wavelets, pre-event L noise, common
+    dt, per-record t0, wavelet_t0, wavelet_zero and SNR. The sv_noise
+    crop shares the actual noise grid and contains the SV component. The wavelet_zero
+    index identifies the native sample nearest P within its source
+    crop. If fewer than min_stations survive, status is
+    "insufficient_stations" and the returned ensemble is dead. The
+    surviving rows and rejection report are still returned. If none
+    survive, numerical arrays have zero rows and dt is NaN. An input
+    marked dead remains dead regardless of its member flags.
+    """
+    if not isinstance(ensemble, SeismogramEnsemble):
+        raise TypeError("ensemble must be a SeismogramEnsemble")
+    if detrend not in (None, "linear", "constant"):
+        raise ValueError("detrend must be None, linear or constant")
+    if not _finite(min_p_snr) or min_p_snr < 0:
+        raise ValueError("min_p_snr must be finite and nonnegative")
+    if (
+        isinstance(min_stations, (bool, np.bool_))
+        or not isinstance(min_stations, Integral)
+        or min_stations < 1
+    ):
+        raise ValueError("min_stations must be a positive integer")
+    if bandpass is not None:
+        bandpass = _window(bandpass, "bandpass")
+        if bandpass[0] <= 0:
+            raise ValueError("bandpass frequencies must be positive")
+    _key(event_key, "event_key")
+    if arrival_key is not None:
+        _key(arrival_key, "arrival_key")
+    if gap_key is not None:
+        _key(gap_key, "gap_key")
+    if isinstance(station_keys, str):
+        raise ValueError("station_keys must be a sequence of metadata keys")
+    station_keys = tuple(_key(k, "station_keys") for k in station_keys)
+    if not station_keys or len(set(station_keys)) != len(station_keys):
+        raise ValueError("station_keys must contain distinct metadata keys")
+    components = tuple(components)
+    if any(
+        not isinstance(c, Integral) or isinstance(c, (bool, np.bool_))
+        for c in components
+    ) or sorted(components) != [0, 1, 2]:
+        raise ValueError("components must be a permutation of (0, 1, 2)")
+    _, sv_axis, l_axis = components
+    noise_window = _window(noise_window, "noise_window")
+    data_window = _window(data_window, "data_window")
+    wavelet_window = _window(wavelet_window, "wavelet_window")
+    p_window = _window(p_window, "p_window")
+    if noise_window[1] >= 0:
+        raise ValueError("noise_window must end before P")
+    for label, window in (("wavelet_window", wavelet_window), ("p_window", p_window)):
+        if not data_window[0] <= window[0] <= 0 <= window[1] <= data_window[1]:
+            raise ValueError(f"{label} must contain P and lie inside data_window")
+
+    member_check = None
+    if engine is not None:
+        if not isinstance(engine, RFdeconProcessor) or not engine.is_3c_engine:
+            raise TypeError("engine must be a GID RFdeconProcessor")
+        member_check = _gid_member_check(engine, data_window, wavelet_window)
+
+    rejected = {}
+    stations = {}
+    measured = {}
+    ensemble_event = _identity(ensemble, event_key)
+    events = set() if ensemble_event is None else {ensemble_event}
+    for i, datum in enumerate(ensemble.member):
+        if ensemble.dead():
+            rejected[i] = "dead_ensemble"
+            continue
+        if datum.dead():
+            rejected[i] = "dead"
+            continue
+        event = _identity(datum, event_key)
+        if event is None and not datum.is_defined(event_key):
+            event = ensemble_event
+        if event is None:
+            rejected[i] = "missing_event"
+            continue
+        events.add(event)
+        ident = tuple(_identity(datum, key) for key in station_keys)
+        if None in ident:
+            rejected[i] = "missing_station"
+        else:
+            stations[i] = ident
+    if len(events) > 1:
+        raise ValueError("ensemble contains more than one event identity")
+
+    duplicates = Counter(stations.values())
+    candidates = []
+    for i, ident in stations.items():
+        datum = ensemble.member[i]
+        if duplicates[ident] > 1:
+            rejected[i] = "duplicate_station"
+            continue
+        if _gapped(datum, gap_key):
+            rejected[i] = "gapped"
+            continue
+        start, interval = datum.t0, datum.dt
+        if not (_finite(start) and _finite(interval) and interval > 0):
+            rejected[i] = "invalid_clock"
+            continue
+        arrival = None
+        if not datum.time_is_relative():
+            if arrival_key is not None and datum.is_defined(arrival_key):
+                arrival = datum[arrival_key]
+            if not _finite(arrival):
+                rejected[i] = "missing_or_invalid_arrival"
+                continue
+            start -= float(arrival)
+        if not np.isfinite(start):
+            rejected[i] = "invalid_clock"
+            continue
+        if member_check is not None:
+            reason = member_check(start, interval, datum.npts)
+            if reason is not None:
+                rejected[i] = reason
+                continue
+
+        array = np.asarray(datum.data)
+        if array.shape != (3, datum.npts) or not np.isfinite(array).all():
+            rejected[i] = "invalid_samples"
+            continue
+        if datum.npts < 2 or np.any(np.all(array == array[:, :1], axis=1)):
+            rejected[i] = "flat_component"
+            continue
+        data, wave, noise, pick = (
+            _samples(window, start, interval, datum.npts)
+            for window in (data_window, wavelet_window, noise_window, p_window)
+        )
+        if any(part is None for part in (data, wave, noise, pick)):
+            rejected[i] = "invalid_window_grid_or_coverage"
+            continue
+        if _zero_fill(array, interval, (data, wave, noise, pick)):
+            rejected[i] = "interior_zero_fill"
+            continue
+        if np.all(array[sv_axis, data] == array[sv_axis, data.start]):
+            rejected[i] = "flat_sv_window"
+            continue
+        if np.all(array[l_axis, wave] == array[l_axis, wave.start]):
+            rejected[i] = "flat_l_wavelet"
+            continue
+        conditioned = None
+        if detrend is not None:
+            conditioned = detrend_samples(array, axis=-1, type=detrend)
+            if not np.isfinite(conditioned).all():
+                rejected[i] = "nonfinite_detrended"
+                continue
+            array = conditioned
+        if bandpass is not None:
+            rate = 1.0 / interval
+            if not np.isfinite(rate) or bandpass[1] >= 0.5 * rate:
+                rejected[i] = "unsupported_bandpass"
+                continue
+            try:
+                sos = butter(3, bandpass, btype="bandpass", output="sos", fs=rate)
+                conditioned = sosfiltfilt(sos, array, axis=-1)
+            except ValueError:
+                rejected[i] = "unsupported_bandpass"
+                continue
+            if not np.isfinite(conditioned).all():
+                rejected[i] = "nonfinite_bandpass"
+                continue
+            array = conditioned
+        noise_log = _log_rms(array[l_axis, noise])
+        if not np.isfinite(noise_log):
+            rejected[i] = "zero_l_noise"
+            continue
+        signal_log = _log_rms(array[l_axis, pick])
+        difference = signal_log - noise_log
+        snr = float(np.exp(min(difference, np.log(np.finfo(float).max))))
+        if not np.isfinite(signal_log) or (
+            min_p_snr > 0 and difference < np.log(min_p_snr)
+        ):
+            rejected[i] = "low_p_snr"
+            measured[i] = snr
+            continue
+        zero = _nearest(-start / interval) - wave.start
+        if not 0 <= zero < wave.stop - wave.start:
+            rejected[i] = "invalid_wavelet_zero"
+            continue
+        candidates.append(
+            (i, interval, start, arrival, data, wave, noise, zero, snr, conditioned)
+        )
+
+    accepted = SeismogramEnsemble(ensemble, len(candidates))
+    rates = Counter(record[1] for record in candidates)
+    interval = rates.most_common(1)[0][0] if rates else np.nan
+    indices, sv, wavelets, noise, sv_noise = [], [], [], [], []
+    t0, wavelet_t0, wavelet_zero, snr = [], [], [], []
+    for (
+        i,
+        dt,
+        start,
+        arrival,
+        data,
+        wave,
+        pre,
+        zero,
+        quality,
+        conditioned,
+    ) in candidates:
+        if dt != interval:
+            rejected[i] = "inconsistent_dt"
+            continue
+        copy = Seismogram(ensemble.member[i])
+        if arrival is not None:
+            copy.ator(float(arrival))
+        if conditioned is not None:
+            copy.data = dmatrix(conditioned)
+        if not copy.is_defined(event_key):
+            copy[event_key] = ensemble_event
+        array = np.asarray(copy.data)
+        accepted.member.append(copy)
+        indices.append(i)
+        sv.append(array[sv_axis, data].copy())
+        wavelets.append(array[l_axis, wave].copy())
+        noise.append(array[l_axis, pre].copy())
+        sv_noise.append(array[sv_axis, pre].copy())
+        t0.append(start + data.start * dt)
+        wavelet_t0.append(start + wave.start * dt)
+        wavelet_zero.append(zero)
+        snr.append(quality)
+
+    ok = len(indices) >= min_stations
+    if ok:
+        accepted.set_live()
+
+    def matrix(rows):
+        return np.stack(rows) if rows else np.empty((0, 0))
+
+    return {
+        "status": "ok" if ok else "insufficient_stations",
+        "ensemble": accepted,
+        "rejected": [
+            {
+                "index": i,
+                "reason": rejected[i],
+                **({"snr": measured[i]} if i in measured else {}),
+            }
+            for i in sorted(rejected)
+        ],
+        "indices": np.asarray(indices, dtype=int),
+        "sv": matrix(sv),
+        "wavelets": matrix(wavelets),
+        "noise": matrix(noise),
+        "sv_noise": matrix(sv_noise),
+        "dt": float(interval),
+        "t0": np.asarray(t0),
+        "wavelet_t0": np.asarray(wavelet_t0),
+        "wavelet_zero": np.asarray(wavelet_zero, dtype=int),
+        "snr": np.asarray(snr),
+    }
+
+
+def _event_folds(members, station_keys):
+    labels = []
+    for member in members:
+        identity = tuple(str(member[key]).strip().upper() for key in station_keys)
+        name = (
+            ".".join(identity)
+            if tuple(station_keys) == ("net", "sta")
+            else repr(identity)
+        )
+        digest = sha256(f"array-holdout-v1|{name}".encode()).digest()
+        labels.append(int.from_bytes(digest, "big") % 5)
+    return np.asarray(labels, dtype=int)
+
+
+def _event_engine(method, engine, options):
+    if engine is None:
+        return RFdeconProcessor(alg="FrequencyDomainGID", gid_mode=method, **options)
+    if options:
+        raise ValueError("gid_options cannot override an existing engine")
+    if not isinstance(engine, RFdeconProcessor) or not engine.is_3c_engine:
+        raise TypeError("engine must be a GID RFdeconProcessor")
+    aliases = {
+        "ns_gid": ("ns_gid", "noise_stable", "noise_aware_stable"),
+        "group_sparse": ("group_sparse", "group_lasso", "sparse_group_lasso"),
+    }
+    if engine.md.get_string("deconvolution_type") not in aliases[method]:
+        raise ValueError("engine deconvolution_type must match method")
+    return engine
+
+
+def _gid_member_check(processor, data_window, wavelet_window):
+    for given, window in (
+        (data_window, processor.dwin),
+        (wavelet_window, processor.waveletwin),
+    ):
+        if tuple(given) != (window.start, window.end):
+            raise ValueError(
+                "prepared data or wavelet window differs from the GID parameter file"
+            )
+    target_dt = processor.md.get_double("target_sample_interval")
+    signal, noise = processor.full_dwin, processor.nwin
+    required = ((signal.start, signal.end), (noise.start, noise.end))
+
+    def check(start, dt, samples):
+        # The two native GID load implementations use this interval tolerance.
+        if abs(dt - target_dt) > 1.0e-8 * max(1.0, target_dt):
+            return "gid_sample_interval"
+        # GID uses nearest native sample windows. Check coverage, including
+        # fractional starts within half a sample, before building any beam.
+        if any(_samples(window, start, dt, samples) is None for window in required):
+            return "gid_window_coverage"
+        return None
+
+    return check
+
+
+def _event_grid_source(wavelets, starts, dt, zero):
+    steps = dt * np.arange(wavelets.shape[1])
+    common = steps - dt * zero
+    return np.stack(
+        [
+            np.interp(common, t0 + steps, row, left=0.0, right=0.0)
+            for row, t0 in zip(wavelets, starts, strict=True)
+        ]
+    )
+
+
+def _native_event_rows(members, indices, wavelets, starts, dt, processor):
+    try:
+        for i, member in enumerate(members):
+            processor.clear_external_wavelet()
+            processor.clear_external_noise()
+            external = (
+                None
+                if wavelets is None
+                else _as_gid_timeseries(
+                    wavelets[i], dt, starts[i], "wavelet", tref=member.tref
+                )
+            )
+            row = {"index": int(indices[i])}
+            try:
+                rf = RFdecon(Seismogram(member), engine=processor, wavelet=external)
+            except (MsPASSError, RuntimeError) as err:
+                yield None, dict(row, status="solver_error", error=str(err))
+                continue
+            key = "RFdecon_properties"
+            if rf.is_defined(key):
+                row["qc"] = rf[key]
+            if rf.dead():
+                yield None, dict(
+                    row,
+                    status="dead_output",
+                    errors=[entry.message for entry in rf.elog.get_error_log()],
+                )
+                continue
+            values = np.asarray(rf.data)
+            if not np.isfinite(values).all():
+                yield None, dict(row, status="nonfinite_output")
+            elif not np.any(values):
+                yield None, dict(row, status="zero_output")
+            else:
+                yield rf, dict(row, status="ok", zero_sv=not np.any(values[1]))
+    finally:
+        processor.clear_external_wavelet()
+        processor.clear_external_noise()
+
+
+def RFdecon_event(
+    ensemble,
+    *,
+    min_p_snr,
+    method="ns_gid",
+    source="local",
+    comparison_times_key=None,
+    group_penalty=None,
+    engine=None,
+    event_key="source_id",
+    station_keys=("net", "sta"),
+    arrival_key=None,
+    components=(0, 1, 2),
+    noise_window=(-195.0, -65.0),
+    data_window=(-10.0, 120.0),
+    wavelet_window=(-5.0, 20.0),
+    p_window=(-2.0, 6.0),
+    min_stations=3,
+    detrend=None,
+    bandpass=None,
+    gap_key="gaps",
+    gid_options=None,
+    array_options=None,
+    wavelet_options=None,
+):
+    """Prepare and deconvolve one event without modifying its input members.
+
+    The native ns_gid and group_sparse modes return a SeismogramEnsemble.
+    The array mode returns joint, unshaped SV in a TimeSeriesEnsemble.
+    Supply array comparison times as a per-member metadata key or callable.
+    Each vector gives strictly increasing, P-relative arrival times in the
+    same conversion coordinates. If group_penalty is omitted, both array
+    penalties are estimated from accepted pre-P SV; provide a group penalty
+    explicitly to set sparsity_penalty in array_options.
+
+    Local source uses each station's own direct signal. Robust and consensus
+    use deterministic station holdouts with at least two or exactly five
+    occupied folds respectively. External GID sources retain their native
+    fractional time origins, while array sources are interpolated to their
+    integer P origin. The GID engine uses its own parameter-file windows.
+    Custom GID data and source windows must match that engine. The default
+    preparation noise window is for screening, independent of the native
+    noise window. This function clears any external wavelet or noise on a supplied engine.
+
+    Preparation options follow prepare_rf_event. Solver and source estimator
+    options can be passed in the respective dictionaries. Returns a dict
+    containing ensemble, indices into the original ensemble, rejected rows
+    with original index and reason, and diagnostics. Source and joint solver
+    arrays follow diagnostics['prepared_indices']. Bad configurations raise.
+    """
+    if method not in ("ns_gid", "group_sparse", "array"):
+        raise ValueError("method must be ns_gid, group_sparse, or array")
+    if source not in ("local", "robust", "consensus"):
+        raise ValueError("source must be local, robust, or consensus")
+    gid = method != "array"
+    gid_options = {} if gid_options is None else dict(gid_options)
+    array_options = {} if array_options is None else dict(array_options)
+    wavelet_options = {} if wavelet_options is None else dict(wavelet_options)
+    if gid:
+        if (
+            comparison_times_key is not None
+            or group_penalty is not None
+            or array_options
+        ):
+            raise ValueError(
+                "comparison times and array penalties require method='array'"
+            )
+        if tuple(components) != (0, 1, 2):
+            raise ValueError("native GID requires T, SV, L in components 0, 1, 2")
+    else:
+        if engine is not None or gid_options:
+            raise ValueError("GID engine settings require a native GID method")
+        if not (
+            callable(comparison_times_key)
+            or isinstance(comparison_times_key, str)
+            and comparison_times_key
+        ):
+            raise ValueError(
+                "method='array' requires a comparison-times key or callable"
+            )
+        if group_penalty is None and "sparsity_penalty" in array_options:
+            raise ValueError(
+                "explicit sparsity_penalty requires explicit group_penalty"
+            )
+    if source == "local" and wavelet_options:
+        raise ValueError("wavelet_options require source='robust' or 'consensus'")
+
+    processor = _event_engine(method, engine, gid_options) if gid else None
+    prepared = prepare_rf_event(
+        ensemble,
+        min_p_snr=min_p_snr,
+        event_key=event_key,
+        station_keys=station_keys,
+        arrival_key=arrival_key,
+        components=components,
+        noise_window=noise_window,
+        data_window=data_window,
+        wavelet_window=wavelet_window,
+        p_window=p_window,
+        min_stations=min_stations,
+        detrend=detrend,
+        bandpass=bandpass,
+        gap_key=gap_key,
+        engine=processor,
+    )
+    members = prepared["ensemble"].member
+    indices = prepared["indices"]
+    rejects = list(prepared["rejected"])
+    kind = SeismogramEnsemble if gid else TimeSeriesEnsemble
+    output = kind(Metadata(prepared["ensemble"]), len(indices))
+    diagnostics = dict(
+        status=prepared["status"],
+        method=method,
+        source=source,
+        prepared_indices=indices.copy(),
+        snr=prepared["snr"].copy(),
+    )
+    kept = []
+
+    def reject(index, reason):
+        rejects.append(dict(index=int(index), reason=reason))
+
+    def result():
+        if kept:
+            output.set_live()
+        else:
+            output.kill()
+        return dict(
+            status=diagnostics["status"],
+            ensemble=output,
+            indices=np.asarray(kept, dtype=int),
+            rejected=sorted(rejects, key=lambda row: row["index"]),
+            diagnostics=diagnostics,
+        )
+
+    if prepared["status"] != "ok":
+        for index in indices:
+            reject(index, prepared["status"])
+        return result()
+
+    n_input = len(ensemble.member)
+    for options in (wavelet_options, array_options):
+        weights = options.get("quality_weights")
+        if weights is not None:
+            weights = np.asanyarray(weights)
+            if weights.shape != (n_input,):
+                raise ValueError(
+                    "quality_weights must follow the original ensemble order"
+                )
+            options["quality_weights"] = weights[indices]
+    adjacency = array_options.get("adjacency")
+    if adjacency is not None:
+        adjacency = (
+            adjacency.tocsr()
+            if hasattr(adjacency, "tocsr")
+            else np.asanyarray(adjacency)
+        )
+        if adjacency.shape != (n_input, n_input):
+            raise ValueError("array adjacency must follow the original ensemble order")
+        array_options["adjacency"] = adjacency[indices][:, indices]
+
+    dt = prepared["dt"]
+    wavelets = prepared["wavelets"]
+    if source != "local":
+        folds = _event_folds(members, station_keys)
+        diagnostics["folds"] = folds
+        count = len(np.unique(folds))
+        if count < 2 or (source == "consensus" and count != 5):
+            diagnostics["status"] = "insufficient_source_folds"
+            for index in indices:
+                reject(index, diagnostics["status"])
+            return result()
+        estimator = (
+            estimate_array_wavelets
+            if source == "robust"
+            else estimate_array_wavelet_consensus
+        )
+        fit = estimator(
+            wavelets,
+            prepared["noise"],
+            dt,
+            prepared["wavelet_t0"],
+            folds,
+            **wavelet_options,
+        )
+        diagnostics["wavelet"] = fit
+        wavelets = fit[source]
+
+    if gid:
+        diagnostics["stations"] = []
+        external_rows = None if source == "local" else wavelets
+        for rf, row in _native_event_rows(
+            members, indices, external_rows, prepared["wavelet_t0"], dt, processor
+        ):
+            diagnostics["stations"].append(row)
+            if rf is None:
+                reject(row["index"], row["status"])
+                continue
+            output.member.append(rf)
+            kept.append(row["index"])
+    else:
+        times = []
+        for index, member in zip(indices, members, strict=True):
+            try:
+                value = (
+                    comparison_times_key(member)
+                    if callable(comparison_times_key)
+                    else member[comparison_times_key]
+                )
+            except (KeyError, MsPASSError) as err:
+                raise ValueError(f"Missing comparison times for index {index}") from err
+            times.append(value)
+        if any(np.ma.isMaskedArray(row) for row in times):
+            raise ValueError("comparison times must be unmasked")
+        zero = int(np.rint(-float(wavelet_window[0]) / dt))
+        aligned = _event_grid_source(wavelets, prepared["wavelet_t0"], dt, zero)
+        comparison_times = np.asarray(times)
+        if group_penalty is None:
+            sv_noise = prepared["sv_noise"]
+            if sv_noise.shape != prepared["sv"].shape:
+                raise ValueError(
+                    "automatic penalties require equal-length data and SV noise windows"
+                )
+            penalties = estimate_array_penalties(
+                sv_noise,
+                aligned,
+                dt,
+                prepared["t0"],
+                zero,
+                comparison_times,
+                quality_weights=array_options.get("quality_weights"),
+            )
+            diagnostics["penalties"] = penalties
+            group_penalty = penalties["group_penalty"]
+            array_options["sparsity_penalty"] = penalties["sparsity_penalty"]
+        fit = array_deconvolution(
+            prepared["sv"],
+            aligned,
+            dt,
+            prepared["t0"],
+            zero,
+            comparison_times,
+            group_penalty=group_penalty,
+            **array_options,
+        )
+        diagnostics["array"] = fit
+        for i, (member, values) in enumerate(
+            zip(members, fit["receiver_functions"], strict=True)
+        ):
+            finite = np.isfinite(values).all()
+            if not finite or not np.any(values):
+                reject(indices[i], "zero_output" if finite else "nonfinite_output")
+                continue
+            rf = _ExtractComponent(member, components[1])
+            rf.set_npts(len(values))
+            rf.set_t0(float(prepared["t0"][i]))
+            rf.set_dt(float(dt))
+            rf.data = DoubleVector(values)
+            rf["RFdecon_properties"] = {
+                "method": "array",
+                "converged": bool(fit["converged"]),
+                "iterations": int(fit["iterations"]),
+                "optimality": float(fit["optimality"]),
+            }
+            rf.set_live()
+            output.member.append(rf)
+            kept.append(int(indices[i]))
+    if not kept:
+        diagnostics["status"] = "no_valid_outputs"
+    elif not gid and not fit["converged"]:
+        diagnostics["status"] = "review_nonconvergence"
+    return result()
