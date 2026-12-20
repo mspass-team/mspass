@@ -1933,6 +1933,25 @@ positive excess energy from 0 to 100 s gives a station duration.
 The event end is the upper median duration plus five seconds, limited
 to 20 through 100 s. The start remains at −5 s.
 
+Inspect ``estimate["median_early_energy_fraction"]`` before comparing
+source windows. For each contributing station, the estimator subtracts
+the same pre-P longitudinal median and divides energy from −5 to 20 s
+by energy from −5 s to the proposed event end. These are sums of
+squared samples on closed intervals, without subtracting a noise floor.
+The station value is ``estimate["stations"][index]["early_energy_fraction"]``,
+where ``index`` refers to the original ensemble. The event summary is the
+ordinary median of defined station values. A zero denominator leaves the
+station fraction undefined. Without a usable event window or any defined
+fractions the summary is ``None``.
+
+A low fraction means that an early-only copy of the incident pulse
+omits much of the energy in the proposed window. Compare transfer of
+both short and extended pulses with the same station coverage and
+record the energy retained after shifting each probe. A fraction of one
+is automatic when the proposed end is 20 s. The fraction neither assigns
+a phase to late energy nor measures conversion quality. It does not
+change the source window or reject stations.
+
 A window reaching the upper limit can contain PP or other phases.
 A long window can also suppress shorter conversions. Compare matched
 short and long controls, inspect the full longitudinal peak, and test

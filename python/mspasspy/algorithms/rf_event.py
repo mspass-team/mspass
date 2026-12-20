@@ -578,6 +578,13 @@ def estimate_rf_source_duration(
     boundary. With fewer than ``min_stations`` usable stations,
     ``status`` is "insufficient_stations" and ``window``,
     ``unclipped_end_s`` and ``clipped`` are None. Otherwise ``status`` is "ok".
+
+    For each duration-usable station, ``early_energy_fraction`` is the
+    centered L energy in the closed [-5, 20] s window divided by the energy
+    in the closed [-5, end] s event window. The center is the pre-P median,
+    and no noise floor is subtracted from these energies. A zero denominator
+    or an insufficient event gives None. ``median_early_energy_fraction``
+    is the ordinary median of defined fractions, or None if unavailable.
     """
     components = tuple(components)
     prepared = prepare_rf_event(
@@ -610,16 +617,64 @@ def estimate_rf_source_duration(
     if ok:
         unclipped = sorted(ends)[len(ends) // 2] + 5.0
         end = float(np.clip(unclipped, 20.0, 100.0))
+    usable = set(indices)
+    fractions = []
+    for index, member in zip(prepared["indices"], prepared["ensemble"].member):
+        index = int(index)
+        if index not in usable:
+            continue
+        fraction = _early_energy_fraction(member, components[2], end) if ok else None
+        stations[index]["early_energy_fraction"] = fraction
+        if fraction is not None:
+            fractions.append(fraction)
     return {
         "status": "ok" if ok else "insufficient_stations",
         "window": (-5.0, end) if ok else None,
         "unclipped_end_s": unclipped,
         "clipped": end != unclipped if ok else None,
+        "median_early_energy_fraction": (
+            float(np.median(fractions)) if fractions else None
+        ),
         "indices": np.asarray(indices, dtype=int),
         "rejected": sorted(rejected, key=lambda row: row["index"]),
         "stations": stations,
         "p_detection": prepared["p_detection"],
     }
+
+
+def _early_energy_fraction(member, longitudinal_axis, end):
+    times = member.t0 + member.dt * np.arange(member.npts)
+    longitudinal = np.asarray(member.data)[longitudinal_axis]
+    # Include decimal endpoints within roundoff but do not snap to a sample.
+    roundoff = min(
+        member.dt * 1.0e-6,
+        8 * np.finfo(float).eps * max(195.0, abs(member.t0)),
+    )
+    # Match the duration power calculation's half-open pre-P bins.
+    samples_per_bin = _nearest(5.0 / member.dt)
+    first = int(np.ceil(-member.t0 / member.dt))
+    start = np.searchsorted(times, -5.0 - roundoff)
+    early_stop = np.searchsorted(times, 20.0 + roundoff, side="right")
+    stop = np.searchsorted(times, end + roundoff, side="right")
+
+    # Average the two center ranks after scaling, so a large median cannot
+    # overflow and pre-P outliers do not set the scale of the event window.
+    pre = longitudinal[first - 39 * samples_per_bin : first - 3 * samples_per_bin]
+    mid = ((len(pre) - 1) // 2, len(pre) // 2)
+    middle = np.partition(pre, mid)[list(mid)]
+    median_scale = float(np.max(np.abs(middle)))
+    center = (
+        median_scale * float(np.mean(middle / median_scale)) if median_scale else 0.0
+    )
+    source = longitudinal[start:stop]
+    scale = max(abs(center), float(np.max(np.abs(source))))
+    if scale == 0:
+        return None
+    energy = (source / scale - center / scale) ** 2
+    total = float(energy.sum())
+    if total == 0:
+        return None
+    return min(float(energy[: early_stop - start].sum()) / total, 1.0)
 
 
 def _source_duration_station(member, longitudinal_axis):

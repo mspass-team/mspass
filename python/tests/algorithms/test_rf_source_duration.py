@@ -3,7 +3,11 @@
 import numpy as np
 import pytest
 
-from mspasspy.algorithms.rf_event import RFdecon_event, estimate_rf_source_duration
+from mspasspy.algorithms.rf_event import (
+    RFdecon_event,
+    _early_energy_fraction,
+    estimate_rf_source_duration,
+)
 from mspasspy.algorithms.rf_p_detection import PDetectionConfig
 from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
 from mspasspy.ccore.utility import dmatrix
@@ -87,6 +91,9 @@ def test_window_clips_only_when_needed_and_flags_last_bin(
     assert result["unclipped_end_s"] == unclipped
     assert result["clipped"] is (chosen != unclipped)
     assert result["stations"][0]["last_bin"] is last
+    if chosen == 20.0:
+        assert result["stations"][0]["early_energy_fraction"] == 1.0
+        assert result["median_early_energy_fraction"] == 1.0
 
 
 def test_late_noise_floor_can_remove_excess_and_insufficient_is_explicit():
@@ -102,6 +109,9 @@ def test_late_noise_floor_can_remove_excess_and_insufficient_is_explicit():
     assert result["stations"][0]["end_s"] == 40.0
     assert result["stations"][1]["scaled_excess_power"] == 0.0
     assert result["stations"][1]["end_s"] is None
+    assert result["median_early_energy_fraction"] is None
+    assert result["stations"][0]["early_energy_fraction"] is None
+    assert "early_energy_fraction" not in result["stations"][1]
 
 
 @pytest.mark.parametrize("dt", [0.05, 0.125, 0.25, 0.5])
@@ -134,6 +144,17 @@ def test_fractional_grid_utc_and_scale_extremes(dt):
         assert station["first_post_p_sample_s"] == pytest.approx(dt / 2, abs=1.0e-7)
         assert station["scaled_noise_floor"] == pytest.approx(1 / 49)
         assert station["scaled_excess_power"] == pytest.approx(51 / 49)
+        time = (t0 - epoch if absolute else t0) + dt * np.arange(array.shape[-1])
+        longitudinal = array[axes[2]] / np.max(np.abs(array[axes[2]]))
+        centered = longitudinal - np.median(longitudinal[(time >= -195) & (time < -15)])
+        early = centered[(time >= -5) & (time <= 20)]
+        chosen = centered[(time >= -5) & (time <= 65)]
+        assert station["early_energy_fraction"] == pytest.approx(
+            np.dot(early, early) / np.dot(chosen, chosen)
+        )
+    assert result["median_early_energy_fraction"] == pytest.approx(
+        result["stations"][0]["early_energy_fraction"]
+    )
 
 
 def test_reports_original_indices_for_screening_and_duration_rejections():
@@ -222,3 +243,37 @@ def test_wavelet_window_can_be_used_with_native_event_solver():
     )
     assert result["status"] == "ok"
     assert len(result["indices"]) == 3
+
+
+def test_early_fraction_uses_closed_event_window_and_ordinary_median():
+    members = []
+    for i, amplitude in enumerate((2, 3, 4, 5)):
+        member = _station(str(i), bins=((0.0, amplitude), (40.0, 7)))
+        # A nonzero pre-P baseline must also be removed from the two energies.
+        np.asarray(member.data)[2] += 3
+        members.append(member)
+    skipped = _station("dead")
+    skipped.kill()
+    result = estimate_rf_source_duration(
+        _ensemble(members[0], skipped, *members[1:]), min_p_snr=0.0
+    )
+    assert result["window"] == (-5.0, 50.0)
+    assert result["indices"].tolist() == [0, 2, 3, 4]
+    assert set(result["stations"]) == {0, 2, 3, 4}
+    expected = []
+    for index, amplitude in zip(result["indices"], (2, 3, 4, 5), strict=True):
+        # dt=0.5, so closed [-5,20] and [-5,50] have 51 and 111 samples.
+        early_extra = 10 * (amplitude**2 - 1)
+        fraction = (51 + early_extra) / (111 + early_extra + 10 * (7**2 - 1))
+        expected.append(fraction)
+        assert result["stations"][index]["early_energy_fraction"] == pytest.approx(
+            fraction
+        )
+    assert result["median_early_energy_fraction"] == pytest.approx(np.median(expected))
+
+
+def test_early_fraction_is_undefined_with_zero_centered_energy():
+    member = _station("A", bins=((40.0, 7),))
+    time = member.t0 + member.dt * np.arange(member.npts)
+    np.asarray(member.data)[2, (time >= -5) & (time <= 20)] = 0
+    assert _early_energy_fraction(member, 2, 20.0) is None

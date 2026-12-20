@@ -276,6 +276,23 @@ def test_duration_from_gridfs_event_controls_native_window(mongo_database, metho
     assert estimate["window"] == (-5.0, 40.0)
     np.testing.assert_array_equal(estimate["indices"], [0, 1, 2])
     assert estimate["rejected"][0]["index"] == 3
+    fractions = []
+    for i in estimate["indices"]:
+        member = event.member[i]
+        longitudinal = np.asarray(member.data)[2]
+        lag = member.t0 - member["Ptime"] + member.dt * np.arange(member.npts)
+        centered = longitudinal - np.median(longitudinal[(lag >= -195) & (lag < -15)])
+        early = centered[(lag >= -5) & (lag <= 20)]
+        selected = centered[(lag >= -5) & (lag <= 40)]
+        expected = np.dot(early, early) / np.dot(selected, selected)
+        assert estimate["stations"][i]["early_energy_fraction"] == pytest.approx(
+            expected
+        )
+        fractions.append(expected)
+    assert 3 not in estimate["stations"]
+    assert estimate["median_early_energy_fraction"] == pytest.approx(
+        np.median(fractions)
+    )
     result = RFdecon_event(
         event,
         method=method,
