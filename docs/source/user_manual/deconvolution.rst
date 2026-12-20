@@ -1923,6 +1923,83 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
+Estimating how RF noise propagates into an image
+""""""""""""""""""""""""""""""""""""""""""""""""
+
+A station can contribute to many image points. The same noise can
+cancel at one point and add coherently at another. To examine this,
+carry a perturbation of a whole event through the same RF solver and
+migration operator as the observations. ``rf_migration_noise_weights``
+takes the resulting **normalized noise images for one event**. Its
+weights act across events at each image point, after the station
+weights and the imaging geometry have been fixed.
+
+For example, select disjoint pre-P intervals with comparable noise
+levels, preserving timing across receivers and components within each
+interval. For each interval add and subtract the same perturbation in
+the analysis window. Keep the source, solver configuration, station
+selection and migration weights fixed. Take half the difference of
+the two RF solutions and migrate that signed response with the same
+geometry and normalization as the original RF. For a nonlinear imaging
+operator, take half the difference after migrating the two solutions.
+This odd response omits even nonlinear effects. Do not use the target
+image itself as a noise probe.
+
+At a supported cell let :math:`v` be the mean squared response over
+probes and eligible samples in a centered depth window. The precision
+factor is :math:`P=1/(1+v/s^2)` for a positive RMS floor :math:`s` in
+the same units. A zero response can indicate a dead solution, so the
+function flags it and uses a factor of one half. The illumination factor
+is :math:`q=\sqrt{2d/(d+m)}`, where :math:`d` is the migration
+denominator and :math:`m` its median over this event's supported cells.
+The product :math:`qP` gives less influence to a poorly illuminated
+image point. This differs from compensating for dense station sampling
+inside an aperture.
+
+The example uses two events with the same grid and two probes per
+event. The last axis is uniformly spaced depth. A half width of one
+includes the current sample and at most one neighbor on either side.
+Gaps contribute no samples or power.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import rf_migration_noise_weights
+
+   illumination = np.array([[1., 2., 1.], [0., 2., 1.]])
+   noise = np.array([[[1., 2., 1.], [1., 1., 1.]],
+                     [[0., 1., 0.], [2., 1., 2.]]])
+   records = [
+       rf_migration_noise_weights(
+           probes, d, d > 0, rms_floor=1.0, half_width_samples=1
+       )
+       for probes, d in zip(noise, illumination)
+   ]
+   assert records[1]["depth_count"].tolist() == [0, 2, 2]
+   weights = np.stack([r["weights"] for r in records])
+   images = np.array([[2., 1., 0.], [0., 3., 1.]])
+   total = weights.sum(axis=0)
+   stack = np.divide(
+       (images * weights).sum(axis=0), total,
+       out=np.zeros_like(total), where=total > 0,
+   )
+   assert stack[0] == 2.0
+
+Choose a shared floor from separate calibration data and a window
+consistent with the pulse width and depth sampling. Keep a separate
+mask for points where ``total`` is zero. Check effective fold and test
+one probe on another before interpreting a smaller noise response.
+Different noise intervals can share a source of interference. A weak
+response can also mean the solver has lost sensitivity to conversions.
+Changing the event mix can change the lateral resolution even when
+the average amplitude of a known input is preserved. Before adopting
+the weights, migrate a laterally varying test signal through both the
+original and weighted apertures. Compare the recovered spatial pattern
+as well as the amplitude. Check the repeatability of observed images
+on independent events and adjacent depth intervals. This optional
+diagnostic does not change station selection or the default stack.
+
+
 Checking whether the aperture resolves moveout
 """"""""""""""""""""""""""""""""""""""""""""""
 

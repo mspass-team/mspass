@@ -611,3 +611,153 @@ def rf_moveout_resolution(delays, shaping_wavelet, dt, aperture_weights):
             )
             result[:, section] += pair_weights @ np.interp(lag, sample_lags, deficit)
     return np.clip(result, 0.0, 1.0)
+
+
+def _log_depth_box(values, radius):
+    """Depth-window log sums via disjoint prefix/suffix blocks."""
+    n = values.shape[-1]
+    width = 2 * radius + 1
+    extra = (-n - 2 * radius) % width
+    pad = [(0, 0)] * (values.ndim - 1) + [(radius, radius + extra)]
+    padded = np.pad(values, pad, constant_values=-np.inf)
+    blocks = padded.reshape(*values.shape[:-1], -1, width)
+    with np.errstate(under="ignore"):
+        prefix = np.logaddexp.accumulate(blocks, axis=-1).reshape(padded.shape)
+        suffix = np.logaddexp.accumulate(blocks[..., ::-1], axis=-1)[..., ::-1]
+        suffix = suffix.reshape(padded.shape)
+        start = np.arange(n)
+        end = start + width - 1
+        return np.where(
+            start % width,
+            np.logaddexp(suffix[..., start], prefix[..., end]),
+            prefix[..., end],
+        )
+
+
+def rf_migration_noise_weights(
+    noise_images, illumination, support, *, rms_floor, half_width_samples
+):
+    """Estimate relative per-event migration weights from signed noise images.
+
+    Parameters
+    ----------
+    noise_images : array_like
+        One or more normalized signed noise-probe images with shape
+        `(n_probes, *illumination.shape)`. All probes use the same grid,
+        support and amplitude units. The images can be derived from paired
+        signed solves. The routine uses their squared amplitudes.
+    illumination : array_like
+        Nonnegative original migration denominator on the same grid, with
+        a positive value at every supported cell. The last axis is depth.
+    support : array_like of bool
+        Fixed event footprint. The shape matches `illumination` exactly.
+        Samples outside this footprint do not participate.
+    rms_floor : float
+        Positive finite reference RMS in the same units as `noise_images`.
+    half_width_samples : int
+        Nonnegative half width of the inclusive depth window. Windows are
+        truncated at boundaries and use only supported samples in their
+        lateral column. No spacing or interpolation is inferred.
+
+    Returns
+    -------
+    dict
+        Event-grid arrays `weights` (illumination factor times relative
+        precision), `relative_precision`, `illumination_factor`,
+        `zero_response` (boolean), and `depth_count` (integer). All
+        are zero or false outside support. `depth_count` counts depth
+        samples, separately from the number of probes.
+
+    Notes
+    -----
+    Let v be the mean squared probe response over probes and eligible
+    samples in the depth window. Relative precision is
+    `1 / (1 + v / rms_floor**2)` for nonzero v, and 0.5 when all
+    eligible responses in the window are zero. With d denoting the
+    denominator and m its supported event median, the illumination factor
+    is `sqrt(2*d / (d+m))`. Each supported weight must be representable
+    as a positive float. Otherwise the routine raises ValueError.
+    These are relative weights for a single event and do not estimate
+    absolute observational variance.
+    """
+    if not _finite_real(rms_floor) or rms_floor <= 0 or float(rms_floor) == 0:
+        raise ValueError("rms_floor must be positive, finite and representable")
+    if (
+        not isinstance(half_width_samples, Integral)
+        or isinstance(half_width_samples, (bool, np.bool_))
+        or half_width_samples < 0
+    ):
+        raise ValueError("half_width_samples must be a nonnegative integer")
+    if any(np.ma.isMaskedArray(item) for item in (noise_images, illumination, support)):
+        raise ValueError("noise_images, illumination and support must be unmasked")
+    images = _array(noise_images, "noise_images")
+    density = _array(illumination, "illumination")
+    valid = np.asarray(support)
+    if (
+        density.ndim < 1
+        or density.shape[-1] < 1
+        or valid.dtype.kind != "b"
+        or valid.shape != density.shape
+        or images.ndim != density.ndim + 1
+        or images.shape[0] < 1
+        or images.shape[1:] != density.shape
+    ):
+        raise ValueError(
+            "require probe images on the illumination and boolean support grid"
+        )
+    if (
+        not np.isfinite(images).all()
+        or not np.isfinite(density).all()
+        or np.any(density < 0)
+    ):
+        raise ValueError(
+            "probe samples and illumination must be finite, with nonnegative illumination"
+        )
+    if np.any(density[valid] <= 0):
+        raise ValueError("supported illumination must be positive")
+
+    result = dict(
+        weights=np.zeros_like(density),
+        relative_precision=np.zeros_like(density),
+        illumination_factor=np.zeros_like(density),
+        zero_response=np.zeros_like(valid),
+        depth_count=np.zeros(density.shape, dtype=np.intp),
+    )
+    if not valid.any():
+        return result
+    n = density.shape[-1]
+    radius = min(int(half_width_samples), n - 1)
+    index = np.arange(n)
+    count = np.pad(np.cumsum(valid, axis=-1), [(0, 0)] * (density.ndim - 1) + [(1, 0)])
+    count = (
+        count[..., np.minimum(index + radius + 1, n)]
+        - count[..., np.maximum(index - radius, 0)]
+    )
+    result["depth_count"][valid] = count[valid]
+
+    with np.errstate(divide="ignore", under="ignore"):
+        log_response = 2 * (np.log(np.abs(images)) - np.log(float(rms_floor)))
+        log_response = np.where(valid, log_response, -np.inf)
+        log_power = _log_depth_box(np.logaddexp.reduce(log_response, axis=0), radius)
+        scaled_power = log_power[valid] - np.log(count[valid]) - np.log(images.shape[0])
+        zero = np.isneginf(scaled_power)
+        p = np.where(zero, 0.5, np.exp(-np.logaddexp(0, scaled_power)))
+
+        d = density[valid]
+        middle = (len(d) - 1) // 2
+        median_pair = np.partition(d, (middle, len(d) // 2))[[middle, len(d) // 2]]
+        # Compute the root of the median directly without overflowing the
+        # middle-value sum or rounding a midpoint below normal precision.
+        root_median = np.hypot(*np.sqrt(median_pair)) / np.sqrt(2.0)
+        root = np.sqrt(d)
+        q = np.sqrt(2.0) * (root / np.hypot(root, root_median))
+        weights = p * q
+    if np.any(weights <= 0):
+        raise ValueError(
+            "supported weights fall below the positive floating point range"
+        )
+    result["weights"][valid] = weights
+    result["relative_precision"][valid] = p
+    result["illumination_factor"][valid] = q
+    result["zero_response"][valid] = zero
+    return result
