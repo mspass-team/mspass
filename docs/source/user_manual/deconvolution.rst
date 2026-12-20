@@ -1439,6 +1439,39 @@ cannot establish how well weak conversions were recovered. Preserve the
 component convention expected by the migration operator.
 
 
+Matching Gaussian and Ricker output wavelets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Receiver-function lag zero describes the response to the source pulse.
+Two archives can have different absolute P picks while placing the
+direct response at the same lag. Read the lag origin and sample interval
+from each processing convention. Check signed direct arrivals before
+comparing the coda. Shifting each trace to maximize its correlation can
+hide timing and polarity errors.
+
+For a reference RF with Gaussian transfer
+:math:`G(f)=\exp[-(\pi f/a)^2]`, the comparison target may be a
+zero-phase Ricker pulse with peak frequency :math:`f_0`. In this
+convention :math:`f` is in Hz and :math:`a` is the Gaussian width
+parameter in inverse seconds. Applying another Ricker directly leaves
+the Gaussian factor in the reference. To replace it, combine the inverse
+and the target shaping in one frequency-domain operation. Up to a
+constant for the chosen wavelet normalization, the multiplier is
+
+.. math::
+
+   H(f)=(f/f_0)^2\exp\left[-(f/f_0)^2+(\pi f/a)^2\right].
+
+Use this expression only for a narrower target with
+:math:`f_0 < a/\pi` and reliable input bandwidth. Set DC to zero,
+preserve phase, pad the record and check the supported lag interval.
+Verify that a Gaussian test pulse maps to the intended Ricker pulse
+at zero lag. Never invert vanishing Gaussian samples in a separate
+unbounded step. As a check, smooth the local Ricker RF with the
+Gaussian and the reference RF with the Ricker. Both then have the
+same combined response. This check does not require inverse filtering.
+
+
 Checking weak arrivals before changing weights
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
