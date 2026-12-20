@@ -1827,6 +1827,52 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Estimate an event source window
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When a later source pulse is stronger than the first P arrival, a short
+source window can leave that pulse in the RF. Inspect the incident
+longitudinal component across stations before changing the window.
+The optional estimator below proposes a common end time for one event.
+Each station still supplies its own source samples in local mode.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event, estimate_rf_source_duration
+
+   screen = dict(min_p_snr=3.0, arrival_key="Ptime")
+   estimate = estimate_rf_source_duration(event, **screen)
+   if estimate["status"] == "ok":
+       window = estimate["window"]
+       result = RFdecon_event(
+           event, method="ns_gid", source="local",
+           wavelet_window=window,
+           gid_options={"gid_parameters": {"wavelet_window_end": window[1]}},
+           **screen,
+       )
+
+Use the same screening and arrival metadata when processing a
+``SeismogramEnsemble`` read from a database. For P-relative data omit
+``arrival_key``. The window must match both the event preparation and
+the native GID configuration. The estimate describes which stations
+contributed to the duration. The solver screens the original ensemble
+again and reports its own input indices and rejections.
+
+The estimator measures longitudinal power in five-second intervals.
+It subtracts the pre-P median from the samples, then estimates background
+power from the larger of the median bin powers over −195 to −15 s and
+100 to 120 s. The first bin end containing 90 percent of cumulative
+positive excess energy from 0 to 100 s gives a station duration.
+The event end is the upper median duration plus five seconds, limited
+to 20 through 100 s. The start remains at −5 s.
+
+A window reaching the upper limit can contain PP or other phases.
+A long window can also suppress shorter conversions. Compare matched
+short and long controls, inspect the full longitudinal peak, and test
+weak-signal recovery independently of zero-lag agreement. This estimate
+does not pick seismic phases or change the default source window.
+
+
 Retry stations that reach an iteration limit
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

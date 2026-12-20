@@ -517,6 +517,154 @@ def prepare_rf_event(
     }
 
 
+def estimate_rf_source_duration(
+    ensemble,
+    *,
+    min_p_snr=None,
+    p_detection=None,
+    event_key="source_id",
+    station_keys=("net", "sta"),
+    arrival_key=None,
+    components=(0, 1, 2),
+    min_stations=3,
+    gap_key="gaps",
+):
+    """Suggest one common post-P source duration for a corrected event.
+
+    This optional diagnostic takes the same MsPASS event ensemble, clock,
+    component and screening arguments as :func:`prepare_rf_event`. An
+    ensemble can be assembled from database records for a single event.
+    Supply exactly one of ``min_p_snr`` and ``p_detection``.
+    Inputs must already have complete instrument response correction and
+    be in the intended transverse, SV and longitudinal basis. Pass
+    ``arrival_key`` for UTC data. This function does not change the input
+    or the deconvolution settings.
+
+    Starting at the first native sample at or after P, use consecutive
+    5 s bins with whole sample counts. Measure longitudinal power after
+    subtracting the pre-P median over [-195, -15) s. The noise floor is
+    the larger of the median bin powers over [-195, -15) and [100, 120) s.
+    Over [0, 100) s, subtract that floor from each bin power and retain
+    only positive excess. Each usable station contributes the end of
+    the first bin reaching 90 percent of its total excess.
+
+    The result's ``window`` is the nominal (-5, end) solver wavelet window
+    in seconds. Its end is the upper median of the usable station
+    endpoints plus 5 s, clamped to [20, 100] s. For example::
+
+        selection = estimate_rf_source_duration(ensemble, min_p_snr=2.0)
+        if selection["status"] == "ok":
+            window = selection["window"]
+            rf = RFdecon_event(
+                ensemble,
+                method="ns_gid",
+                min_p_snr=2.0,
+                wavelet_window=window,
+                gid_options={"gid_parameters": {"wavelet_window_end": window[1]}},
+            )
+
+    The solver checks its sample grid and windows separately. This
+    energy diagnostic can include coda or other persistent arrivals.
+    Compare an adaptive window with fixed controls on the same
+    observations before adopting it for RF processing or migration.
+
+    The result also contains ``indices`` of usable input stations, sorted
+    ``rejected`` index/reason rows, ``stations`` diagnostics keyed by input
+    index, ``unclipped_end_s``, ``clipped`` and the screening
+    ``p_detection`` report. Noise floor and total excess are in units of
+    the squared station ``amplitude_scale`` used to stabilize the power
+    calculation. The station ``first_post_p_sample_s`` records the grid
+    offset, and ``last_bin`` indicates an endpoint at the 100 s search
+    boundary. With fewer than ``min_stations`` usable stations,
+    ``status`` is "insufficient_stations" and ``window``,
+    ``unclipped_end_s`` and ``clipped`` are None. Otherwise ``status`` is "ok".
+    """
+    components = tuple(components)
+    prepared = prepare_rf_event(
+        ensemble,
+        min_p_snr=min_p_snr,
+        p_detection=p_detection,
+        event_key=event_key,
+        station_keys=station_keys,
+        arrival_key=arrival_key,
+        components=components,
+        data_window=(-10.0, 100.0),
+        min_stations=min_stations,
+        gap_key=gap_key,
+    )
+    indices, ends, stations = [], [], {}
+    rejected = prepared["rejected"]
+    for index, member in zip(prepared["indices"], prepared["ensemble"].member):
+        index = int(index)
+        diagnostic, reason = _source_duration_station(member, components[2])
+        if diagnostic is not None:
+            stations[index] = diagnostic
+        if reason is None:
+            indices.append(index)
+            ends.append(diagnostic["end_s"])
+        else:
+            rejected.append({"index": index, "reason": reason})
+
+    ok = len(ends) >= min_stations
+    unclipped = end = None
+    if ok:
+        unclipped = sorted(ends)[len(ends) // 2] + 5.0
+        end = float(np.clip(unclipped, 20.0, 100.0))
+    return {
+        "status": "ok" if ok else "insufficient_stations",
+        "window": (-5.0, end) if ok else None,
+        "unclipped_end_s": unclipped,
+        "clipped": end != unclipped if ok else None,
+        "indices": np.asarray(indices, dtype=int),
+        "rejected": sorted(rejected, key=lambda row: row["index"]),
+        "stations": stations,
+        "p_detection": prepared["p_detection"],
+    }
+
+
+def _source_duration_station(member, longitudinal_axis):
+    dt = member.dt
+    nominal_bin = 5.0 / dt
+    samples_per_bin = _nearest(nominal_bin)
+    if samples_per_bin < 1 or not np.isclose(
+        nominal_bin, samples_per_bin, rtol=0, atol=1.0e-7
+    ):
+        return None, "invalid_duration_grid"
+    first = int(np.ceil(-member.t0 / dt))
+    start = first - 39 * samples_per_bin
+    stop = first + 24 * samples_per_bin
+    if start < 0 or stop > member.npts:
+        return None, "missing_duration_coverage"
+    array = np.asarray(member.data)
+    if _zero_fill(array, dt, (slice(start, stop),)):
+        return None, "interior_zero_fill"
+
+    pre = array[longitudinal_axis, start : first - 3 * samples_per_bin]
+    post = array[longitudinal_axis, first:stop]
+    scale = float(max(np.max(np.abs(pre)), np.max(np.abs(post))))
+    if scale > 0.0:
+        pre = pre / scale
+        post = post / scale
+    baseline = np.median(pre)
+    pre_power = np.mean((pre.reshape(36, samples_per_bin) - baseline) ** 2, axis=1)
+    post_power = np.mean((post.reshape(24, samples_per_bin) - baseline) ** 2, axis=1)
+    floor = max(np.median(pre_power), np.median(post_power[20:]))
+    excess = np.maximum(post_power[:20] - floor, 0.0)
+    total = float(excess.sum())
+    end = None
+    if total > 0.0:
+        end = float(5 * (1 + np.searchsorted(excess.cumsum(), 0.9 * total)))
+    diagnostic = {
+        "end_s": end,
+        "first_post_p_sample_s": member.t0 + first * dt,
+        "amplitude_scale": scale,
+        "scaled_noise_floor": float(floor),
+        "scaled_excess_power": total,
+        "last_bin": end == 100.0,
+    }
+    return diagnostic, None if end is not None else "zero_duration_excess"
+
+
 def _event_folds(members, station_keys):
     labels = []
     for member in members:

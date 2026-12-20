@@ -256,3 +256,35 @@ def test_two_band_screen_survives_gridfs(event_files):
     restored = select(db, first, "two_band")
     assert [m["RF_p_detection"] for m in restored.member] == expected
     assert all(row["decision"] == "accept" for row in expected)
+
+
+@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
+def test_duration_from_gridfs_event_controls_native_window(mongo_database, method):
+    from mspasspy.algorithms.rf_event import RFdecon_event, estimate_rf_source_duration
+
+    source_id = ObjectId()
+    for i in range(4):
+        record = fst_record(source_id, f"S{i}", i, valid_pick=i != 3)
+        if i != 3:
+            lag = record.t0 - record["Ptime"] + record.dt * np.arange(record.npts)
+            np.asarray(record.data)[2] += 2 * np.exp(-(((lag - 32) / 0.5) ** 2))
+        store(mongo_database, record, "fst")
+    event = select(mongo_database, source_id)
+    options = dict(min_p_snr=3.0, arrival_key="Ptime")
+    estimate = estimate_rf_source_duration(event, **options)
+    assert estimate["status"] == "ok"
+    assert estimate["window"] == (-5.0, 40.0)
+    np.testing.assert_array_equal(estimate["indices"], [0, 1, 2])
+    assert estimate["rejected"][0]["index"] == 3
+    result = RFdecon_event(
+        event,
+        method=method,
+        wavelet_window=estimate["window"],
+        gid_options={"gid_parameters": {"wavelet_window_end": estimate["window"][1]}},
+        **options,
+    )
+    assert result["status"] == "ok"
+    np.testing.assert_array_equal(result["indices"], estimate["indices"])
+    for row in result["diagnostics"]["stations"]:
+        assert row["qc"]["gid_wavelet_samples"] == 901
+    assert all(m.tref == TimeReferenceType.UTC for m in event.member)
