@@ -2973,6 +2973,56 @@ only. Inspect illumination, directional coverage and image repeatability
 separately.
 
 
+Checking noise after a change in event weights
+""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
+
+Preserving effective fold can still give a noisy event more influence.
+For independent errors of equal variance, the variance of a weighted
+mean scales as the reciprocal of effective fold. Unequal noise levels
+or correlated errors change that relationship.
+
+Check the proposed shares on an independent noise probe migrated with
+the same operator. For each event multiply its signed probe image by
+its normalized share. Squaring each contribution before summing gives
+the energy from individual events. Squaring the sum also includes
+cross terms between events. Positive cross terms indicate reinforcement
+in aggregate, while negative values indicate cancellation.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import limit_weight_concentration
+
+   # Rows are events, columns are the same supported image points.
+   probe = np.array([[3., -3.], [1., 1.], [-1., -1.]])
+   reference = np.ones_like(probe)
+   proposed = np.array([[8., 8.], [1., 1.], [1., 1.]])
+   limited = limit_weight_concentration(
+       reference, proposed, min_effective_fraction=0.8, axis=0
+   )
+
+   def probe_energy(shares):
+       terms = shares * probe
+       by_event = np.sum(terms**2, axis=1)
+       total = np.sum(terms.sum(axis=0)**2)
+       return total, by_event, total - by_event.sum()
+
+   before = probe_energy(reference / reference.sum(axis=0))
+   after = probe_energy(limited["shares"])
+   assert np.all(limited["effective_fold"] >= 2.4 - 1.e-12)
+   assert after[0] > before[0]
+   assert after[1][0] > before[1][0]
+   assert after[2] < 0
+
+Here the first event contributes more noise even though the other two
+cancel. Compare the per-event changes on identical support and repeat
+the check on separate probes. In a volume, sum over all spatial and
+depth axes for each event. Exclude unsupported points before computing
+energies and report the coverage loss separately. A transverse component
+can contain real scattered or converted energy, so its response alone
+cannot establish that a weight improves the image.
+
+
 Estimating how RF noise propagates into an image
 """"""""""""""""""""""""""""""""""""""""""""""""
 
