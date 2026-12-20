@@ -292,45 +292,17 @@ def rf_stability(sv_a, sv_b, *, max_distance=1.0):
     return result
 
 
-def rf_probe_response(baseline, positive, negative, reference, *, amplitude, window):
-    """Measure recovery of a signed conversion probe on its existing P-time grid.
+def _rf_window_arrays(traces, window):
+    """Validate an identical P-relative grid and slice a closed interval."""
+    from mspasspy.ccore.seismic import Seismogram
 
-    Supply matched live Seismograms and use their SV component (index 1), or
-    supply matched live TimeSeries. The reference is a live TimeSeries with
-    the expected response to a unit-coefficient probe, already on the same
-    grid. All clocks must be relative to P. No alignment, resampling,
-    normalization by a direct P peak, or modification of the inputs occurs.
-
-    For the positive and negative amplitudes +a and -a, the odd response is
-    (positive - negative) / (2a). Return its projection coefficient onto the
-    reference, its relative L2 error, the relative L2 norm of the even
-    response (positive + negative - 2 * baseline) / (2a), and the number of
-    samples in the closed physical time window. Both window bounds must be
-    inside the trace support, and the reference must be nonzero in the window.
-    Invalid inputs or nonfinite computations raise an exception.
-    """
-    from mspasspy.ccore.seismic import Seismogram, TimeSeries
-
-    if not _finite_real(amplitude) or float(amplitude) <= 0:
-        raise ValueError("amplitude must be a positive finite real number")
-    amplitude = float(amplitude)
+    baseline = traces[0]
     try:
         lower, upper = window
     except (TypeError, ValueError) as exc:
         raise ValueError("window must contain two finite times") from exc
     if not all(_finite_real(bound) for bound in (lower, upper)) or lower > upper:
         raise ValueError("window must have finite, ordered bounds")
-
-    if isinstance(baseline, Seismogram):
-        rf_type = Seismogram
-    elif isinstance(baseline, TimeSeries):
-        rf_type = TimeSeries
-    else:
-        raise TypeError("baseline must be a Seismogram or TimeSeries")
-    if not isinstance(positive, rf_type) or not isinstance(negative, rf_type):
-        raise TypeError("baseline, positive, and negative must share a waveform type")
-    if not isinstance(reference, TimeSeries):
-        raise TypeError("reference must be a TimeSeries")
 
     grid = (baseline.t0, baseline.dt, baseline.npts)
     t0, dt, npts = grid
@@ -339,7 +311,7 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
             "the sample grid must have finite times and positive dt and npts"
         )
     arrays = []
-    for trace in (baseline, positive, negative, reference):
+    for trace in traces:
         if trace.dead() or not trace.time_is_relative():
             raise ValueError("all waveforms must be live and P-relative")
         if (trace.t0, trace.dt, trace.npts) != grid:
@@ -370,7 +342,43 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
     end = np.searchsorted(times, upper + upper_roundoff, side="right")
     if start == end:
         raise ValueError("window must contain a sample")
-    b, p, m, h = (values[start:end] for values in arrays)
+    return [values[start:end] for values in arrays]
+
+
+def rf_probe_response(baseline, positive, negative, reference, *, amplitude, window):
+    """Measure recovery of a signed conversion probe on its existing P-time grid.
+
+    Supply matched live Seismograms and use their SV component (index 1), or
+    supply matched live TimeSeries. The reference is a live TimeSeries with
+    the expected response to a unit-coefficient probe, already on the same
+    grid. All clocks must be relative to P. No alignment, resampling,
+    normalization by a direct P peak, or modification of the inputs occurs.
+
+    For the positive and negative amplitudes +a and -a, the odd response is
+    (positive - negative) / (2a). Return its projection coefficient onto the
+    reference, its relative L2 error, the relative L2 norm of the even
+    response (positive + negative - 2 * baseline) / (2a), and the number of
+    samples in the closed physical time window. Both window bounds must be
+    inside the trace support, and the reference must be nonzero in the window.
+    Invalid inputs or nonfinite computations raise an exception.
+    """
+    from mspasspy.ccore.seismic import Seismogram, TimeSeries
+
+    if not _finite_real(amplitude) or float(amplitude) <= 0:
+        raise ValueError("amplitude must be a positive finite real number")
+    amplitude = float(amplitude)
+    if isinstance(baseline, Seismogram):
+        rf_type = Seismogram
+    elif isinstance(baseline, TimeSeries):
+        rf_type = TimeSeries
+    else:
+        raise TypeError("baseline must be a Seismogram or TimeSeries")
+    if not isinstance(positive, rf_type) or not isinstance(negative, rf_type):
+        raise TypeError("baseline, positive, and negative must share a waveform type")
+    if not isinstance(reference, TimeSeries):
+        raise TypeError("reference must be a TimeSeries")
+
+    b, p, m, h = _rf_window_arrays((baseline, positive, negative, reference), window)
     reference_scale = np.max(np.abs(h))
     if reference_scale == 0:
         raise ValueError("reference must be nonzero in the window")
@@ -398,7 +406,58 @@ def rf_probe_response(baseline, positive, negative, reference, *, amplitude, win
         "gain": float(gain),
         "relative_error": float(relative_error),
         "relative_even": float(relative_even),
-        "npts": int(end - start),
+        "npts": len(h),
+    }
+
+
+def rf_template_scores(observed, first, second, *, window):
+    """Score two fixed, signed predictions against one P-relative RF.
+
+    Observed is an SV TimeSeries or an SH/SV/L Seismogram (use index 1).
+    Supply two live TimeSeries with expected polarity and shaping on
+    the same grid. The closed window is in seconds. No lag is fitted.
+
+    Return signed projection coefficients and fractions of observed
+    energy explained by fitting a nonnegative amplitude to each template.
+    Contrast is the second fraction minus the first. A silent observation
+    has zero fractions and sets zero_energy. Compare signal-free controls
+    before interpreting a preference as evidence for a conversion.
+    """
+    from mspasspy.ccore.seismic import Seismogram, TimeSeries
+
+    if not isinstance(observed, (Seismogram, TimeSeries)):
+        raise TypeError("observed must be a Seismogram or TimeSeries")
+    if not isinstance(first, TimeSeries) or not isinstance(second, TimeSeries):
+        raise TypeError("both templates must be TimeSeries")
+    y, a, b = _rf_window_arrays((observed, first, second), window)
+    scale = np.max(np.abs(y))
+    if scale:
+        y = y / scale
+    energy = np.dot(y, y)
+    coefficients, fractions, units = [], [], []
+    for h in (a, b):
+        hscale = np.max(np.abs(h))
+        if not hscale:
+            raise ValueError("each template must be nonzero in the window")
+        h = h / hscale
+        length = sqrt(np.dot(h, h))
+        unit = h / length
+        units.append(unit)
+        projection = np.dot(y, unit)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            coefficient = (projection / length) * scale / hscale
+        if not isfinite(coefficient):
+            raise ValueError("template coefficient overflowed")
+        fraction = min(1.0, max(0.0, projection) ** 2 / energy) if energy else 0.0
+        coefficients.append(float(coefficient))
+        fractions.append(float(fraction))
+    return {
+        "npts": len(y),
+        "zero_energy": bool(scale == 0),
+        "template_cosine": float(np.clip(np.dot(*units), -1.0, 1.0)),
+        "coefficients": coefficients,
+        "explained_fractions": fractions,
+        "contrast": fractions[1] - fractions[0],
     }
 
 

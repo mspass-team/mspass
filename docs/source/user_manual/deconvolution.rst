@@ -1696,6 +1696,41 @@ adjacent background bands. Better pulse recovery alone cannot establish
 an improvement in the observed image.
 
 
+Can one RF distinguish two models?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A common background cancels in a paired injection test. It can still
+make an individual RF favor the wrong conversion time. Choose two
+physical models before looking at the RF. Compute their signed
+responses at the station's slowness with the same output shaping and
+sample clock. Keep the window fixed across models, data and controls.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_template_scores
+
+   # observed is an SH/SV/L Seismogram or an SV TimeSeries.
+   # Both predictions are P-relative TimeSeries on the observed grid.
+   bounds = (predicted_lag - 8.0, predicted_lag + 8.0)
+   scores = rf_template_scores(observed, nominal, deeper, window=bounds)
+   null = rf_template_scores(crust_only, nominal, deeper, window=bounds)
+
+For observation y and template h, the signed coefficient is their
+inner product divided by the energy of h. The explained fraction is
+the squared cosine with negative projections set to zero. It measures
+shape agreement after fitting a nonnegative amplitude. Contrast is
+the second fraction minus the first. Check the coefficients too.
+Weak noise can have a large cosine. A silent observation returns zero
+fractions and sets ``zero_energy``. A zero template is an error.
+
+A template cosine near +1 means amplitude fitting can make the two
+models nearly indistinguishable. Report ties and weak fits separately.
+Repeat the full processing on a model without the target interface,
+retaining crustal reverberations and representative pre-event noise.
+Include uncertainty in the reference velocity, source and pick. Test
+errors on held-out events before using any decision threshold.
+
+
 QC and interpretation
 ~~~~~~~~~~~~~~~~~~~~~
 

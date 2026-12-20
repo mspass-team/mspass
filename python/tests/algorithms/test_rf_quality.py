@@ -14,6 +14,7 @@ from mspasspy.algorithms.rf_quality import (
     rf_probe_response,
     rf_quality,
     rf_stability,
+    rf_template_scores,
     score_rf,
     select_receiver_functions,
 )
@@ -966,3 +967,69 @@ def test_probe_window_tolerance_is_bounded_for_small_sample_intervals():
         trace.dt = 1e-12
     with pytest.raises(ValueError, match="window must contain a sample"):
         rf_probe_response(*traces, amplitude=0.02, window=(1.001e-12, 1.001e-12))
+
+
+@pytest.mark.parametrize("three_components", [False, True])
+@pytest.mark.parametrize("scale", [1.0e-200, 1.0, 1.0e200])
+def test_fixed_template_contrast_sign_scale_and_clock(three_components, scale):
+    wave = _probe_trace(scale * np.array([99.0, -3.0, 4.0, 99.0]), three_components)
+    first = _probe_trace(scale * np.array([0.0, 1.0, 0.0, 0.0]))
+    second = _probe_trace(scale * np.array([0.0, 0.0, 2.0, 0.0]))
+    bounds = (_PROBE_T0 + DT, _PROBE_T0 + 2 * DT)
+    original = np.array(wave.data)
+    out = rf_template_scores(wave, first, second, window=bounds)
+    assert out["npts"] == 2 and not out["zero_energy"]
+    assert out["template_cosine"] == 0
+    assert out["coefficients"] == pytest.approx([-3.0, 2.0])
+    assert out["explained_fractions"] == pytest.approx([0.0, 0.64])
+    assert out["contrast"] == pytest.approx(0.64)
+    reverse = rf_template_scores(wave, second, first, window=bounds)
+    assert reverse["contrast"] == pytest.approx(-0.64)
+    np.testing.assert_array_equal(wave.data, original)
+    json.dumps(out, allow_nan=False)
+
+
+def test_perfect_paired_response_can_favor_wrong_single_rf_model():
+    t = _PROBE_T0 + np.arange(301) * DT
+
+    def shaped(delay):
+        u = (np.pi * 0.125 * (t - delay)) ** 2
+        return (1 - 2 * u) * np.exp(-u)
+
+    a, b = shaped(7.0), shaped(8.0)
+    # Common background cancels exactly in the paired change.
+    background = 2 * a
+    frames = [_probe_trace(background + v) for v in (a, b, 2 * a - b)]
+    bounds = (0.0, 14.0)
+    probe = rf_probe_response(
+        *frames, _probe_trace(b - a), amplitude=1.0, window=bounds
+    )
+    assert probe["gain"] == pytest.approx(1.0)
+    assert probe["relative_error"] < 1.0e-12
+    result = rf_template_scores(
+        frames[1], _probe_trace(a), _probe_trace(b), window=bounds
+    )
+    assert 0.5 < result["template_cosine"] < 0.8
+    assert result["contrast"] < 0.0
+
+
+def test_template_scores_silence_degeneracy_and_bad_inputs():
+    y = _probe_trace(np.zeros(4))
+    a = _probe_trace(np.ones(4))
+    args = dict(window=(0.0, 0.1))
+    result = rf_template_scores(y, a, a, **args)
+    assert result["zero_energy"] and result["contrast"] == 0.0
+    assert result["template_cosine"] == pytest.approx(1.0)
+    assert result["explained_fractions"] == [0.0, 0.0]
+    with pytest.raises(ValueError, match="nonzero"):
+        rf_template_scores(a, a, y, **args)
+    with pytest.raises(TypeError, match="TimeSeries"):
+        rf_template_scores(a, a, _probe_trace(np.ones(4), True), **args)
+    with pytest.raises(ValueError, match="support"):
+        rf_template_scores(a, a, a, window=(-2.0, 2.0))
+    y.t0 += 0.001
+    with pytest.raises(ValueError, match="identical"):
+        rf_template_scores(a, y, a, **args)
+    y.kill()
+    with pytest.raises(ValueError, match="live"):
+        rf_template_scores(y, a, a, **args)
