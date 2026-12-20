@@ -116,8 +116,17 @@ def test_raw_gridfs_separates_source_ids(event_files):
         )
 
 
-@pytest.mark.parametrize("method", ["ns_gid", "group_sparse", "array"])
-def test_rf_event_database_round_trip(event_files, method):
+@pytest.mark.parametrize(
+    "method,retry",
+    [
+        ("ns_gid", False),
+        ("group_sparse", False),
+        ("array", False),
+        ("ns_gid", True),
+        ("group_sparse", True),
+    ],
+)
+def test_rf_event_database_round_trip(event_files, method, retry):
     from mspasspy.algorithms.rf_event import RFdecon_event
 
     db, first, second, _ = event_files
@@ -128,6 +137,15 @@ def test_rf_event_database_round_trip(event_files, method):
     options = dict(comparison_times_key="ps_moveout") if is_array else {}
     if method == "group_sparse":
         options["source"] = "robust"
+    if retry:
+        key = (
+            "maximum_iterations"
+            if method == "ns_gid"
+            else "group_sparse_max_iterations"
+        )
+        options.update(
+            gid_options={"gid_parameters": {key: 1}}, retry_max_iterations=20
+        )
     result = RFdecon_event(
         ensemble,
         min_p_snr=3.0,
@@ -138,6 +156,11 @@ def test_rf_event_database_round_trip(event_files, method):
     )
     assert result["diagnostics"]["status"] == "ok"
     assert result["diagnostics"]["method"] == method
+    if retry:
+        np.testing.assert_array_equal(result["diagnostics"]["retried_indices"], [0, 1])
+        for row in result["diagnostics"]["stations"]:
+            assert row["initial_qc"]["gid_maximum_iterations"] == 1
+            assert row["qc"]["gid_maximum_iterations"] == 20
     if method == "group_sparse":
         assert result["diagnostics"]["wavelet"]["robust"].shape[0] == 2
     assert np.all(result["diagnostics"]["snr"] > 3)

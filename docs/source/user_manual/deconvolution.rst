@@ -1734,6 +1734,44 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Retry stations that reach an iteration limit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A station flagged for nonconvergence may need a longer solve. With
+frequency-domain NS-GID or group sparse, set ``retry_max_iterations``
+to an integer greater than the configured limit. The example uses the
+same event and screening options as above. The limits are illustrative.
+
+.. code-block:: python
+
+   result = RFdecon_event(
+       event, method="ns_gid", source="robust", **options,
+       gid_options={"gid_parameters": {"maximum_iterations": 200}},
+       retry_max_iterations=800,
+   )
+   diagnostics = result["diagnostics"]
+   print(diagnostics["retried_indices"])
+   for row in diagnostics.get("stations", []):
+       if "initial_qc" in row:
+           print(row["index"], row["initial_qc"]["gid_stop_reason"],
+                 row["status"], row.get("qc", {}).get("gid_stop_reason"))
+   if result["ensemble"].live:
+       selected = select_receiver_functions(result["ensemble"])
+
+For group sparse, set ``method="group_sparse"`` and use
+``group_sparse_max_iterations`` in the parameter dictionary. A retry
+starts over once from the same prepared station data and source wavelet.
+The event screen and shared wavelet fit run only once. The supplied
+processor keeps its original iteration limit. By default no retry occurs.
+
+Only the native iteration-limit stop triggers a retry. Other stops,
+including a spike limit, do not. The indices refer to the original
+ensemble. Use the final solver diagnostics and waveform for selection.
+A second limit still calls for review. Check ``result["rejected"]``
+for failures. An increase in accepted stations can restore coverage
+without improving the image.
+
+
 Verify the instrument response before rotating
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

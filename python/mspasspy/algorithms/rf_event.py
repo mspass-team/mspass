@@ -13,6 +13,7 @@ from mspasspy.algorithms.RFdeconProcessor import (
     RFdecon,
     RFdeconProcessor,
     _as_gid_timeseries,
+    _find_pf_branch_line_range,
 )
 from mspasspy.algorithms.rf_array_decon import (
     array_deconvolution,
@@ -583,11 +584,71 @@ def _event_grid_source(wavelets, starts, dt, zero):
     )
 
 
-def _native_event_rows(members, indices, wavelets, starts, dt, processor):
+def _event_retry_processor(method, processor, limit):
+    if processor.algorithm != "FrequencyDomainGID":
+        raise ValueError("retry_max_iterations requires FrequencyDomainGID")
+    if (
+        not isinstance(limit, Integral)
+        or isinstance(limit, (bool, np.bool_))
+        or not 0 < limit <= np.iinfo(np.intc).max
+    ):
+        raise ValueError("retry_max_iterations must be a positive native integer")
+    key = (
+        "group_sparse_max_iterations"
+        if method == "group_sparse"
+        else "maximum_iterations"
+    )
+    text = processor._pf_text
+    if processor.md.is_defined(key):
+        original_limit = processor.md.get_long(key)
+    else:
+        # Native group sparse falls back to maximum_iterations.
+        original_limit = processor.md.get_long("maximum_iterations")
+        lines = text.splitlines()
+        start, _ = _find_pf_branch_line_range(
+            lines, "frequency_domain_gid_deconvolution", "RFdecon_event"
+        )
+        lines.insert(start + 1, f"    {key} {original_limit}")
+        text = "\n".join(lines) + "\n"
+    if limit <= original_limit:
+        raise ValueError(f"retry_max_iterations must exceed the current {key}")
+    return RFdeconProcessor(
+        alg=processor.algorithm,
+        pf=processor.pf,
+        _pf_text=text,
+        gid_parameters={key: int(limit)},
+    )
+
+
+def _native_event_solve(member, processor, external, row):
+    processor.clear_external_wavelet()
+    processor.clear_external_noise()
+    try:
+        rf = RFdecon(Seismogram(member), engine=processor, wavelet=external)
+    except (MsPASSError, RuntimeError) as err:
+        return None, dict(row, status="solver_error", error=str(err))
+    key = "RFdecon_properties"
+    if rf.is_defined(key):
+        row["qc"] = rf[key]
+    if rf.dead():
+        return None, dict(
+            row,
+            status="dead_output",
+            errors=[entry.message for entry in rf.elog.get_error_log()],
+        )
+    values = np.asarray(rf.data)
+    if not np.isfinite(values).all():
+        return None, dict(row, status="nonfinite_output")
+    if not np.any(values):
+        return None, dict(row, status="zero_output")
+    return rf, dict(row, status="ok", zero_sv=not np.any(values[1]))
+
+
+def _native_event_rows(
+    members, indices, wavelets, starts, dt, processor, retry_processor, retry_reason
+):
     try:
         for i, member in enumerate(members):
-            processor.clear_external_wavelet()
-            processor.clear_external_noise()
             external = (
                 None
                 if wavelets is None
@@ -596,31 +657,25 @@ def _native_event_rows(members, indices, wavelets, starts, dt, processor):
                 )
             )
             row = {"index": int(indices[i])}
-            try:
-                rf = RFdecon(Seismogram(member), engine=processor, wavelet=external)
-            except (MsPASSError, RuntimeError) as err:
-                yield None, dict(row, status="solver_error", error=str(err))
-                continue
-            key = "RFdecon_properties"
-            if rf.is_defined(key):
-                row["qc"] = rf[key]
-            if rf.dead():
-                yield None, dict(
-                    row,
-                    status="dead_output",
-                    errors=[entry.message for entry in rf.elog.get_error_log()],
+            rf, row = _native_event_solve(member, processor, external, row)
+            if (
+                retry_processor is not None
+                and row["status"] in ("ok", "zero_output")
+                and row.get("qc", {}).get("gid_stop_reason") == retry_reason
+            ):
+                rf, row = _native_event_solve(
+                    member,
+                    retry_processor,
+                    external,
+                    {"index": row["index"], "initial_qc": row["qc"]},
                 )
-                continue
-            values = np.asarray(rf.data)
-            if not np.isfinite(values).all():
-                yield None, dict(row, status="nonfinite_output")
-            elif not np.any(values):
-                yield None, dict(row, status="zero_output")
-            else:
-                yield rf, dict(row, status="ok", zero_sv=not np.any(values[1]))
+            yield rf, row
     finally:
         processor.clear_external_wavelet()
         processor.clear_external_noise()
+        if retry_processor is not None:
+            retry_processor.clear_external_wavelet()
+            retry_processor.clear_external_noise()
 
 
 def RFdecon_event(
@@ -646,6 +701,7 @@ def RFdecon_event(
     bandpass=None,
     gap_key="gaps",
     gid_options=None,
+    retry_max_iterations=None,
     array_options=None,
     wavelet_options=None,
 ):
@@ -667,6 +723,14 @@ def RFdecon_event(
     Custom GID data and source windows must match that engine. The default
     preparation noise window is for screening, independent of the native
     noise window. This function clears any external wavelet or noise on a supplied engine.
+
+    Set retry_max_iterations to a larger native iteration cap to retry an
+    explicitly capped FrequencyDomainGID NS-GID or group sparse solve once.
+    The retry uses the same station data and source wavelet on a fresh
+    processor. Each retried station reports initial_qc and the final solve
+    diagnostics. diagnostics["retried_indices"] identifies these stations
+    in the input order. The returned RF and its QC come from the final
+    solve, which can still hit the cap. The default performs no retry.
 
     Preparation options follow prepare_rf_event, including exclusive
     min_p_snr or p_detection options. See diagnostics["p_detection"] for the
@@ -696,6 +760,8 @@ def RFdecon_event(
         if tuple(components) != (0, 1, 2):
             raise ValueError("native GID requires T, SV, L in components 0, 1, 2")
     else:
+        if retry_max_iterations is not None:
+            raise ValueError("retry_max_iterations requires a native GID method")
         if engine is not None or gid_options:
             raise ValueError("GID engine settings require a native GID method")
         if not (
@@ -714,6 +780,11 @@ def RFdecon_event(
         raise ValueError("wavelet_options require source='robust' or 'consensus'")
 
     processor = _event_engine(method, engine, gid_options) if gid else None
+    retry_processor = (
+        None
+        if retry_max_iterations is None
+        else _event_retry_processor(method, processor, retry_max_iterations)
+    )
     prepared = prepare_rf_event(
         ensemble,
         min_p_snr=min_p_snr,
@@ -746,11 +817,14 @@ def RFdecon_event(
         p_detection=prepared["p_detection"],
     )
     kept = []
+    retried = []
 
     def reject(index, reason):
         rejects.append(dict(index=int(index), reason=reason))
 
     def result():
+        if retry_processor is not None:
+            diagnostics["retried_indices"] = np.asarray(retried, dtype=int)
         if kept:
             output.set_live()
         else:
@@ -820,8 +894,21 @@ def RFdecon_event(
         diagnostics["stations"] = []
         external_rows = None if source == "local" else wavelets
         for rf, row in _native_event_rows(
-            members, indices, external_rows, prepared["wavelet_t0"], dt, processor
+            members,
+            indices,
+            external_rows,
+            prepared["wavelet_t0"],
+            dt,
+            processor,
+            retry_processor,
+            (
+                "group_sparse_max_iterations"
+                if method == "group_sparse"
+                else "max_iterations"
+            ),
         ):
+            if "initial_qc" in row:
+                retried.append(row["index"])
             diagnostics["stations"].append(row)
             if rf is None:
                 reject(row["index"], row["status"])
