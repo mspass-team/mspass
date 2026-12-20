@@ -126,6 +126,18 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
     AntelopePf md = mdtoplevel.get_branch("deconvolution_operator_type");
     AntelopePf mdgid = md.get_branch("frequency_domain_gid_deconvolution");
     decon_type = ParseGIDDeconType(mdgid, "FrequencyDomainGIDDecon");
+    group_sparse_output_mode = mdgid.is_defined("group_sparse_output_mode")
+                                   ? mdgid.get_string("group_sparse_output_mode")
+                                   : "refit";
+    if (group_sparse_output_mode != "refit" &&
+        group_sparse_output_mode != "penalized")
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode must be refit or penalized",
+                        ErrorSeverity::Invalid);
+    if (group_sparse_output_mode == "penalized" && decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode=penalized requires group_sparse",
+                        ErrorSeverity::Invalid);
     dwin = TimeWindow(GetDoubleRequired(mdgid, "full_data_window_start"),
                       GetDoubleRequired(mdgid, "full_data_window_end"));
     outputwin = dwin;
@@ -461,6 +473,7 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   group_sparse_fractional_improvement_final = 0.0;
   group_sparse_debiased_objective_final = 0.0;
   group_sparse_debiased_fractional_improvement_final = 0.0;
+  group_sparse_refit_attempted = false;
   group_sparse_refit_gram_condition_number = 0.0;
   group_sparse_refit_relative_ridge_beta = 0.0;
   group_sparse_refit_residual_l2_pre = 0.0;
@@ -1264,6 +1277,7 @@ void FrequencyDomainGIDDecon::process() {
       throw MsPASSError(base_error + "input data residual is zero",
                         ErrorSeverity::Invalid);
     if (decon_type == GROUP_SPARSE) {
+      const bool refit_output = group_sparse_output_mode == "refit";
       process_stage = "group-sparse regularized solve";
       if (ns_peak_threshold <= 0.0)
         ns_peak_threshold = this->compute_ns_peak_threshold();
@@ -1277,7 +1291,8 @@ void FrequencyDomainGIDDecon::process() {
       GroupSparseDeconResult gs = SolveGroupSparseDecon(
           d_decon, actual_o_fir, actual_o_0, group_sparse_lambda_used,
           group_sparse_max_iterations, group_sparse_tolerance,
-          group_sparse_active_threshold, group_sparse_active_threshold_scale,
+          refit_output ? group_sparse_active_threshold : 0.0,
+          refit_output ? group_sparse_active_threshold_scale : 0.0,
           group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon");
       spikes = gs.spikes;
       iter_count = gs.iterations;
@@ -1291,22 +1306,25 @@ void FrequencyDomainGIDDecon::process() {
       group_sparse_active_threshold_quantile_value =
           gs.active_threshold_quantile_value;
       group_sparse_active_threshold_used = gs.active_threshold_used;
-      process_stage = "refit group-sparse amplitudes";
-      SpikeRefitDiagnostics refit;
-      RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
-                           ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
-      group_sparse_refit_gram_condition_number = refit.gram_condition_number;
-      group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
-      group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
-      group_sparse_refit_residual_l2_post = refit.residual_l2_post;
-      group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
-      group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
-      group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
-      group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
-      group_sparse_refit_fallback_reason = refit.fallback_reason;
-      spikes.remove_if([this](const ThreeCSpike &spk) {
-        return spk.amp <= group_sparse_active_threshold_used;
-      });
+      if (refit_output) {
+        group_sparse_refit_attempted = true;
+        process_stage = "refit group-sparse amplitudes";
+        SpikeRefitDiagnostics refit;
+        RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
+                             ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
+        group_sparse_refit_gram_condition_number = refit.gram_condition_number;
+        group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
+        group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
+        group_sparse_refit_residual_l2_post = refit.residual_l2_post;
+        group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
+        group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
+        group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
+        group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
+        group_sparse_refit_fallback_reason = refit.fallback_reason;
+        spikes.remove_if([this](const ThreeCSpike &spk) {
+          return spk.amp <= group_sparse_active_threshold_used;
+        });
+      }
       group_sparse_active_groups = static_cast<int>(spikes.size());
       process_stage = "recompute group-sparse final residual";
       r = d_decon;
@@ -2313,6 +2331,8 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_boundary_candidates_rejected",
            max(0, static_cast<int>(d_decon.npts()) - valid_count));
     md.put("group_sparse_inverse_operator", string("ns_gid"));
+    md.put("group_sparse_output_mode", group_sparse_output_mode);
+    md.put("group_sparse_refit_attempted", group_sparse_refit_attempted);
     md.put("group_sparse_lambda_requested", group_sparse_lambda);
     md.put("group_sparse_lambda_scale", group_sparse_lambda_scale);
     md.put("group_sparse_lambda_used", group_sparse_lambda_used);

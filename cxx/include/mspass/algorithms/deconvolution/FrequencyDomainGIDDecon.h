@@ -27,6 +27,11 @@ requires both a loaded signal window and residual-domain noise window.  External
 PowerSpectrum noise is accepted by ns_gid and group_sparse because both use
 NS-GID inverse-operator regularization; it does not replace load(d, dwin, nwin)
 or loadnoise(d, nwin).
+
+For group_sparse, the optional constructor parameter group_sparse_output_mode
+defaults to refit.  Setting it to penalized emits all nonzero valid proximal
+groups with their penalized amplitudes and bypasses the additional support
+threshold and amplitude refit.
 */
 class FrequencyDomainGIDDecon : public ScalarDecon {
 public:
@@ -333,6 +338,7 @@ private:
   double adaptive_penalty_noise_amplitude;
   double adaptive_penalty_memory_linf;
   double adaptive_penalty_memory_l2;
+  std::string group_sparse_output_mode;
   double group_sparse_lambda, group_sparse_lambda_scale;
   double group_sparse_lambda_used, group_sparse_tolerance;
   double group_sparse_active_threshold, group_sparse_active_threshold_scale;
@@ -351,7 +357,7 @@ private:
   int group_sparse_max_iterations, group_sparse_iterations;
   int group_sparse_active_groups;
   bool group_sparse_converged, group_sparse_refit_condition_guard_applied;
-  bool group_sparse_refit_fallback_to_pre_debias;
+  bool group_sparse_refit_attempted, group_sparse_refit_fallback_to_pre_debias;
   std::string group_sparse_refit_fallback_reason;
 
   void initialize_inverse_operator();

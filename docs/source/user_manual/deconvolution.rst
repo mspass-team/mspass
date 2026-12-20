@@ -1344,7 +1344,7 @@ support thresholds migrate with the noise/coefficient scale; users carrying a
 fixed legacy value should retune it and retain the reported ``*_used`` QC
 fields with the result.
 
-The exported sparse support has a second adaptive decision rule.  The
+The default exported support has a second adaptive decision rule.  The
 regularized coefficient field can contain tiny numerical coefficients or small
 clustered sidelobe coefficients.  Let :math:`a_0` denote
 ``group_sparse_active_threshold``, :math:`s_a` denote
@@ -1378,6 +1378,40 @@ lag groups, the upper-tail quantile rises and prunes the leaked coefficient
 field.  Benchmark threshold sweeps are therefore important: disabling the
 adaptive upper-tail cutoff can leave many retained coefficients, while an
 overly large fixed floor can remove weak converted phases.
+
+Choosing the frequency-domain group-sparse output
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The default ``group_sparse_output_mode refit`` uses the support rule above,
+refits amplitudes on the selected lags and prunes refitted groups at the
+same threshold. Older parameter files without this key retain that behavior.
+
+To inspect the regularized solution before those steps, use
+``group_sparse_output_mode penalized`` in the frequency-domain GID branch.
+For example, with a P-relative event of calibrated SH, SV and L data:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   result = RFdecon_event(
+       event, method="group_sparse", min_p_snr=3.0,
+       gid_options={"gid_parameters": {"group_sparse_output_mode": "penalized"}},
+   )
+
+This option keeps every nonzero group on the valid lag grid. It uses
+the same proximal iterations, noise estimate, regularization and output
+shaping. The configured support thresholds remain visible in QC.
+``group_sparse_active_threshold_used`` is zero and
+``group_sparse_refit_attempted`` is false. Setting the two threshold
+parameters to zero in the default mode would still request a refit.
+
+An output with many retained groups may preserve weak arrivals and
+also pass more noise. Inspect signed perturbations, pre-P leakage, and
+independent image repeatability. A smaller residual alone can result
+from fitting more of the observed noise. Compare processed RFs at the
+same bandwidth and check the stop reason in both modes.
+
 
 Comparing a radial RF with a free-surface RF
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -598,7 +598,8 @@ def _event_retry_processor(method, processor, limit):
         if method == "group_sparse"
         else "maximum_iterations"
     )
-    text = processor._pf_text
+    # Native state survives serialization and includes leaf-operator changes.
+    text, changed, leaf = processor.processor._retry_configuration()
     if processor.md.is_defined(key):
         original_limit = processor.md.get_long(key)
     else:
@@ -612,12 +613,15 @@ def _event_retry_processor(method, processor, limit):
         text = "\n".join(lines) + "\n"
     if limit <= original_limit:
         raise ValueError(f"retry_max_iterations must exceed the current {key}")
-    return RFdeconProcessor(
+    retry = RFdeconProcessor(
         alg=processor.algorithm,
         pf=processor.pf,
         _pf_text=text,
         gid_parameters={key: int(limit)},
     )
+    if changed:
+        retry.change_parameters(leaf)
+    return retry
 
 
 def _native_event_solve(member, processor, external, row):

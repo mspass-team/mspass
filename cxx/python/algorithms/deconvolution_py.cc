@@ -668,6 +668,11 @@ PYBIND11_MODULE(deconvolution, m) {
       py::arg("t0parent"),
       "Return the time-domain inverse wavelet shifted to a parent time reference")
     .def("QCMetrics",&FrequencyDomainGIDDecon::QCMetrics,"Return QC metrics")
+    .def("_retry_configuration", [](const FrequencyDomainGIDDecon &self) {
+      return py::make_tuple(
+          self.configuration_pf_text(), self.leaf_parameters_have_changed(),
+          self.changed_leaf_parameters());
+    })
     .def(py::pickle(
       [](const FrequencyDomainGIDDecon &self) {
         return py::make_tuple(

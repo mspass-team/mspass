@@ -42,6 +42,8 @@ deconvolution_operator_type &Arr{
         group_sparse_lambda_scale 1.0
         group_sparse_tolerance 1.0e-4
         group_sparse_max_iterations 200
+        # penalized keeps nonzero proximal groups without pruning or refitting.
+        group_sparse_output_mode refit
         group_sparse_active_threshold 0.02
         group_sparse_active_threshold_scale 1.0
         group_sparse_active_threshold_quantile 0.90
