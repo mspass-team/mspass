@@ -33,6 +33,27 @@ def test_late_global_peak_reports_station_quality_without_changing_triage(sign):
         assert scored[key] == baseline[key]
 
 
+@pytest.mark.parametrize("first", [0, 10])
+def test_self_response_on_exact_migration_window(first):
+    migration_samples = clean_rf()
+    full_samples = np.pad(migration_samples, ((0, 0), (0, 1400)))
+    late_lag = 135.0
+    late_index = round((late_lag - T0) / DT)
+    full_samples[2, late_index] = -4.0
+
+    full_report = score_rf(full_samples, DT, T0)
+    migration_report = score_rf(
+        full_samples[:, first : migration_samples.shape[1]], DT, T0 + first * DT
+    )
+
+    assert diagnostics(full_report) == (late_lag, 0.25, -1)
+    assert diagnostics(migration_report) == (0.0, 1.0, 1)
+    for report in (full_report, migration_report):
+        assert report["metrics"]["longitudinal_p_lag_s"] == pytest.approx(0.0)
+    for key in ("score", "decision", "reasons"):
+        assert full_report[key] == migration_report[key]
+
+
 def test_tied_global_peaks_use_nearest_zero():
     samples = clean_rf()
     samples[2, 80] = -3.0  # -6 s

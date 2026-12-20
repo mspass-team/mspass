@@ -2254,7 +2254,16 @@ window by the global absolute peak. It ranges from zero to one when
 both windows are measurable and the global peak is nonzero. An
 unavailable value is returned as ``None``. These diagnostics leave the
 score and decision unchanged. Compare identical output windows and
-sample rates. A longer source estimate can include the same late
+sample rates.
+
+For an L/L self-response check, compare ``score_rf(samples, dt, t0)``
+on the full solve with ``score_rf(samples[:, first:stop], dt, t0 + first*dt)``
+on the exact samples sent to migration. The third row must contain the
+longitudinal L/L response. The P-relative start time is unchanged when
+``first == 0``. A dominant packet that falls outside the migration
+window warrants inspection of the source estimate before excluding the RF.
+
+A longer source estimate can include the same late
 energy as the data, producing a strong zero-lag response through
 self-correlation. Check the raw source component, independent weak
 perturbations and the migrated images before adopting a new window.
