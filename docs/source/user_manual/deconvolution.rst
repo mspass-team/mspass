@@ -3084,6 +3084,43 @@ the RF weights. Dividing amplitudes by a small returned fraction can
 severely amplify noise.
 
 
+At a single station, the rows can instead represent independent
+earthquake families. Use one delay per family and trial depth, measured
+relative to that family's direct P. This tests whether subtracting a
+station waveform at fixed lag would also remove a predicted conversion.
+For example, compare two sets of events with the same count and a
+different spread of predicted delays.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import rf_moveout_resolution
+
+   time = np.arange(-240, 241) * 0.05
+   u = (np.pi * 0.125 * time) ** 2
+   pulse = (1 - 2 * u) * np.exp(-u)
+   delays = np.array([44.0, 44.1, 44.2, 42.0, 45.0, 48.0])[:, None]
+   groups = np.array([[1, 1, 1, 0, 0, 0], [0, 0, 0, 1, 1, 1]])
+   fraction = rf_moveout_resolution(delays, pulse, 0.05, groups)[:, 0]
+   assert fraction[0] < fraction[1]
+
+With independent equal-variance white noise, equal weights and a
+known common pulse amplitude pattern, removing the mean also projects
+the signal template. For equal amplitudes the standard error of a
+fitted common amplitude increases by a factor of :math:`1/\sqrt{R}`
+relative to a known, removable station contribution. At zero resolution
+the two terms cannot be separated this way. This calculation uses the
+mean of all records. Subtracting the mean of the *other* records from
+each of :math:`n` records scales the residual by :math:`n/(n-1)`.
+Neither prediction is a migrated image gain.
+
+A reverberation correction that stretches time by ray parameter
+changes pulse widths as well as delays. In that case, transform the
+full synthetic traces through the proposed correction and migration
+before using it on observed data. Check amplitude retention and
+adjacent depth bands on the same paths. A repeatable early H–κ stack
+alone cannot establish late signal preservation.
+
 For a plane wave, use the dot product of each station's horizontal
 offset in km and the trial slowness offset in s/km as its delay. Both
 vectors must use the same coordinate axes. As a check, a continuous
