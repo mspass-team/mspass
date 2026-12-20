@@ -238,6 +238,64 @@ response. The bound C++ engine exposes ``sparse_output()`` for low-level
 diagnostics after processing. Other processor types have their own
 ``inverse_filter()`` behavior.
 
+Supplying an external noise spectrum
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Frequency-domain ``ns_gid`` and ``group_sparse`` also accept a
+``PowerSpectrum`` as ``noisedata``. To reproduce the internal noise-vector
+calculation, use the unnormalized power of the discrete Fourier transform.
+For an even operator FFT length ``nfft`` at least as long as the noise vector,
+construct
+the nonnegative-frequency spectrum with ``abs(rfft(noise, n=nfft))**2``.
+Leave the positive-frequency bins undoubled. The inverse operator queries
+the folded spectrum from DC through Nyquist. Set ``df = 1 / (nfft * dt)`` and
+``f0 = 0``. The last bin must reach the target Nyquist frequency
+``1 / (2 * dt)``. ``PowerSpectrum.power(f)`` interpolates linearly between
+bins and returns zero outside the stored frequency range. The GID loader
+checks that the spectrum covers DC, but does not check Nyquist coverage, so
+an undersized spectrum can silently supply zero noise power at high
+frequencies.
+
+For an equivalence check, use the configured noise component and the actual
+inverse FFT length reported by ``gid_inverse_operator_nfft``. Runtime padding
+can increase the configured length. Keep the three-component residual noise
+window available even when supplying an independent spectrum. GID applies
+the regularized inverse to those noise samples, so changing the spectrum
+can also change the spike threshold and the automatic ``group_sparse``
+regularization parameter.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.RFdeconProcessor import RFdecon
+   from mspasspy.ccore.seismic import DoubleVector, PowerSpectrum
+   from mspasspy.ccore.utility import Metadata
+
+   # `noise` is the one-dimensional vector from the configured noise window.
+   # Example sampling and runtime FFT length for the noise vector.
+   dt = 0.05
+   nfft = 8192
+   if len(noise) > nfft:
+       raise ValueError("Noise vector exceeds the inverse FFT length")
+   transform = np.fft.rfft(noise, n=nfft)
+   noise_spectrum = PowerSpectrum(
+       Metadata(),
+       DoubleVector(np.abs(transform) ** 2),
+       1.0 / (nfft * dt),
+       "raw_fft_noise_power",
+       0.0,
+       dt,
+       len(noise),
+   )
+   assert noise_spectrum.frequency(noise_spectrum.nf() - 1) >= 1.0 / (2.0 * dt)
+
+   receiver_function = RFdecon(
+       seismogram,
+       alg="FrequencyDomainGID",
+       gid_mode="group_sparse",
+       noisedata=noise_spectrum,
+   )
+
 The lower-level C++ engines do the numerical work.  They are useful for tests,
 diagnostics, and specialized processing tools, but they expect the caller to
 load the correct data, wavelet, and noise estimates.

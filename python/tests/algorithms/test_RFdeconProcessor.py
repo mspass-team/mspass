@@ -2209,3 +2209,59 @@ def test_frequency_gid_raw_inverse_recovers_resolution_kernel(mode):
     assert zero == inverse.npts // 2
     centered = np.roll(raw, zero) / np.linalg.norm(raw)
     np.testing.assert_allclose(centered, actual.data, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_frequency_gid_equivalent_external_noise_power(mode):
+    from mspasspy.ccore.seismic import PowerSpectrum
+
+    data = _make_noise_stable_gid_fixture()
+    # Keep the noise penalty above the regularization floor in some bins.
+    pre = data.t0 + data.dt * np.arange(data.npts) < -5.0
+    longitudinal = np.asarray(data.data)[2]
+    amplitude = 0.02 * np.max(np.abs(longitudinal))
+    longitudinal[pre] = amplitude * np.sin(0.13 * np.flatnonzero(pre))
+    with _test_pfpath():
+        processor = RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            pf=_gid_default_pf("FrequencyDomainGID"),
+            gid_mode=mode,
+        )
+        reference = RFdecon(Seismogram(data), engine=processor)
+        assert reference.live
+        qc = reference["RFdecon_properties"]
+        nfft = qc["gid_inverse_operator_nfft"]
+        first = data.sample_number(processor.nwin.start)
+        count = qc["gid_noise_samples_used"]
+        noise = np.asarray(data.data)[2, first : first + count]
+        power = np.abs(np.fft.rfft(noise, nfft)) ** 2
+
+        def spectrum(values):
+            return PowerSpectrum(
+                Metadata(),
+                DoubleVector(values),
+                1.0 / (nfft * data.dt),
+                "FFT power",
+                0.0,
+                data.dt,
+                count,
+            )
+
+        matched = RFdecon(Seismogram(data), engine=processor, noisedata=spectrum(power))
+        doubled = RFdecon(
+            Seismogram(data), engine=processor, noisedata=spectrum(2.0 * power)
+        )
+        assert doubled.live
+        assert (
+            doubled["RFdecon_properties"]["gid_leaf_raw_zero_lag_gain"]
+            < qc["gid_leaf_raw_zero_lag_gain"] - 1e-8
+        )
+    assert matched.live
+    external = matched["RFdecon_properties"]
+    assert external["gid_external_noise_spectrum_used"]
+    assert not qc["gid_external_noise_spectrum_used"]
+    assert external["gid_noise_samples_used"] == count > 0
+    assert external["gid_leaf_raw_zero_lag_gain"] == pytest.approx(
+        qc["gid_leaf_raw_zero_lag_gain"], rel=1e-10
+    )
+    np.testing.assert_allclose(matched.data, reference.data, rtol=1e-9, atol=1e-11)
