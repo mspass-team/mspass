@@ -11,6 +11,7 @@ from mspasspy.algorithms.RFdeconProcessor import RFdecon
 from mspasspy.algorithms.rf_quality import (
     RFQualityConfig,
     rf_hk_phase_scores,
+    rf_hk_station_stack,
     rf_probe_response,
     rf_quality,
     rf_stability,
@@ -1033,3 +1034,87 @@ def test_template_scores_silence_degeneracy_and_bad_inputs():
     y.kill()
     with pytest.raises(ValueError, match="live"):
         rf_template_scores(y, a, a, **args)
+
+
+@pytest.mark.parametrize("three", [False, True])
+def test_station_hk_holds_out_complete_families_before_sampling(three):
+    from bson import ObjectId
+    from mspasspy.ccore.seismic import TimeSeriesEnsemble
+
+    ensemble = (SeismogramEnsemble if three else TimeSeriesEnsemble)(6)
+    station = ObjectId()
+    held = ObjectId()
+    for i, family in enumerate(["a", "a", 2, held, held, "dead"]):
+        x = pulse(0) + 0.4 * pulse(4 + i)
+        trace = (
+            make_seismogram(np.stack([x * 10, x, -x]), "A")
+            if three
+            else _radial_series(x)
+        )
+        trace["site_id"] = station
+        trace["family"] = family
+        if i < 3:
+            trace["p"] = 0.05 + i * 0.001
+        else:
+            np.asarray(trace.data)[:] = np.nan
+        if i == 5:
+            trace.kill()
+        ensemble.member.append(trace)
+    ensemble.set_live()
+    h = np.arange(25.0, 46.0)
+    k = np.arange(1.6, 1.91, 0.01)
+    q = rf_hk_station_stack(
+        ensemble,
+        h,
+        k,
+        station_key="site_id",
+        family_key="family",
+        ray_parameter_key="p",
+        exclude_family=held,
+    )
+    parts = [
+        rf_hk_phase_scores(
+            ensemble.member[i], 0.05 + i * 0.001, h[:, None], k[None, :]
+        )["score"]
+        for i in range(3)
+    ]
+    np.testing.assert_allclose(
+        q["score"], 0.25 * parts[0] + 0.25 * parts[1] + 0.5 * parts[2]
+    )
+    assert q["family_count"] == 2
+    assert q["used_indices"] == [0, 1, 2] and q["excluded_indices"] == [3, 4]
+    assert q["dead_indices"] == [5] and ensemble.member[5].dead()
+    assert q["maximum"] == q["score"].max()
+    assert np.isnan(
+        ensemble.member[3].data[0, 0] if three else ensemble.member[3].data[0]
+    )
+
+
+def test_station_hk_flags_boundary_ties_and_checks_membership():
+    ensemble = SeismogramEnsemble(2)
+    for i in range(2):
+        trace = make_seismogram(np.ones((3, len(TIMES))), "S")
+        trace["family"] = i
+        trace["p"] = 0.055
+        ensemble.member.append(trace)
+    ensemble.set_live()
+    kw = dict(station_key="sta", family_key="family", ray_parameter_key="p")
+    h = [30, 35, 40]
+    k = [1.6, 1.7, 1.8]
+    a = rf_hk_station_stack(ensemble, h, k, **kw)
+    assert a["tied"] and a["boundary"]
+    assert (a["thickness_km"], a["vp_vs"]) == (30, 1.6)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        rf_hk_station_stack(ensemble, h[::-1], k, **kw)
+    with pytest.raises(ValueError, match="did not match"):
+        rf_hk_station_stack(ensemble, h, k, exclude_family="unknown", **kw)
+    with pytest.raises(ValueError, match="two retained"):
+        rf_hk_station_stack(ensemble, h, k, exclude_family=0, **kw)
+    with pytest.raises(ValueError, match="missing ray parameter"):
+        rf_hk_station_stack(ensemble, h, k, **(kw | {"ray_parameter_key": "missing"}))
+    ensemble.member[1]["sta"] = "OTHER"
+    with pytest.raises(ValueError, match="same station"):
+        rf_hk_station_stack(ensemble, h, k, **kw)
+    ensemble.kill()
+    with pytest.raises(ValueError, match="live"):
+        rf_hk_station_stack(ensemble, h, k, **kw)

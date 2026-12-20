@@ -588,6 +588,135 @@ def rf_hk_phase_scores(
     )
 
 
+def rf_hk_station_stack(
+    ensemble,
+    thickness_km,
+    vp_vs,
+    *,
+    station_key,
+    family_key,
+    ray_parameter_key,
+    exclude_family=None,
+    vp_km_s=6.3,
+    phase_weights=(0.7, 0.2, 0.1),
+    normalization_window=(-6.0, 45.0),
+):
+    """Stack radial H–κ predictions for one station, averaging by source family.
+
+    Supply a live TimeSeriesEnsemble of radial RFs or a live SeismogramEnsemble
+    in T/R/Z order. Member metadata must identify one physical station,
+    a source family and ray parameter in s/km. Identifiers may be strings,
+    integers or BSON ObjectIds. Exclude a whole family before reading samples,
+    for example when scoring an independent earthquake. Dead members are
+    skipped and reported. Require two or more retained source families.
+
+    Return a score grid indexed by increasing thickness and Vp/Vs, the first
+    maximizing cell in row-major order, flags for a tied or boundary maximum,
+    and the original member indices used, omitted and dead. Neither the grid
+    search nor the flags make a QC decision. Inputs are not modified.
+    """
+    from bson import ObjectId
+    from numbers import Integral
+    from mspasspy.ccore.seismic import SeismogramEnsemble, TimeSeriesEnsemble
+
+    if not isinstance(ensemble, (TimeSeriesEnsemble, SeismogramEnsemble)):
+        raise TypeError(
+            "expected a radial TimeSeriesEnsemble or T/R/Z SeismogramEnsemble"
+        )
+    if not ensemble.live:
+        raise ValueError("ensemble must be live")
+    keys = (station_key, family_key, ray_parameter_key)
+    if not all(isinstance(k, str) and k.strip() for k in keys) or len(set(keys)) != 3:
+        raise ValueError("supply three distinct nonempty member metadata keys")
+
+    def identity(value):
+        if (isinstance(value, str) and value.strip()) or isinstance(value, ObjectId):
+            return value
+        if isinstance(value, Integral) and not isinstance(value, (bool, np.bool_)):
+            return int(value)
+        raise ValueError(
+            "station and family identifiers must be nonempty strings, integers or ObjectIds"
+        )
+
+    def grid_axis(values):
+        a = np.asanyarray(values)
+        if (
+            a.ndim != 1
+            or a.size < 2
+            or np.ma.is_masked(a)
+            or a.dtype.kind not in "fiu"
+            or not np.isfinite(a).all()
+        ):
+            raise ValueError(
+                "supply finite one-dimensional grid axes with at least two values"
+            )
+        a = np.asarray(a, dtype=float)
+        if not np.all(a[1:] > a[:-1]):
+            raise ValueError("grid axes must be strictly increasing")
+        return a
+
+    h, k = grid_axis(thickness_km), grid_axis(vp_vs)
+    if exclude_family is not None:
+        exclude_family = identity(exclude_family)
+    station = None
+    families = {}
+    excluded, dead = [], []
+    for i, trace in enumerate(ensemble.member):
+        if trace.dead():
+            dead.append(i)
+            continue
+        if not trace.is_defined(station_key) or not trace.is_defined(family_key):
+            raise ValueError(f"missing station or family identifier at member {i}")
+        current = identity(trace[station_key])
+        if station is None:
+            station = current
+        if current != station:
+            raise ValueError("all live records must identify the same station")
+        family = identity(trace[family_key])
+        if family == exclude_family:
+            excluded.append(i)
+        else:
+            families.setdefault(family, []).append(i)
+    if exclude_family is not None and not excluded:
+        raise ValueError("exclude_family did not match a live member")
+    if len(families) < 2:
+        raise ValueError("at least two retained source families are required")
+
+    stack = np.zeros((h.size, k.size))
+    for members in families.values():
+        group = np.zeros_like(stack)
+        for i in members:
+            trace = ensemble.member[i]
+            if not trace.is_defined(ray_parameter_key):
+                raise ValueError(f"missing ray parameter at member {i}")
+            sample = rf_hk_phase_scores(
+                trace,
+                trace[ray_parameter_key],
+                h[:, None],
+                k[None, :],
+                vp_km_s=vp_km_s,
+                phase_weights=phase_weights,
+                normalization_window=normalization_window,
+            )
+            group += sample["score"] / len(members)
+        stack += group / len(families)
+    if not np.isfinite(stack).all():
+        raise ValueError("nonfinite station stack")
+    i, j = np.unravel_index(stack.argmax(), stack.shape)
+    return {
+        "score": stack,
+        "thickness_km": float(h[i]),
+        "vp_vs": float(k[j]),
+        "maximum": float(stack[i, j]),
+        "boundary": bool(i in (0, h.size - 1) or j in (0, k.size - 1)),
+        "tied": bool(np.count_nonzero(stack == stack[i, j]) > 1),
+        "family_count": len(families),
+        "used_indices": sorted(i for group in families.values() for i in group),
+        "excluded_indices": excluded,
+        "dead_indices": dead,
+    }
+
+
 def _record_stability(result, replicates, max_distance, npts):
     if replicates is None:
         return

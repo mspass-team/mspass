@@ -2519,6 +2519,41 @@ models from nearby stations while keeping its own slowness fixed. Compare
 the differences by earthquake. Success on this test alone does not justify
 giving a trace more weight in mantle migration.
 
+For a single-station gather read from a database, pass a radial
+TimeSeriesEnsemble or a T/R/Z SeismogramEnsemble directly. First attach
+the same physical station identifier, the appropriate earthquake family
+identifier and the local ray parameter in seconds per kilometer to each
+live member. The field names in this example are user-selected. Use
+source_id as a family key only if each source represents an independent
+earthquake family.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_hk_station_stack
+
+   trial = rf_hk_station_stack(
+       gather, h.ravel(), kappa.ravel(),
+       station_key="site_id", family_key="family_id",
+       ray_parameter_key="p_s_km", exclude_family=held_out_family,
+   )
+   for index in trial["excluded_indices"]:
+       test = gather.member[index]
+       result = rf_hk_phase_scores(
+           test, test["p_s_km"], trial["thickness_km"], trial["vp_vs"]
+       )
+
+Repeated records of one family contribute one family mean. A live
+gather must contain at least two retained families. Check the dead and
+excluded member indices. An explicit exclusion must match a live member.
+The first maximum is returned for ties. Inspect the
+boundary and tied flags before interpreting the model. To compare two
+stations, use matching training families at both and score both models
+on the same held-out waveform. An advantage over a neighboring station
+can reflect repeatable receiver effects even when H and Vp/Vs are poorly
+resolved. Do not use this score alone to remove late energy or weight
+mantle images.
+
+
 Comparing receiver functions with an external reference
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
