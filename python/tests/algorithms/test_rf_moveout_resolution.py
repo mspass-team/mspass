@@ -56,6 +56,34 @@ def test_common_delays_single_station_and_small_resolution():
     assert got == pytest.approx(expected, rel=1e-12, abs=0)
 
 
+def test_gaussian_aperture_ricker_matches_analytic_direction_response():
+    # The finite aperture is sampled every 5 km. This makes du*x/dt an
+    # integer for every station, so the implementation's fractional-lag
+    # interpolation does not enter the comparison.
+    sigma_km = 105.0
+    f0 = 0.125
+    dt = 0.01
+    positions_km = np.arange(-750.0, 750.0 + 5.0, 5.0)
+    weights = np.exp(-0.5 * (positions_km / sigma_km) ** 2)[None, :]
+    du = 0.014
+    offsets = np.array([-du, 0.0, du])
+    delays = positions_km[:, None] * offsets[None, :]
+    assert np.allclose(delays / dt, np.rint(delays / dt))
+
+    time = np.arange(-2000, 2001) * dt
+    x = np.pi * f0 * time
+    ricker = (1.0 - 2.0 * x**2) * np.exp(-(x**2))
+    result = rf_moveout_resolution(delays, ricker, dt, weights)
+
+    expected_coherence = (1.0 + 2.0 * (np.pi * f0 * sigma_km * du) ** 2) ** (-2.5)
+    expected_resolution = 1.0 - expected_coherence
+    np.testing.assert_allclose(result[0, 1], 0.0, atol=2e-14, rtol=0)
+    np.testing.assert_allclose(
+        result[0, [0, 2]], expected_resolution, atol=2e-6, rtol=0
+    )
+    np.testing.assert_allclose(result[0, 0], result[0, 2], atol=2e-14, rtol=0)
+
+
 def test_extreme_finite_lags_and_dynamic_range():
     largest = np.finfo(float).max
     with np.errstate(over="raise", divide="raise", invalid="raise"):

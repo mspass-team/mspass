@@ -3014,6 +3014,26 @@ the RF weights. Dividing amplitudes by a small returned fraction can
 severely amplify noise.
 
 
+For a plane wave, use the dot product of each station's horizontal
+offset in km and the trial slowness offset in s/km as its delay. Both
+vectors must use the same coordinate axes. As a check, a continuous
+Gaussian aperture of standard deviation :math:`\sigma` along the
+slowness offset and a Ricker pulse of peak frequency :math:`f_0`
+give the following fraction of energy in the weighted mean trace:
+
+.. math::
+
+   1 - R = \left[1 + 2(\pi f_0 \sigma |\Delta u|)^2\right]^{-5/2}.
+
+Here :math:`R` is the residual energy fraction returned by
+``rf_moveout_resolution``. The expression follows by averaging the
+squared Gaussian aperture response over the Ricker power spectrum.
+A finite, irregular array can give different results in different
+directions. Use the actual receiver offsets and weights to evaluate
+that case. This energy fraction does not describe the time at which
+a migration operator samples each slowness branch.
+
+
 Estimating a P source wavelet from an array
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
