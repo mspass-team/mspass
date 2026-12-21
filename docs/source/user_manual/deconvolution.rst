@@ -3451,6 +3451,76 @@ the correction on independent waveforms with different source duration
 and incidence, particularly where propagation times approach the ends
 of the recording.
 
+Choosing damping with independent directions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use incident propagation azimuths from the acquisition geometry, in
+the same order as the input event futures. Keep repeated directions
+together. For example, for 30-degree sectors and azimuths measured
+clockwise from north:
+
+.. code-block:: python
+
+   sector_labels = np.floor((np.asarray(azimuths) % 360) / 30).astype(int)
+   cv = rf.select_damping(inputs, modes, sector_labels, client=client)
+   model, fitted, history = rf.fit_dask(
+       client, inputs, modes, damping=cv["damping"]
+   )
+
+For serial processing, pass prepared events without a client and use
+the same damping in ``fit_serial``. The selector profiles event nuisance
+parameters at zero structure, then solves one linearized training
+problem for each held sector and candidate. Only training sensitivity
+sets the penalty scale. Positive scores measure the fractional decrease
+in the held sector's reference energy. Each direction gets one vote,
+even if it contains many earthquakes. Inspect ``scores``, ``sectors``
+and ``sector_event_counts`` alongside the winning value. A negative
+best score warns that the reference predicts better. Refit the selected
+model on all inputs for imaging. To measure predictive performance,
+reserve independent directions outside the entire selection procedure.
+
+Separating a direction-dependent path response
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If the forward model provides separate receiver and path sensitivities,
+accumulate one weighted normal equation per sector on the workers.
+For a whitened design ``A = [X, P]`` and observations ``y``, sum
+the real parts of ``A.conj().T @ A``, ``A.conj().T @ y`` and
+``np.vdot(y, y)`` over events. The first columns describe a common
+receiver model in conversion-point coordinates. The remaining columns
+can describe a time-lag basis tied to the incident P wave. Its
+coefficients are shared only within a sector. Keep column units,
+order and reference times consistent when reducing the blocks.
+
+.. code-block:: python
+
+   result = rf.fit_directional(
+       sector_normals, sector_rhs, sector_energy,
+       nshared=X.shape[1], path_precision=precision,
+   )
+   receiver = result["model"]
+   path_by_sector = result["paths"]
+   damping = result["selection"]["damping"]
+
+The path precision is an absolute positive ridge penalty in the units
+of the path normal matrix. Specify it independently of the target
+image. The solver eliminates these coefficients with a Schur complement
+before choosing receiver damping. Held scores therefore allow an
+independent path fit in the held direction. For a stricter prediction
+of a new direction, evaluate the shared model alone on an outer fold.
+The ordinary event selector above has no separate path design.
+Use ``reduce_direction`` and ``select_damping_from_sectors`` directly
+for other path subspaces or custom linearized forward operators.
+
+A narrow range of slownesses can make a converted phase and a path
+arrival nearly indistinguishable. Check common structure against a
+fit without path columns, vary the path precision, and test known
+positive and negative arrivals before interpreting the separated
+amplitudes. No particular interface depth enters the selection score.
+
+Assessing illumination
+^^^^^^^^^^^^^^^^^^^^^^
+
 To identify weak illumination, group events by incident direction using
 the survey geometry. Keep repeated incidence together. Given a sector
 label per input event, and a matrix ``projection`` whose rows evaluate

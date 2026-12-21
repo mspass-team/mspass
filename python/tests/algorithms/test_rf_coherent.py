@@ -12,6 +12,7 @@ from mspasspy.algorithms.rf_coherent import (
     _fir_prediction,
     eliminate,
     fit_dask,
+    fit_directional,
     fit_serial,
     noise_weights,
     observe,
@@ -22,6 +23,10 @@ from mspasspy.algorithms.rf_coherent import (
     pre_event_weights,
     profiled_cost,
     receiver_functions,
+    reduce_direction,
+    regularizer,
+    select_damping,
+    select_damping_from_sectors,
     station_subset,
     update,
 )
@@ -190,6 +195,8 @@ def test_prepare_bag_and_fit_dask_match_serial(source_lags):
     inputs = [synthetic(f"event-{i}") for i in reversed(range(11))]
     kernels = {args[0]["source_id"]: args for args in inputs}
     events = [prepare(*args, nfft=192, source_lags=source_lags) for args in inputs]
+    sectors = [index % 4 for index in range(len(events))]
+    serial_cv = select_damping(events, MODES, sectors, nsteps=1)
     expected, oracle_events, expected_history = fit_serial(events, MODES, iterations=3)
     driver = os.getpid()
 
@@ -218,6 +225,12 @@ def test_prepare_bag_and_fit_dask_match_serial(source_lags):
         )
         prepared = prepare_bag(client, source, load_kernel=worker_kernel)
         assert all(isinstance(future, distributed.Future) for future in prepared)
+        distributed_cv = select_damping(
+            prepared, MODES, sectors, client=client, nsteps=1
+        )
+        assert distributed_cv["sector_sources"] == serial_cv["sector_sources"]
+        assert distributed_cv["damping"] == serial_cv["damping"]
+        np.testing.assert_allclose(distributed_cv["scores"], serial_cv["scores"])
         actual, fitted, history = fit_dask(client, prepared, MODES, iterations=3)
         fitted = client.gather(fitted)
         with pytest.raises(ValueError, match="no events"):
@@ -537,3 +550,210 @@ def test_directional_illumination():
     for bad in (-sectors, sectors[:, ::-1], sectors[0]):
         with pytest.raises(ValueError):
             illumination(TRUTH, MODES, b, bad)
+
+
+def test_select_directional_damping_against_dense_oracle():
+    rng = np.random.default_rng(211)
+    design = [rng.normal(size=(count, 3)) for count in (9, 12, 4, 18)]
+    data = [a @ [0.4, -0.3, 0.1] + rng.normal(size=len(a)) for a in design]
+    weights = np.array([1.0, 4.0, 0.5])
+    candidates = [0.01, 0.1, 1.0]
+    H = np.array([a.T @ a for a in design])
+    b = np.array([a.T @ y for a, y in zip(design, data)])
+    c = np.array([y @ y for y in data])
+    result = select_damping_from_sectors(
+        H, b, c, candidates=candidates[::-1], penalty_weights=weights
+    )
+    expected = np.empty((len(H), len(candidates)))
+    for i, (a, y) in enumerate(zip(design, data)):
+        train = np.vstack([d for j, d in enumerate(design) if i != j])
+        target = np.hstack([d for j, d in enumerate(data) if i != j])
+        scale = np.mean(np.sum(train**2, axis=0))
+        assert result["training_scale"][i] == pytest.approx(scale)
+        for j, value in enumerate(candidates):
+            ridge = np.diag(np.sqrt(value * scale * weights))
+            coef = np.linalg.lstsq(
+                np.vstack((train, ridge)), np.r_[target, np.zeros(3)], rcond=None
+            )[0]
+            expected[i, j] = 1 - np.linalg.norm(y - a @ coef) ** 2 / (y @ y)
+    np.testing.assert_allclose(result["scores"], expected, atol=1e-14)
+    np.testing.assert_allclose(result["mean_scores"], expected.mean(axis=0))
+    assert result["damping"] == candidates[np.argmax(expected.mean(axis=0))]
+    result_scaled = select_damping_from_sectors(
+        H * 1e-10, b * 1e-10, c * 1e-10, candidates=candidates, penalty_weights=weights
+    )
+    np.testing.assert_allclose(result_scaled["scores"], expected, atol=1e-14)
+
+
+def test_select_damping_keeps_repeated_directions_together():
+    events = [
+        prepare(*synthetic(event), nfft=192, source_lags=(-4, 0, 4))
+        for event in ("event-d", "event-b", "event-c", "event-a")
+    ]
+    directions = [20, "north", 20.0, 110]
+    result = select_damping(events, MODES, directions, nsteps=2)
+    assert result["sectors"] == (110, "north", 20)
+    assert result["sector_sources"] == (
+        ("event-a",),
+        ("event-b",),
+        ("event-c", "event-d"),
+    )
+    np.testing.assert_array_equal(result["sector_event_counts"], [1, 1, 2])
+    h = np.zeros(len(MODES))
+    reduced = {}
+    for e, sector in zip(events, directions):
+        for _ in range(2):
+            _, back = eliminate(e, h)
+            e = update(e, back, h)
+        reduced.setdefault(sector, []).append(eliminate(e, h)[0])
+    organized = list(result["sectors"])
+    H, b, c = [
+        np.stack(
+            [
+                np.sum([row[k] for row in reduced[sector]], axis=0)
+                for sector in organized
+            ]
+        )
+        for k in range(3)
+    ]
+    expected = select_damping_from_sectors(H, b, c, penalty_weights=regularizer(MODES))
+    np.testing.assert_allclose(result["scores"], expected["scores"], atol=1e-14)
+    reversed_result = select_damping(events[::-1], MODES, directions[::-1], nsteps=2)
+    np.testing.assert_array_equal(reversed_result["scores"], result["scores"])
+
+
+def test_reduce_direction_against_dense_augmented_path_fit():
+    rng = np.random.default_rng(714)
+    A, y = rng.normal(size=(15, 4)), rng.normal(size=15)
+    U = rng.normal(size=(4, 2))
+    precision = np.array([0.5, 2.0])
+    H, b, c = A.T @ A, A.T @ y, y @ y
+    (hr, br, cr), (offset, operator) = reduce_direction(
+        H, b, c, path_basis=U, path_precision=precision
+    )
+    for h in [np.zeros(4), rng.normal(size=4)]:
+        design = np.vstack((A @ U, np.diag(np.sqrt(precision))))
+        target = np.r_[y - A @ h, np.zeros(2)]
+        path = np.linalg.lstsq(design, target, rcond=None)[0]
+        np.testing.assert_allclose(offset - operator @ h, path, atol=1e-14)
+        np.testing.assert_allclose(
+            h @ hr @ h - 2 * br @ h + cr,
+            np.linalg.norm(target - design @ path) ** 2,
+            atol=1e-13,
+        )
+    Q = np.eye(4) * 0.37
+    both = np.block([[H + Q, H @ U], [U.T @ H, U.T @ H @ U + np.diag(precision)]])
+    expected = np.linalg.solve(both, np.r_[b, U.T @ b])
+    model = np.linalg.solve(hr + Q, br)
+    np.testing.assert_allclose(np.r_[model, offset - operator @ model], expected)
+    scalar_result, _ = reduce_direction(H, b, c, path_basis=U, path_precision=1.5)
+    vector_result, _ = reduce_direction(
+        H, b, c, path_basis=U, path_precision=[1.5, 1.5]
+    )
+    for scalar, vector in zip(scalar_result, vector_result):
+        np.testing.assert_array_equal(scalar, vector)
+
+
+def test_invalid_directional_damping_inputs():
+    e = prepare(*synthetic(), nfft=192)
+    ex = prepare(*synthetic("other"), nfft=192)
+    for ids in [(np.nan, 2), (" ", 2), (True, 2), ({}, 2)]:
+        with pytest.raises(ValueError, match="sector IDs"):
+            select_damping([e, ex], MODES, ids)
+    with pytest.raises(ValueError, match="one sector ID per event"):
+        select_damping([e, ex], MODES, (1,))
+    with pytest.raises(ValueError, match="at least two distinct"):
+        select_damping([e, ex], MODES, (1, 1))
+    with pytest.raises(ValueError, match="duplicate event"):
+        select_damping([e, e], MODES, (1, 2))
+    with pytest.raises(ValueError, match="nsteps"):
+        select_damping([e, ex], MODES, (1, 2), nsteps=True)
+
+    H = np.stack([np.eye(2)] * 2)
+    b = np.ones((2, 2))
+    c = np.full(2, 3.0)
+    for candidates in ([], [1.0, 1.0], [0], [np.nan]):
+        with pytest.raises(ValueError, match="candidate"):
+            select_damping_from_sectors(H, b, c, candidates=candidates)
+    with pytest.raises(ValueError, match="shapes disagree"):
+        select_damping_from_sectors(H, b[:, :1], c)
+    with pytest.raises(ValueError, match="sector null energy"):
+        select_damping_from_sectors(H, b, [1.0, 0.0])
+    with pytest.raises(ValueError, match="sensitivity"):
+        select_damping_from_sectors(H * 0, b, c)
+    with pytest.raises(ValueError, match="symmetric"):
+        select_damping_from_sectors(H[:, ::-1] + [[[0, 1], [0, 0]]] * 2, b, c)
+    with pytest.raises(ValueError, match="semidefinite"):
+        select_damping_from_sectors(-H, b, c)
+    with pytest.raises(ValueError, match="positive penalty"):
+        select_damping_from_sectors(H, b, c, penalty_weights=[0, 1])
+    with pytest.raises(ValueError, match="path precision"):
+        reduce_direction(H[0], b[0], c[0], path_basis=np.eye(2), path_precision=0)
+    with pytest.raises(ValueError, match="path basis"):
+        reduce_direction(
+            H[0], b[0], c[0], path_basis=np.empty((2, 0)), path_precision=1
+        )
+    tied = select_damping_from_sectors(H, b * 0, c, candidates=(1.0, 0.1))
+    assert tied["damping"] == 0.1
+
+
+def test_fit_directional_against_dense_shared_and_path_fit():
+    rng = np.random.default_rng(1562)
+    length, nshared, npath = 14, 3, 2
+    nsectors = 4
+    design = rng.normal(size=(nsectors, length, nshared + npath))
+    data = design[:, :, :nshared] @ np.array([0.4, 0.1, -0.35]) + rng.normal(
+        size=(nsectors, length)
+    )
+    precision = rng.uniform(0.4, 2.0, size=(nsectors, npath))
+    weights = np.array([1.0, 2.0, 3.0])
+    H = design.transpose(0, 2, 1) @ design
+    b = (design.transpose(0, 2, 1) @ data[..., None])[..., 0]
+    c = np.sum(data**2, axis=1)
+    result = fit_directional(
+        H, b, c, nshared=nshared, path_precision=precision, penalty_weights=weights
+    )
+    U = np.eye(nshared + npath)[:, nshared:]
+    reduced = [
+        reduce_direction(a, v, e, path_basis=U, path_precision=d)[0]
+        for a, v, e, d in zip(H, b, c, precision)
+    ]
+    Hs, bs, cs = map(np.stack, zip(*reduced))
+    reference = select_damping_from_sectors(
+        Hs[:, :nshared, :nshared], bs[:, :nshared], cs, penalty_weights=weights
+    )
+    np.testing.assert_allclose(result["selection"]["scores"], reference["scores"])
+    assert result["selection"]["damping"] == reference["damping"]
+    penalty = (
+        np.diagonal(Hs[:, :nshared, :nshared], axis1=1, axis2=2).sum(axis=0).mean()
+        * reference["damping"]
+        * weights
+    )
+    np.testing.assert_allclose(result["penalty"], penalty)
+    full = np.zeros((nsectors, length, nshared + nsectors * npath))
+    full[:, :, :nshared] = design[:, :, :nshared]
+    for i in range(nsectors):
+        full[i, :, nshared + i * npath : nshared + (i + 1) * npath] = design[
+            i, :, nshared:
+        ]
+    diag = np.r_[penalty, precision.ravel()]
+    expected = np.linalg.lstsq(
+        np.vstack([full.reshape(nsectors * length, -1), np.diag(np.sqrt(diag))]),
+        np.r_[data.ravel(), np.zeros(len(diag))],
+        rcond=None,
+    )[0]
+    np.testing.assert_allclose(
+        np.r_[result["model"], result["paths"].ravel()], expected, atol=1e-14
+    )
+    scalar = fit_directional(H, b, c, nshared=nshared, path_precision=1.5)
+    matrix = fit_directional(
+        H, b, c, nshared=nshared, path_precision=np.full((nsectors, npath), 1.5)
+    )
+    for key in ["model", "paths", "penalty"]:
+        np.testing.assert_array_equal(scalar[key], matrix[key])
+    for bad_count in [-1, 0, nshared + npath, 2.5, True]:
+        with pytest.raises(ValueError, match="nshared"):
+            fit_directional(H, b, c, nshared=bad_count, path_precision=1)
+    for bad_precision in [0, -1, np.nan, np.ones(npath), np.zeros((nsectors, npath))]:
+        with pytest.raises(ValueError, match="path precision"):
+            fit_directional(H, b, c, nshared=nshared, path_precision=bad_precision)

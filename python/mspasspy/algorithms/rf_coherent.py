@@ -17,6 +17,7 @@ from operator import itemgetter
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
+from scipy.linalg import solve
 from scipy.signal.windows import tukey
 
 from mspasspy.ccore.seismic import (
@@ -812,6 +813,23 @@ def station_subset(event, index):
     )
 
 
+def _profile_steps(nsteps):
+    if (
+        not isinstance(nsteps, Integral)
+        or isinstance(nsteps, (bool, np.bool_))
+        or nsteps < 0
+    ):
+        raise ValueError("nsteps must be a nonnegative integer")
+
+
+def _profile_nuisance(event, h, nsteps):
+    zero = np.zeros_like(h)
+    for _ in range(nsteps):
+        _, back = eliminate(event, h)
+        event = update(event, back, zero)
+    return event
+
+
 def profiled_cost(event, h, nsteps=5, joint=True):
     """Score frozen structural coefficients using an independent event or subset.
 
@@ -821,16 +839,9 @@ def profiled_cost(event, h, nsteps=5, joint=True):
     h = _real_array(h, "model")
     if h.shape != (event.early.shape[-1] - 1,):
         raise ValueError("model dimension must match the event sensitivity basis")
-    if (
-        not isinstance(nsteps, Integral)
-        or isinstance(nsteps, (bool, np.bool_))
-        or nsteps < 0
-    ):
-        raise ValueError("nsteps must be a nonnegative integer")
+    _profile_steps(nsteps)
     if joint:
-        for _ in range(nsteps):
-            _, back = eliminate(event, h)
-            event = update(event, back, np.zeros_like(h))
+        event = _profile_nuisance(event, h, nsteps)
     p = phases(event)
     if event.source_taps is None:
         predicted = (event.early + event.late * p[:, 1:2, :, None]) @ np.r_[1.0, h]
@@ -972,6 +983,320 @@ def fit_serial(events, modes, joint=True, iterations=5, damping=0.01, *, penalty
 
 def _sum_batch(summaries):
     return _reduce(summaries, _add)
+
+
+def _null_summary(event, nsteps):
+    lags = event.kernel.source_lags
+    reference = replace(
+        event,
+        transfer=np.ones_like(event.transfer),
+        delays=np.zeros_like(event.delays),
+        source_taps=None if lags is None else (lags == 0).astype(float),
+    )
+    h = np.zeros(event.early.shape[-1] - 1)
+    return eliminate(_profile_nuisance(reference, h, nsteps), h)[0]
+
+
+def _sector_id(value):
+    if isinstance(value, str) and value.strip():
+        return str(value)
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("sector IDs must be nonempty strings or finite numbers")
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real) and np.isfinite(value):
+        return float(value)
+    raise ValueError("sector IDs must be nonempty strings or finite numbers")
+
+
+_DAMPING_CANDIDATES = (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)
+
+
+def _candidate_grid(candidates):
+    values = sorted(_positive(value, "candidate damping") for value in candidates)
+    if not values or len(values) != len(set(values)):
+        raise ValueError("candidate damping values must be nonempty and unique")
+    return np.asarray(values)
+
+
+def _symmetric_normal(normal):
+    transpose = normal.swapaxes(-1, -2)
+    scale = np.max(np.abs(normal), axis=(-1, -2), keepdims=True)
+    if np.any(np.abs(normal - transpose) > 1e-12 * scale):
+        raise ValueError("normal matrices must be symmetric")
+    normal = 0.5 * normal + 0.5 * transpose
+    if np.any(np.linalg.eigvalsh(normal)[..., 0] < -1e-12 * scale[..., 0, 0]):
+        raise ValueError("normal matrices must be positive semidefinite")
+    return normal
+
+
+def _sector_equations(information, rhs, energy):
+    normal = _real_array(information, "sector information")
+    rhs = _real_array(rhs, "sector right-hand sides")
+    energy = _real_array(energy, "sector energy")
+    if normal.ndim != 3 or len(normal) < 2 or not normal.shape[-1]:
+        raise ValueError("need at least two nonempty sector normal matrices")
+    n, p, q = normal.shape
+    if p != q or rhs.shape != (n, p) or energy.shape != (n,):
+        raise ValueError("sector normal, right-hand side, and energy shapes disagree")
+    if np.any(energy <= 0):
+        raise ValueError("zero or negative sector null energy")
+    return _symmetric_normal(normal), rhs, energy
+
+
+def _damping_weights(weights, nparameters):
+    if weights is None:
+        return np.ones(nparameters)
+    basis = _real_array(weights, "penalty weights")
+    if basis.shape != (nparameters,) or np.any(basis <= 0):
+        raise ValueError("provide one positive penalty weight per parameter")
+    return basis
+
+
+def select_damping_from_sectors(
+    sector_information,
+    sector_rhs,
+    sector_energy,
+    *,
+    candidates=_DAMPING_CANDIDATES,
+    penalty_weights=None,
+):
+    """Choose damping from independent sector-level reduced normal equations.
+
+    Supply arrays of shape (sectors, parameters, parameters),
+    (sectors, parameters), and (sectors,) in a common signed structural
+    basis. The optional positive penalty weight per parameter defaults to one.
+    Each fit pools the training equations and scales the penalty by the mean
+    pooled normal diagonal. Each held score is normalized by its own null
+    energy. Return the candidate with the highest mean held score, all fold
+    scores, and the energy and training scale for each fold. Row order follows
+    the inputs and any exact tie selects the smallest candidate.
+    """
+    candidates = _candidate_grid(candidates)
+    normal, rhs, energy = _sector_equations(
+        sector_information, sector_rhs, sector_energy
+    )
+    n, p, _ = normal.shape
+    if np.any(np.trace(normal, axis1=1, axis2=2) <= 0):
+        raise ValueError("sector has no identifiable sensitivity")
+    basis = _damping_weights(penalty_weights, p)
+    summaries = list(zip(normal, rhs, energy, strict=True))
+    scores = np.empty((n, len(candidates)))
+    scale = np.empty(n)
+    for i, (held_normal, held_rhs, held_energy) in enumerate(summaries):
+        train_normal, train_rhs, _ = _sum_batch(summaries[:i] + summaries[i + 1 :])
+        scale[i] = np.diag(train_normal).mean()
+        if not np.isfinite(scale[i]) or scale[i] <= 0:
+            raise ValueError(f"training fold {i} is noninformative")
+        for j, damping in enumerate(candidates):
+            _, coefficients, _ = model_step(
+                (train_normal, train_rhs, 0.0),
+                np.zeros(len(basis)),
+                basis * (damping * scale[i]),
+            )
+            scores[i, j] = (
+                coefficients @ (2 * held_rhs - held_normal @ coefficients) / held_energy
+            )
+        if not np.isfinite(scores[i]).all():
+            raise ValueError(f"sector {i} has nonfinite fold scores")
+    mean_scores = scores.mean(axis=0)
+    return dict(
+        damping=float(candidates[int(np.argmax(mean_scores))]),
+        candidates=candidates,
+        scores=scores,
+        mean_scores=mean_scores,
+        sector_energy=energy,
+        training_scale=scale,
+    )
+
+
+def reduce_direction(H, b, energy, *, path_basis, path_precision):
+    """Profile a direction-level additive path effect in a structural subspace.
+
+    The quadratic uses a common structural model h plus path_basis @ path.
+    Penalize the path coefficients with a positive scalar precision or one
+    positive precision per coefficient. Return the reduced (H, b, energy)
+    and (offset, operator), which recover path = offset - operator @ h.
+    """
+    H = _real_array(H, "normal matrix")
+    b = _real_array(b, "right-hand side")
+    c = _real_array(energy, "energy")
+    U = _real_array(path_basis, "path basis")
+    precision = _real_array(path_precision, "path precision")
+    if H.ndim != 2 or H.shape[0] != H.shape[1] or not H.shape[0]:
+        raise ValueError("normal matrix must be nonempty and square")
+    p = H.shape[0]
+    if b.shape != (p,) or c.ndim != 0 or c < 0:
+        raise ValueError("invalid right-hand side or energy")
+    if U.ndim != 2 or U.shape[0] != p or not U.shape[1]:
+        raise ValueError("path basis must have one row per structural coefficient")
+    if precision.ndim == 0:
+        precision = np.full(U.shape[1], precision)
+    if precision.shape != (U.shape[1],) or np.any(precision <= 0):
+        raise ValueError("path precision must be positive for each path coefficient")
+    return _reduce_direction(_symmetric_normal(H), b, c, U, precision)
+
+
+def _reduce_direction(H, b, c, U, precision):
+    cross = H @ U
+    path_rhs = U.T @ b
+    try:
+        blocks = solve(
+            U.T @ cross + np.diag(precision),
+            np.column_stack((path_rhs, cross.T)),
+            assume_a="pos",
+        )
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("singular path normal equations") from exc
+    offset, operator = blocks[:, 0], blocks[:, 1:]
+    normal = H - cross @ operator
+    rhs = b - cross @ offset
+    energy = float(c - path_rhs @ offset)
+    if not (
+        np.isfinite(normal).all() and np.isfinite(rhs).all() and np.isfinite(energy)
+    ):
+        raise ValueError("nonfinite reduced path equations")
+    normal = 0.5 * normal + 0.5 * normal.T
+    return (normal, rhs, energy), (offset, operator)
+
+
+def fit_directional(
+    sector_information,
+    sector_rhs,
+    sector_energy,
+    *,
+    nshared,
+    path_precision,
+    candidates=_DAMPING_CANDIDATES,
+    penalty_weights=None,
+):
+    """Fit shared structure with an independent path term per direction.
+
+    Each row of the augmented equations orders the shared parameters first
+    and the path parameters last. Supply a fixed positive path precision
+    as a scalar or an array of shape (sectors, path parameters). Profile each
+    sector's path terms, select the shared damping by holding out entire
+    sectors, then fit the shared coefficients to all sectors. Return the
+    shared model, paths in input sector order, selection, and the diagonal
+    shared penalty used for the final fit. Each held-out path is profiled at
+    the test model with its own data, so the score measures the additional
+    contribution of shared structure conditional on a local path correction.
+    """
+    normal, rhs, energy = _sector_equations(
+        sector_information, sector_rhs, sector_energy
+    )
+    n, p, _ = normal.shape
+    if (
+        not isinstance(nshared, Integral)
+        or isinstance(nshared, (bool, np.bool_))
+        or not 0 < nshared < p
+    ):
+        raise ValueError(
+            "nshared must leave at least one shared and one path parameter"
+        )
+    weights = _damping_weights(penalty_weights, nshared)
+    precision = _real_array(path_precision, "path precision")
+    shape = (n, p - nshared)
+    if precision.ndim == 0:
+        precision = np.full(shape, precision)
+    if precision.shape != shape or np.any(precision <= 0):
+        raise ValueError("path precision must be positive and scalar or sector by path")
+    U = np.eye(p)[:, nshared:]
+    blocks = []
+    path_maps = []
+    for H, b, c, prior in zip(normal, rhs, energy, precision, strict=True):
+        (H, b, c), (offset, operator) = _reduce_direction(H, b, c, U, prior)
+        blocks.append((H[:nshared, :nshared], b[:nshared], c))
+        path_maps.append((offset, operator[:, :nshared]))
+    selection = select_damping_from_sectors(
+        *map(np.stack, zip(*blocks, strict=True)),
+        candidates=candidates,
+        penalty_weights=weights,
+    )
+    summary = _sum_batch(blocks)
+    scale = np.diag(summary[0]).mean()
+    penalty = weights * (scale * selection["damping"])
+    model, _, _ = model_step(summary, np.zeros(nshared), penalty)
+    paths = np.stack([offset - operator @ model for offset, operator in path_maps])
+    if not (np.isfinite(model).all() and np.isfinite(paths).all()):
+        raise ValueError("nonfinite directional fit")
+    return dict(model=model, paths=paths, selection=selection, penalty=penalty)
+
+
+def select_damping(
+    events,
+    modes,
+    sectors,
+    *,
+    client=None,
+    candidates=_DAMPING_CANDIDATES,
+    nsteps=4,
+):
+    """Select structural damping by holding out entire directional sectors.
+
+    Supply prepared events and one sector ID per event in matching order.
+    All events assigned the same sector are held out together. When supplying
+    Dask futures from :func:`prepare_bag`, pass their client. Nuisance profiles
+    and sector aggregation then run on workers.
+
+    For each event reprofile nuisance parameters independently at zero
+    structure. Use its reduced normal matrix, signed right-hand side and null
+    energy. Fit one linear model per candidate to the other sectors and score
+    its signed energy reduction in the held-out sector as a fraction of that
+    sector's null energy. Average these fractions with equal sector weight.
+    This scores a profiled linearization, without nonlinear held-out refits.
+
+    Return a dict with `damping`, ascending `candidates`, `sectors`, the
+    sector-by-candidate `scores`, `mean_scores`, `sector_event_counts`,
+    `sector_energy`, `training_scale`, and `sector_sources`. The lowest
+    candidate wins an exact tie. A positive score improves on zero structure.
+    """
+    _profile_steps(nsteps)
+    basis = regularizer(modes)
+    candidates = _candidate_grid(candidates)
+    events = list(events)
+    sectors = [_sector_id(value) for value in sectors]
+    if len(sectors) != len(events):
+        raise ValueError("provide one sector ID per event")
+    if len(set(sectors)) < 2:
+        raise ValueError("need at least two distinct directional sectors")
+    if client is None:
+        sources = [_event_identity(event, len(basis)) for event in events]
+    else:
+        from distributed import Future
+
+        if not all(isinstance(event, Future) for event in events):
+            raise TypeError("events must be Dask futures when a client is provided")
+        sources = client.gather(
+            client.map(_event_identity, events, nparameters=len(basis))
+        )
+    ordered = _order(sources, zip(sources, events, sectors, strict=True))
+    groups = {}
+    group_sources = {}
+    for source, event, sector in ordered:
+        groups.setdefault(sector, []).append(event)
+        group_sources.setdefault(sector, []).append(source)
+    if client is None:
+        summaries = [
+            _sum_batch([_null_summary(event, nsteps) for event in group])
+            for group in groups.values()
+        ]
+    else:
+        sector_futures = [
+            client.submit(_sum_batch, client.map(_null_summary, group, nsteps=nsteps))
+            for group in groups.values()
+        ]
+        summaries = client.gather(sector_futures)
+    normal, rhs, energy = map(np.stack, zip(*summaries, strict=True))
+    result = select_damping_from_sectors(
+        normal, rhs, energy, candidates=candidates, penalty_weights=basis
+    )
+    result.update(
+        sectors=tuple(groups),
+        sector_event_counts=np.array([len(group) for group in groups.values()]),
+        sector_sources=tuple(tuple(group_sources[key]) for key in groups),
+    )
+    return result
 
 
 def _advance(event, block, step):
