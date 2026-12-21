@@ -75,7 +75,167 @@ Earthscope:
         payload_structure: station_day
         data_format: miniseed
         access:  open_s3
+    AT:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    AU:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    AV:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    AZ:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    C1:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CC:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CI:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CN:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CO:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CU:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    CZ:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    G:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    GB:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    GM:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    GO:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    GS:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    GT:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    HV:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    IC:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
     II:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    IM:
         region: us-east-2
         bucket: earthscope-geophysical-data
         prefix: miniseed/
@@ -91,7 +251,135 @@ Earthscope:
         payload_structure: station_day
         data_format: miniseed
         access:  open_s3
+    JP:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    KR:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    KZ:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    LD:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    MN:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    MX:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
     N4:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NM:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NN: 
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NP:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NV:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NY:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NW:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    NZ:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    O2:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    OK:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    OO:
         region: us-east-2
         bucket: earthscope-geophysical-data
         prefix: miniseed/
@@ -107,7 +395,95 @@ Earthscope:
         payload_structure: station_day
         data_format: miniseed
         access:  open_s3
+    PR:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    PS:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    PT:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    RE:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    RV:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    SB:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
     TA:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    TO:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    TW:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    TX:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    UO:
+        region: us-east-2
+        bucket: earthscope-geophysical-data
+        prefix: miniseed/
+        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
+        payload_structure: station_day
+        data_format: miniseed
+        access:  open_s3
+    US: 
         region: us-east-2
         bucket: earthscope-geophysical-data
         prefix: miniseed/
@@ -130,26 +506,16 @@ Earthscope:
         payload_structure: station_day
         data_format: miniseed
         access:  open_s3
-
-    AZ: 
+    WY: 
         region: us-east-2
-        bucket: earthscope-mseed-res-na3mtd4fq5kz7pntcyr1uh46use2a--ol-s3
+        bucket: earthscope-geophysical-data
         prefix: miniseed/
         object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
         payload_structure: station_day
         data_format: miniseed
-        access:  earthscope-sdk
+        access:  open_s3
 
-    NN: 
-        region: us-east-2
-        bucket: earthscope-mseed-res-na3mtd4fq5kz7pntcyr1uh46use2a--ol-s3
-        prefix: miniseed/
-        object_format: "{net:2}/{year}/{jday:03d}/{sta}.{net:2}.{year}.{jday:03d}"
-        payload_structure: station_day
-        data_format: miniseed
-        access:  earthscope-sdk
-
-    US: 
+    PO: 
         region: us-east-2
         bucket: earthscope-mseed-res-na3mtd4fq5kz7pntcyr1uh46use2a--ol-s3
         prefix: miniseed/
