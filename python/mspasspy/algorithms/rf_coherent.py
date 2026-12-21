@@ -1098,8 +1098,9 @@ def select_damping_from_sectors(
     sector_rhs,
     sector_energy,
     *,
-    candidates=_DAMPING_CANDIDATES,
+    candidates=None,
     penalty_weights=None,
+    penalty_candidates=None,
 ):
     """Choose damping from independent sector-level reduced normal equations.
 
@@ -1111,28 +1112,55 @@ def select_damping_from_sectors(
     energy. Return the candidate with the highest mean held score, all fold
     scores, and the energy and training scale for each fold. Row order follows
     the inputs and any exact tie selects the smallest candidate.
+
+    Alternatively, supply ``penalty_candidates`` of shape
+    (candidates, parameters) with strictly positive absolute diagonal
+    penalties. These replace scalar candidates and penalty weights. The
+    same diagonal is used in every fold without rescaling. This mode
+    returns ``penalty``, its zero-based ``penalty_index`` and the candidates
+    in input order as ``penalty_candidates``. Ties select the first row.
     """
-    candidates = _candidate_grid(candidates)
+    if penalty_candidates is not None and (
+        candidates is not None or penalty_weights is not None
+    ):
+        raise ValueError("supply absolute penalty candidates or scalar damping options")
     normal, rhs, energy = _sector_equations(
         sector_information, sector_rhs, sector_energy
     )
     n, p, _ = normal.shape
     if np.any(np.trace(normal, axis1=1, axis2=2) <= 0):
         raise ValueError("sector has no identifiable sensitivity")
-    basis = _damping_weights(penalty_weights, p)
+    absolute = penalty_candidates is not None
+    if absolute:
+        penalties = _real_array(penalty_candidates, "penalty candidates")
+        if (
+            penalties.ndim != 2
+            or penalties.shape[1] != p
+            or not len(penalties)
+            or np.any(penalties <= 0)
+        ):
+            raise ValueError(
+                "penalty candidates must be a nonempty matrix with one positive value per parameter"
+            )
+    else:
+        candidates = _candidate_grid(
+            _DAMPING_CANDIDATES if candidates is None else candidates
+        )
+        basis = _damping_weights(penalty_weights, p)
+    count = len(penalties) if absolute else len(candidates)
     summaries = list(zip(normal, rhs, energy, strict=True))
-    scores = np.empty((n, len(candidates)))
+    scores = np.empty((n, count))
+    zero = np.zeros(p)
     scale = np.empty(n)
     for i, (held_normal, held_rhs, held_energy) in enumerate(summaries):
         train_normal, train_rhs, _ = _sum_batch(summaries[:i] + summaries[i + 1 :])
         scale[i] = np.diag(train_normal).mean()
         if not np.isfinite(scale[i]) or scale[i] <= 0:
             raise ValueError(f"training fold {i} is noninformative")
-        for j, damping in enumerate(candidates):
+        for j in range(count):
+            diagonal = penalties[j] if absolute else basis * (candidates[j] * scale[i])
             _, coefficients, _ = model_step(
-                (train_normal, train_rhs, 0.0),
-                np.zeros(len(basis)),
-                basis * (damping * scale[i]),
+                (train_normal, train_rhs, 0.0), zero, diagonal
             )
             scores[i, j] = (
                 coefficients @ (2 * held_rhs - held_normal @ coefficients) / held_energy
@@ -1140,9 +1168,16 @@ def select_damping_from_sectors(
         if not np.isfinite(scores[i]).all():
             raise ValueError(f"sector {i} has nonfinite fold scores")
     mean_scores = scores.mean(axis=0)
+    index = int(np.argmax(mean_scores))
+    winner = (
+        dict(
+            penalty=penalties[index], penalty_index=index, penalty_candidates=penalties
+        )
+        if absolute
+        else dict(damping=float(candidates[index]), candidates=candidates)
+    )
     return dict(
-        damping=float(candidates[int(np.argmax(mean_scores))]),
-        candidates=candidates,
+        **winner,
         scores=scores,
         mean_scores=mean_scores,
         sector_energy=energy,
@@ -1317,7 +1352,8 @@ def select_damping(
     sectors,
     *,
     client=None,
-    candidates=_DAMPING_CANDIDATES,
+    candidates=None,
+    penalty_candidates=None,
     nsteps=4,
 ):
     """Select structural damping by holding out entire directional sectors.
@@ -1338,10 +1374,17 @@ def select_damping(
     sector-by-candidate `scores`, `mean_scores`, `sector_event_counts`,
     `sector_energy`, `training_scale`, and `sector_sources`. The lowest
     candidate wins an exact tie. A positive score improves on zero structure.
+
+    Supply ``penalty_candidates`` instead of ``candidates`` to compare
+    absolute diagonals as in :func:`select_damping_from_sectors`. This mode
+    replaces ``damping`` and ``candidates`` in the result with ``penalty``,
+    ``penalty_index`` and ``penalty_candidates``. Training scales are
+    reported for diagnostics and do not multiply the absolute penalties.
     """
     _profile_steps(nsteps)
     basis = regularizer(modes)
-    candidates = _candidate_grid(candidates)
+    if candidates is not None and penalty_candidates is not None:
+        raise ValueError("supply absolute penalty candidates or scalar damping options")
     events = list(events)
     sectors = [_sector_id(value) for value in sectors]
     if len(sectors) != len(events):
@@ -1377,7 +1420,12 @@ def select_damping(
         summaries = client.gather(sector_futures)
     normal, rhs, energy = map(np.stack, zip(*summaries, strict=True))
     result = select_damping_from_sectors(
-        normal, rhs, energy, candidates=candidates, penalty_weights=basis
+        normal,
+        rhs,
+        energy,
+        candidates=candidates,
+        penalty_weights=basis if penalty_candidates is None else None,
+        penalty_candidates=penalty_candidates,
     )
     result.update(
         sectors=tuple(groups),

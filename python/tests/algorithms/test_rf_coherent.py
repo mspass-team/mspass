@@ -231,14 +231,21 @@ def test_prepare_bag_and_fit_dask_match_serial(dask_client, source_lags):
     prepared = prepare_bag(client, source, load_kernel=worker_kernel)
     actual, fitted, history = fit_dask(client, prepared, MODES, iterations=3)
     fitted = client.gather(fitted)
-    # Direction-level Dask scheduling is identical in both source modes.
+    sectors = [index % 4 for index in range(len(events))]
+    options = (
+        {}
+        if source_lags is not None
+        else {"penalty_candidates": [[0.2, 0.4], [0.5, 0.1]]}
+    )
+    serial = select_damping(events, MODES, sectors, nsteps=1, **options)
+    parallel = select_damping(
+        prepared, MODES, sectors, client=client, nsteps=1, **options
+    )
+    assert parallel["sector_sources"] == serial["sector_sources"]
+    key = "penalty_index" if options else "damping"
+    assert parallel[key] == serial[key]
+    np.testing.assert_allclose(parallel["scores"], serial["scores"])
     if source_lags is not None:
-        sectors = [index % 4 for index in range(len(events))]
-        serial = select_damping(events, MODES, sectors, nsteps=1)
-        parallel = select_damping(prepared, MODES, sectors, client=client, nsteps=1)
-        assert parallel["sector_sources"] == serial["sector_sources"]
-        assert parallel["damping"] == serial["damping"]
-        np.testing.assert_allclose(parallel["scores"], serial["scores"])
         with pytest.raises(ValueError, match="duplicate event"):
             fit_dask(client, [prepared[0]] * 2, MODES)
     np.testing.assert_allclose(actual, expected, atol=1e-13, rtol=1e-12)
@@ -610,15 +617,28 @@ def test_select_directional_damping_against_dense_oracle():
     result = select_damping_from_sectors(
         *equations, candidates=candidates[::-1], penalty_weights=weights
     )
+    penalties = np.array([[0.3, 2.0, 0.9], [0.7, 0.2, 1.1]])
+    absolute = select_damping_from_sectors(*equations, penalty_candidates=penalties)
     expected = []
+    expected_absolute = []
     for i, (a, y) in enumerate(zip(designs, observations)):
         train = np.vstack(designs[:i] + designs[i + 1 :])
         target = np.concatenate(observations[:i] + observations[i + 1 :])
         scale = np.sum(train**2, axis=0).mean()
-        models = [penalized_ls(train, target, d * scale * weights) for d in candidates]
-        expected.append([1 - np.sum((y - a @ h) ** 2) / (y @ y) for h in models])
+
+        def fold_scores(diagonals):
+            models = [penalized_ls(train, target, d) for d in diagonals]
+            return [1 - np.sum((y - a @ h) ** 2) / (y @ y) for h in models]
+
+        expected.append(fold_scores([d * scale * weights for d in candidates]))
+        expected_absolute.append(fold_scores(penalties))
     np.testing.assert_allclose(result["scores"], expected, atol=1e-14)
     assert result["damping"] == candidates[np.argmax(np.mean(expected, axis=0))]
+    np.testing.assert_allclose(absolute["scores"], expected_absolute, atol=1e-14)
+    assert absolute["penalty_index"] == np.argmax(np.mean(expected_absolute, axis=0))
+    np.testing.assert_array_equal(
+        absolute["penalty"], penalties[absolute["penalty_index"]]
+    )
 
 
 def test_select_damping_keeps_repeated_directions_together():
@@ -760,6 +780,13 @@ def test_invalid_directional_inputs():
         ((-H, b, c), {}, "semidefinite"),
         ((H, b, c), {"candidates": [1, 1]}, "candidate"),
         ((H, b, c), {"penalty_weights": [0, 1]}, "positive penalty"),
+        ((H, b, c), {"penalty_candidates": [1, 2]}, "one positive value"),
+        ((H, b, c), {"penalty_candidates": [[0, 2]]}, "one positive value"),
+        (
+            (H, b, c),
+            {"penalty_candidates": [[1, 2]], "candidates": [1]},
+            "absolute penalty candidates or scalar",
+        ),
     ]:
         with pytest.raises(ValueError, match=message):
             select_damping_from_sectors(*inputs, **options)

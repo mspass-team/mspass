@@ -3561,6 +3561,12 @@ of a new direction, evaluate the shared model alone on an outer fold.
 The ordinary event selector above has no separate path design.
 Use ``reduce_direction`` and ``select_damping_from_sectors`` directly
 for other path subspaces or custom linearized forward operators.
+To compare absolute diagonal penalties, pass ``penalty_candidates`` to
+``select_damping`` or ``select_damping_from_sectors``. Each candidate row
+contains one positive penalty per model coefficient in the supplied mode
+order. For example, set different strengths for different interfaces or
+parameter types. Every fold uses each row unchanged. Pass the returned
+``result["penalty"]`` to ``fit_serial`` or ``fit_dask`` for the final fit.
 
 Predicting the path contribution for a new event requires a separate
 check. First fit the receiver model on *other* sectors. For each peer
