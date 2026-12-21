@@ -308,6 +308,16 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
         mdgid, "ns_gid_residual_noise_ratio_floor", 1.0);
     ValidateNonnegative(ns_residual_noise_ratio_floor,
                         "ns_gid_residual_noise_ratio_floor", base_error);
+    const string candidate_scan_policy =
+        mdgid.is_defined("ns_gid_candidate_scan_policy")
+            ? mdgid.get_string("ns_gid_candidate_scan_policy")
+            : "first_decreasing";
+    if (candidate_scan_policy != "first_decreasing" &&
+        candidate_scan_policy != "all_significant")
+      throw MsPASSError(base_error + "invalid ns_gid_candidate_scan_policy",
+                        ErrorSeverity::Fatal);
+    ns_scan_all_significant_candidates =
+        candidate_scan_policy == "all_significant";
     ns_max_spikes = GetIntDefault(mdgid, "ns_gid_max_spikes", 0);
     if (ns_max_spikes < 0)
       throw MsPASSError(base_error + "ns_gid_max_spikes must be nonnegative",
@@ -1691,10 +1701,11 @@ void FrequencyDomainGIDDecon::process() {
             ns_candidate_post_refit_residual_l2_history.back() =
                 resid_l2_before_candidate;
             ns_candidate_state_fractional_improvement_history.back() = 0.0;
-            /* A significant best candidate that reduces the residual but
-             * fails the fractional floor is the stopping decision.  Do not
-             * discard it and let a lower-ranked candidate bypass the floor. */
-            if (ns_found_fractional_floor_rejection)
+            /* Lag-weighted residual peaks need not rank candidates by FIR
+             * residual reduction. A failed trial can certify convergence
+             * only after the eligible scan is exhausted. */
+            if (!ns_scan_all_significant_candidates &&
+                ns_found_fractional_floor_rejection)
               break;
           }
           amps[imax] = 0.0;
@@ -1957,9 +1968,7 @@ void FrequencyDomainGIDDecon::process() {
       const vector<int> candidates = OrderedNoiseSignificantGIDCandidates(
           r.u, lag_weights, active_lags, ns_peak_threshold);
       for (const int lag : candidates) {
-        /* Match the main loop: nonfinite and nondecreasing trials can be
-         * skipped, but the first decreasing sub-floor candidate is the
-         * terminal decision and cannot be bypassed by a lower-ranked lag. */
+        // Apply the same pre-commit decision on the refitted residual.
         ThreeCSpike audit_spike(r.u, lag);
         this->rescale_spike(audit_spike);
         const double trial_l2 = trial_residual_l2(
@@ -1975,18 +1984,23 @@ void FrequencyDomainGIDDecon::process() {
         }
         if (!isfinite(trial_l2) || trial_l2 >= resid_l2_final)
           continue;
-        if (isfinite(improvement) &&
-            improvement > residual_improvement_floor) {
+        const bool clears_floor = isfinite(improvement) &&
+                                  improvement > residual_improvement_floor;
+        if (clears_floor) {
           ++ns_final_scan_global_acceptable_candidate_count;
           ns_final_scan_acceptable_candidate_remaining = true;
         }
-        if (!ns_audit_has_decreasing_trial) {
+        // In all_significant mode the first admissible candidate decides
+        // whether to resume. Keep the first decreasing failure for QC if
+        // every trial fails. The best trial is recorded independently.
+        if (!ns_audit_has_decreasing_trial ||
+            (ns_scan_all_significant_candidates && clears_floor &&
+             !ns_resume_after_refit)) {
           ns_audit_has_decreasing_trial = true;
           ns_final_scan_decision_candidate_lag = lag;
           ns_final_scan_decision_trial_residual_l2 = trial_l2;
           ns_final_scan_decision_trial_fractional_improvement = improvement;
-          if (isfinite(improvement) &&
-              improvement > residual_improvement_floor) {
+          if (clears_floor) {
             ns_final_scan_decision = "resume";
             ns_resume_after_refit = true;
           } else {
@@ -2442,6 +2456,9 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
   }
   if (decon_type == NS_GID) {
     md.put("ns_gid_enabled", true);
+    md.put("ns_gid_candidate_scan_policy",
+           string(ns_scan_all_significant_candidates ? "all_significant"
+                                                     : "first_decreasing"));
     md.put("ns_gid_stop_reason", ns_stop_reason);
     md.put("ns_gid_provisional_stop_reason_before_final_refit",
            ns_provisional_stop_reason_before_final_refit);

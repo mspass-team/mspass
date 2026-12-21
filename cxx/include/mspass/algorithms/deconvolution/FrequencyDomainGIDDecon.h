@@ -321,6 +321,7 @@ private:
   double ns_fractional_improvement_final,
       ns_fractional_improvement_state_final, ns_ridge_beta;
   int ns_max_spikes, ns_refit_interval;
+  bool ns_scan_all_significant_candidates;
   /* Audit post-refit terminal scans and any continuation they unlock. */
   int ns_refit_epochs, ns_refit_resume_count;
   bool ns_use_empirical_noise_threshold, ns_converged;

@@ -804,21 +804,37 @@ candidates to bypass a sub-floor best candidate.  The legacy audit fields are
 therefore diagnostic only; a post-acceptance floor stop is recorded as
 ``gid_stop_reason="fractional_improvement_floor"`` and
 ``gid_legacy_eq15_stop_detail="post_acceptance_fractional_improvement_floor"``.
-For ``ns_gid`` the same fractional floor is evaluated before committing its
-highest-ranked noise-significant candidate; a decreasing but sub-floor trial
-is recorded as ``fractional_improvement_floor_rejected`` and terminates that
-epoch without accepting a lower-ranked candidate.
+For ``ns_gid`` the same fractional floor is evaluated before committing each
+noise-significant candidate. A decreasing but sub-floor trial is recorded as
+``fractional_improvement_floor_rejected``. The historical
+``first_decreasing`` policy terminates that epoch. Frequency-domain NS-GID
+also supports ``ns_gid_candidate_scan_policy all_significant``, which tries
+the next eligible off-support lag in the same weighted order. Peak rank
+does not generally order residual reductions from subtracting shifted FIR
+responses. The first eligible trial that clears the configured floor can
+be committed. If every eligible trial fails, the solver checks again after
+any pending support refit. The noise significance threshold, fractional
+floor, and initial residual normalization are identical under both
+policies. The selected policy is recorded in QC.
+
+.. code-block:: python
+
+   RFdecon(
+       datum,
+       alg="FrequencyDomainGID",
+       gid_parameters={"ns_gid_candidate_scan_policy": "all_significant"},
+   )
 
 After a terminal NS-GID refit, ``ns_gid_final_scan_best_trial_*`` reports the
 best trial across the complete read-only candidate audit, while
 ``ns_gid_final_scan_acceptable_candidate_remaining`` and
 ``ns_gid_final_scan_global_acceptable_candidate_count`` report whether any
-audited candidate clears the floor.  These are deliberately distinct from the
-greedy decision: ``ns_gid_final_scan_decision_candidate_*`` and
-``ns_gid_final_scan_decision`` record the first decreasing ordered candidate,
-which alone controls resume versus the fractional-floor stop.  This prevents a
-later candidate from overriding a sub-floor greedy decision while retaining
-complete diagnostic visibility.
+audited candidate clears the floor. The ``ns_gid_final_scan_decision_candidate_*``
+and ``ns_gid_final_scan_decision`` fields report the trial that controls
+whether to resume. Under ``first_decreasing``, that is the first decreasing
+trial in weighted order. Under ``all_significant``, it is the first trial
+that clears the floor. If none qualifies, the audit retains the first
+decreasing trial for inspection, separately from the best trial.
 
 For compatibility, the frequency-domain legacy Eq. (15) floor stops at
 ``improvement <= floor``; the time-domain legacy implementation retains its

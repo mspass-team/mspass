@@ -47,6 +47,7 @@ from test_TimeDomainGIDDecon import (
     _pf_with_short_decon_window,
     _long_window_gid_pf,
     _assert_shipped_default_long_window_result,
+    _shipped_default_long_window_gid_pf,
     _assert_long_window_gid_result,
     _assert_generic_residual_rms_qc,
     _assert_least_square_raw_gain_damping_invariance,
@@ -504,6 +505,34 @@ def test_FrequencyDomainGIDDecon_final_refit_audit_does_not_bypass_first_floor(
         "FrequencyDomainGIDDecon_properties",
         tmp_path,
     )
+
+
+    # Run the same adversarial fixture with the complete scan. A lower-ranked
+    # trial can justify another epoch, and the final refit must exhaust all
+    # eligible trials before reporting a fractional-floor stop.
+    path = tmp_path / "FrequencyDomainGIDDecon.pf"
+    path.write_text(
+        path.read_text().replace(
+            "ns_gid_candidate_scan_policy first_decreasing",
+            "ns_gid_candidate_scan_policy all_significant",
+        )
+    )
+    engine = FrequencyDomainGIDDecon(pfread(str(path)))
+    rf = FrequencyDomainGIDRFDecon(
+        _make_long_window_gid_data(),
+        engine,
+        signal_window=TimeWindow(-10.0, 160.0),
+        noise_window=TimeWindow(-200.0, -10.0),
+    )
+    qc = rf["FrequencyDomainGIDDecon_properties"]
+    assert qc["ns_gid_refit_resume_count"] > 0
+    assert qc["ns_gid_final_refit_applied"]
+    assert qc["ns_gid_final_scan_significant_candidate_count"] > 0
+    assert qc["ns_gid_stop_reason"] == "fractional_improvement_floor"
+    assert qc["ns_gid_final_scan_decision"] == "fractional_improvement_floor"
+    assert not qc["ns_gid_final_scan_acceptable_candidate_remaining"]
+    assert qc["ns_gid_final_scan_global_acceptable_candidate_count"] == 0
+    assert qc["ns_gid_final_scan_best_trial_fractional_improvement"] <= 0.003
 
 
 def test_FrequencyDomainGIDDecon_final_refit_reopens_candidate_significance(
@@ -2452,3 +2481,83 @@ def test_FrequencyDomainGIDDecon_nonfinite_noise_inputs_are_rejected(tmp_path):
         "frequency_domain_gid_deconvolution",
         tmp_path,
     )
+
+
+def test_FrequencyDomainNSGID_scan_all_significant_weak_conversions(tmp_path):
+    """A sub-floor high-ranked candidate can hide later admissible lags."""
+    from scipy.signal import butter, sosfiltfilt
+    from mspasspy.algorithms.RFdeconProcessor import RFdecon, RFdeconProcessor
+    from mspasspy.ccore.seismic import TimeReferenceType
+
+    pf_name = "FrequencyDomainGIDDecon.pf"
+    _shipped_default_long_window_gid_pf(tmp_path, pf_name)
+    baseline = tmp_path / pf_name
+    text = baseline.read_text().replace(
+        "wavelet_window_end 20.0", "wavelet_window_end 40.0"
+    )
+    assert "residual_fractional_improvement_floor 0.0001" in text
+    baseline.write_text(text)
+
+    dt = 0.05
+    t0 = -200.0
+    t = t0 + dt * np.arange(7201)
+    arg = (np.pi * 0.35 * t) ** 2
+    source = (1 - 2 * arg) * np.exp(-arg)
+    source *= np.cos(np.pi * np.clip(t / 20, -0.5, 0.5)) ** 4
+    source = sosfiltfilt(butter(4, 0.04, fs=20, btype="highpass", output="sos"), source)
+    colored_noise = sosfiltfilt(
+        butter(4, (0.06, 1.0), fs=20, btype="bandpass", output="sos"),
+        np.random.default_rng(11).standard_normal((3, t.size)),
+    )
+    colored_noise *= 0.00015 / colored_noise.std()
+
+    def solve(mode, amplitude):
+        d = Seismogram(t.size)
+        d.dt, d.t0, d.tref = dt, t0, TimeReferenceType.Relative
+        d.set_live()
+        samples = np.asarray(d.data)
+        samples[:] = colored_noise
+        samples[2] += source
+        samples[1] += amplitude * (np.roll(source, 880) - np.roll(source, 1426))
+        engine = RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            pf=str(baseline),
+            deconvolution_type="ns_gid",
+            gid_parameters={"ns_gid_candidate_scan_policy": mode},
+        )
+        rf = RFdecon(d, engine=engine)
+        assert rf.live
+        times = rf.t0 + dt * np.arange(rf.npts)
+        values = np.asarray(rf.data)
+        direct_p = np.max(np.abs(values[2, np.abs(times) <= 0.25]))
+        assert direct_p > 0
+        conversions = np.array(
+            [values[1, np.abs(times - lag).argmin()] for lag in (44, 71.3)]
+        )
+        return conversions / direct_p, rf["RFdecon_properties"]
+
+    old, _ = solve("first_decreasing", 0.012)
+    weak, qc = solve("all_significant", 0.012)
+    null, _ = solve("all_significant", 0)
+    assert np.max(np.abs(old)) < 1e-3
+    assert np.max(np.abs(null)) < 1e-3
+    assert weak[0] > 0.005 and weak[1] < -0.005
+    assert qc["ns_gid_candidate_scan_policy"] == "all_significant"
+    trials = []
+    for key in qc.keys():
+        if key.startswith("ns_gid_iteration_") and key.endswith("_accepted"):
+            trials.append(int(key.split("_")[3]))
+    saw_subfloor = False
+    continued = False
+    for i in sorted(trials):
+        prefix = f"ns_gid_iteration_{i}_"
+        decision = qc[prefix + "stop_condition"]
+        if decision == "fractional_improvement_floor_rejected":
+            assert not qc[prefix + "accepted"]
+            assert 0.0 < qc[prefix + "candidate_fractional_improvement"] <= 0.0001
+            saw_subfloor = True
+        if qc[prefix + "accepted"]:
+            assert qc[prefix + "significance"] >= 1.0
+            assert qc[prefix + "candidate_fractional_improvement"] > 0.0001
+            continued |= saw_subfloor
+    assert continued

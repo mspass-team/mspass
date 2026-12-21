@@ -156,6 +156,7 @@ deconvolution_operator_type &Arr{
         maximum_iterations 100
         residual_ratio_floor 0.01
         residual_fractional_improvement_floor 0.0001
+        ns_gid_candidate_scan_policy first_decreasing
         # Normally multiplies robust scalar-component MAD sigma RMS; zero or
         # roundoff MAD falls back to ordinary scalar-component RMS.  The
         # empirical vector-amplitude quantile remains a separate max guard.
