@@ -800,6 +800,10 @@ def fit_serial(events, modes, joint=True, iterations=5, damping=0.01, *, penalty
     )
 
 
+def _sum_batch(summaries):
+    return _reduce(summaries, _add)
+
+
 def _advance(event, block, step):
     return update(event, block[1], step)
 
@@ -821,20 +825,23 @@ def fit_dask(
     events = list(events)
     if not all(isinstance(e, Future) for e in events):
         raise TypeError("events must be Dask futures from prepare_bag")
-    ids = client.gather([client.submit(_event_identity, e, len(basis)) for e in events])
+    ids = client.gather(client.map(_event_identity, events, nparameters=len(basis)))
     events = _order(ids, events)
 
     def start(current, h, use_nuisance):
-        return [client.submit(eliminate, e, h, use_nuisance) for e in current]
+        return client.map(eliminate, current, h=h, joint=use_nuisance)
 
     def summarize(blocks):
-        leaves = [client.submit(itemgetter(0), block) for block in blocks]
-        return _reduce(leaves, lambda a, b: client.submit(_add, a, b)).result()
+        # Transfer only the summaries, never a station backsolve. A power
+        # of two preserves the serial pairwise summation order.
+        leaves = client.map(itemgetter(0), blocks)
+        while len(leaves) > 1:
+            groups = [leaves[i : i + 8] for i in range(0, len(leaves), 8)]
+            leaves = client.map(_sum_batch, groups)
+        return leaves[0].result()
 
     def advance(current, blocks, step):
-        return [
-            client.submit(_advance, e, block, step) for e, block in zip(current, blocks)
-        ]
+        return client.map(_advance, current, blocks, step=step)
 
     fitted = _iterate(
         events, basis, damping, iterations, joint, penalty, start, summarize, advance
@@ -870,7 +877,7 @@ def prepare_bag(client, bag, *, load_kernel=None):
             raise TypeError("load_kernel must be callable")
         bag = bag.map(_load_event, load_kernel)
     partitions = client.compute(bag.to_delayed())
-    lengths = client.gather([client.submit(len, part) for part in partitions])
+    lengths = client.gather(client.map(len, partitions))
     return [
         client.submit(itemgetter(index), part)
         for part, count in zip(partitions, lengths)

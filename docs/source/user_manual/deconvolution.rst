@@ -3376,7 +3376,12 @@ Input conventions
   the converted phases used in the fit. When a compatible independent
   reference spectrum is available, specify it through ``background``.
 
-The example assumes a connected ``db``, a running distributed ``client``,
+Use the Dask client returned by ``mspass_client.get_scheduler()`` so the
+MsPASS MongoDB worker plugin can open a connection on each worker. A
+standalone Dask client needs ``MongoDBWorker(mspass_client)`` registered
+before reading database ensembles.
+
+The example assumes a connected ``db``, that distributed ``client``,
 and a shared directory containing one NumPy archive per source. Each
 archive includes a common array of parameter labels ``modes``, with rows
 (interface, east cosine order, north cosine order). The noise rows follow
@@ -3390,6 +3395,8 @@ regularizer for a different parameterization.
    from mspasspy.io.distributed import read_distributed_data
 
    def prepare_event(ensemble):
+       if ensemble.dead() or not len(ensemble.member):
+           raise ValueError("empty or unreadable event")
        source = ensemble.member[0]["source_id"]
        ensemble["source_id"] = source
        with np.load(f"/shared/elastic/{source}.npz") as a:

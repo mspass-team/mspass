@@ -182,7 +182,8 @@ def prepare_in_worker(args, driver_pid):
 def test_prepare_bag_and_fit_dask_match_serial():
     bag = pytest.importorskip("dask.bag")
     distributed = pytest.importorskip("distributed")
-    inputs = [synthetic("event-b"), synthetic("event-a")]
+    # Exercise a partial reduction batch and more than one tree level.
+    inputs = [synthetic(f"event-{i}") for i in reversed(range(11))]
     kernels = {args[0]["source_id"]: args for args in inputs}
     events = [prepare(*args, nfft=192) for args in inputs]
     expected, oracle_events, expected_history = fit_serial(events, MODES, iterations=3)
@@ -200,13 +201,14 @@ def test_prepare_bag_and_fit_dask_match_serial():
         ) as cluster,
         distributed.Client(cluster, timeout=20) as client,
     ):
-        # Two events in one partition, an empty one, and native ensembles as
+        # Multiple events per partition, an empty one, and native ensembles as
         # would be produced by a MsPASS read-distributed query.
         import dask
 
         source = bag.from_delayed(
             [
-                dask.delayed(list)([args[0] for args in inputs]),
+                dask.delayed(list)([args[0] for args in inputs[:5]]),
+                dask.delayed(list)([args[0] for args in inputs[5:]]),
                 dask.delayed(list)([]),
             ]
         )
