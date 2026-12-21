@@ -369,6 +369,39 @@ default.  No-argument GID construction uses the matching long-window/Ricker
 profile and records ``gid_workflow=experimental_sensitivity``.  GID products
 remain useful sensitivity comparisons; they are not the primary MTZ default.
 
+Two opt-in presets for ``FrequencyDomainGID`` use measured settings for
+USArray mantle transition zone imaging. Supply response-corrected 20 Hz
+three-component data with P-relative time and valid samples over the analysis
+and noise intervals. Both presets use an analysis window of −10 to +190 s,
+a noise window of −200 to −10 s and a 0.125 Hz Ricker output wavelet.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Preset
+     - Source window
+     - Solver settings
+   * - ``mtz_ns_gid_80s``
+     - −5 to +80 s
+     - First-decreasing candidate policy, 0.995 empirical peak quantile,
+       fractional improvement floor 1e-4 and 800 iterations maximum
+   * - ``mtz_group_sparse_65s``
+     - −5 to +65 s
+     - Penalized output, automatic lambda with scale 1, tolerance 1e-4
+       and 800 iterations maximum
+
+For example::
+
+   ns = RFdecon(data, alg="FrequencyDomainGID", preset="mtz_ns_gid_80s")
+   gs = RFdecon(data, alg="FrequencyDomainGID", preset="mtz_group_sparse_65s")
+
+The shipped configurations have fixed solver modes. Other GID keyword
+overrides can be used for sensitivity checks. QC records the starting preset
+name and the resulting settings. The 80 s NS-GID window improved d410
+contrast on the matched array and gave lower d660 contrast than the historical
+window. The 65 s group-sparse window improved weak signed pulse recovery on
+the held-out events. Use the presets as starting points for comparable data.
+
 All image comparisons should hold the output Ricker wavelet fixed.  The
 negative side lobes of a symmetric Ricker wavelet are part of the point-spread
 function for plane-wave and likely Kirchhoff-style migration; they should not

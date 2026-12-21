@@ -517,6 +517,79 @@ def test_RFdeconProcessor_internal_presets_do_not_require_pfpath_or_repo_cwd(
     assert gid.md["gid_workflow"] == "experimental_sensitivity"
 
 
+@pytest.mark.parametrize(
+    ("preset", "mode", "source_end", "wavelet_samples"),
+    [
+        ("mtz_ns_gid_80s", "ns_gid", 80, 1701),
+        ("mtz_group_sparse_65s", "group_sparse", 65, 1401),
+    ],
+)
+def test_frequency_domain_mtz_presets_on_native_data(
+    preset, mode, source_end, wavelet_samples, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PFPATH", raising=False)
+    monkeypatch.delenv("MSPASS_HOME", raising=False)
+
+    processor = RFdeconProcessor(alg="FrequencyDomainGID", preset=preset)
+    assert processor.is_3c_engine
+    assert processor.md["rf_preset"] == preset
+    assert processor.md["deconvolution_type"] == mode
+    assert processor.md["shaping_wavelet_frequency"] == pytest.approx(0.125)
+    assert (processor.dwin.start, processor.dwin.end) == (-10, 190)
+    assert (processor.waveletwin.start, processor.waveletwin.end) == (-5, source_end)
+    assert (processor.md["noise_window_start"], processor.md["noise_window_end"]) == (
+        -200,
+        -10,
+    )
+
+    datum = Seismogram(8201)
+    datum.set_t0(-200.0)
+    datum.set_dt(0.05)
+    datum.tref = TimeReferenceType.Relative
+    datum.set_live()
+    clock = datum.t0 + datum.dt * np.arange(datum.npts)
+    values = np.asarray(datum.data)
+    values[:] = np.random.default_rng(104).normal(0.0, 0.002, values.shape)
+    values[2] += np.exp(-0.5 * clock**2)
+    values[1] += 0.15 * np.exp(-0.5 * (clock - 43.0) ** 2)
+
+    direct = RFdecon(Seismogram(datum), alg="FrequencyDomainGID", preset=preset)
+    restored = RFdecon(Seismogram(datum), engine=pickle.loads(pickle.dumps(processor)))
+    assert direct.live and restored.live
+    assert direct.npts == 4001
+    np.testing.assert_array_equal(direct.data, restored.data)
+    qc = direct["RFdecon_properties"]
+    assert qc["rf_preset"] == preset
+    assert qc["gid_wavelet_samples"] == wavelet_samples
+    if mode == "ns_gid":
+        assert qc["ns_gid_candidate_scan_policy"] == "first_decreasing"
+        assert qc["residual_fractional_improvement_floor"] == pytest.approx(1.0e-4)
+        assert qc["maximum_iterations"] == 800
+    else:
+        assert qc["group_sparse_output_mode"] == "penalized"
+        assert qc["group_sparse_lambda_scale"] == 1.0
+        assert qc["group_sparse_tolerance"] == pytest.approx(1.0e-4)
+        assert qc["group_sparse_max_iterations"] == 800
+
+
+def test_frequency_domain_mtz_presets_reject_incompatible_arguments():
+    with pytest.raises(ValueError, match="requires alg="):
+        RFdeconProcessor(alg="TimeDomainGID", preset="mtz_ns_gid_80s")
+    with pytest.raises(ValueError, match="requires 'group_sparse' mode"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            preset="mtz_group_sparse_65s",
+            gid_parameters={"deconvolution_type": "ns_gid"},
+        )
+    with pytest.raises(ValueError, match="specify either pf"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            preset="mtz_ns_gid_80s",
+            pf="FrequencyDomainGIDDecon.pf",
+        )
+
+
 def test_RFdeconProcessor_scalar_timeseries_wavelet_preserves_independent_origin():
     with _test_pfpath():
         processor = RFdeconProcessor(alg="WaterLevel")

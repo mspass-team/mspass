@@ -60,6 +60,12 @@ RFDECON_PRESET_FILES = {
 }
 
 
+_FREQUENCY_DOMAIN_GID_PRESETS = {
+    "mtz_ns_gid_80s": ("RFdeconGIDMTZNS80.pf", "ns_gid"),
+    "mtz_group_sparse_65s": ("RFdeconGIDMTZGS65.pf", "group_sparse"),
+}
+
+
 def _resolve_scalar_preset(preset):
     try:
         return RFDECON_PRESET_FILES[preset]
@@ -691,7 +697,23 @@ class RFdeconProcessor:
     ):
         self.algorithm = alg
         self.__is_3c_engine = False
-        if pf is None:
+        if pf is None and preset in _FREQUENCY_DOMAIN_GID_PRESETS:
+            if alg != "FrequencyDomainGID":
+                raise ValueError(
+                    f"RF preset {preset!r} requires alg='FrequencyDomainGID'"
+                )
+            pf_name, preset_mode = _FREQUENCY_DOMAIN_GID_PRESETS[preset]
+            requested = _normalize_gid_option_aliases(
+                deconvolution_type=deconvolution_type,
+                gid_mode=gid_mode,
+                lag_weight_penalty_function=lag_weight_penalty_function,
+                gid_penalty_function=gid_penalty_function,
+                gid_parameters=gid_parameters,
+            )
+            if requested.get("deconvolution_type", preset_mode) != preset_mode:
+                raise ValueError(f"RF preset {preset!r} requires {preset_mode!r} mode")
+            pf = _packaged_rf_preset_path(pf_name)
+        elif pf is None:
             if alg not in (
                 "GeneralizedIterative",
                 "TimeDomainGID",
@@ -1626,11 +1648,11 @@ def RFdecon(
         explicitly labelled MTZ sensitivity PF.  Ignored if engine is used.
     :type pf:  string defining an absolute path for the file name, a path
         relative to a directory defined by PFPATH, or ``None``.
-    :param preset: Named scalar objective preset used only when ``pf`` is
-        omitted.  Choices are ``mtz_plane_wave_lowfreq`` (default),
-        ``mtz_plane_wave_highres``, ``crustal_plane_wave``, and
-        ``raw_decon_diagnostic``.  GID non-default profiles require an
-        explicit parameter file.
+    :param preset: Named preset used when ``pf`` is omitted. Scalar choices
+        are ``mtz_plane_wave_lowfreq`` (default), ``mtz_plane_wave_highres``,
+        ``crustal_plane_wave``, and ``raw_decon_diagnostic``.
+        Use ``mtz_ns_gid_80s`` or ``mtz_group_sparse_65s`` with
+        ``alg="FrequencyDomainGID"`` to select a solver-specific MTZ profile.
     :param deconvolution_type: optional GID inverse or solver mode override
         used only when ``alg`` selects ``GeneralizedIterative``,
         ``TimeDomainGID``, or ``FrequencyDomainGID``.  Common values are ``ns_gid``,
