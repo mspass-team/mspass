@@ -24,6 +24,7 @@ from mspasspy.algorithms.rf_coherent import (
     predict_path,
     profiled_cost,
     receiver_functions,
+    rf_spectrum,
     reduce_direction,
     regularizer,
     select_damping,
@@ -93,6 +94,50 @@ def assert_schur(design, target, reduced, **tolerance):
     )
     actual = np.block([[normal, rhs[:, None]], [rhs[None, :], np.array([[energy]])]])
     np.testing.assert_allclose(actual, projected.T @ projected, **tolerance)
+
+
+def test_receiver_function_output_shaping_preserves_fitted_band_and_state():
+    event = prepare(*synthetic(), nfft=192)
+    expected = rf_spectrum(event)
+    inband = rf_spectrum(event, shaping="unshaped")
+    neutral = prepare(*synthetic(), nfft=192, peak=None)
+    assert neutral.decon is neutral.kernel.reference_inverse
+    np.testing.assert_array_equal(rf_spectrum(neutral), inband)
+    assert receiver_functions(neutral).member[0]["rf_output_shaping"] == "unshaped"
+    shift = min(int(round(40 / event.dt)), event.nfft // 2)
+    freq = np.fft.rfftfreq(event.nfft, event.dt)[event.bins]
+    outside = np.ones(event.nfft // 2 + 1, dtype=bool)
+    outside[event.bins] = False
+    for kind, f, weight in (
+        ("unshaped", None, 1.0),
+        ("ricker", 0.028, (freq / 0.028) ** 2 * np.exp(1 - (freq / 0.028) ** 2)),
+        ("gaussian", 0.04, np.exp(-((freq / 0.04) ** 2))),
+    ):
+        result = receiver_functions(event, shaping=kind, frequency=f)
+        assert result.member[0]["rf_output_shaping"] == kind
+        if f is not None:
+            assert result.member[0]["rf_output_frequency_hz"] == f
+        wave = np.stack([np.asarray(trace.data) for trace in result.member])
+        spec = np.fft.rfft(np.roll(wave, -shift, axis=-1))
+        np.testing.assert_allclose(
+            spec[:, event.bins], inband[:, 1] * weight, atol=1e-14
+        )
+        np.testing.assert_allclose(spec[:, outside], 0.0, atol=1e-14)
+        if kind == "ricker":
+            np.testing.assert_array_equal(
+                wave, [np.asarray(tr.data) for tr in receiver_functions(event).member]
+            )
+    np.testing.assert_array_equal(rf_spectrum(event), expected)
+    np.testing.assert_array_equal(
+        rf_spectrum(station_subset(event, [2, 0]), shaping="unshaped"), inband[[2, 0]]
+    )
+    for options in (
+        {"shaping": "boxcar"},
+        {"shaping": "gaussian"},
+        {"frequency": 0.04},
+    ):
+        with pytest.raises(ValueError, match="output"):
+            receiver_functions(event, **options)
 
 
 def test_schur_and_backsolve_against_explicit_augmented_least_squares():
@@ -548,6 +593,7 @@ def test_with_reference_preserves_observation_metric_and_resets_nuisance():
     updated = with_reference(event, new)
     for name in ("observed", "weight", "metadata", "decon"):
         assert getattr(updated, name) is getattr(event, name)
+    assert updated.kernel.reference_inverse is old.reference_inverse
     assert updated.early is new.early and updated.late is new.late
     assert updated.kernel.source_operator is new.source_operator
     np.testing.assert_array_equal(updated.delays, 0.0)

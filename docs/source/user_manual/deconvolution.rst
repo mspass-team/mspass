@@ -3477,6 +3477,28 @@ basis. Persist or write the resulting SV ``TimeSeriesEnsemble`` objects
 on workers. Use ``fit_serial`` on a small subset to check event ordering,
 clock conventions and polarity.
 
+The fit uses the ``prepare_kernel`` band and Ricker peak to weight the
+residual. Set ``peak=None`` in ``prepare_kernel`` or ``prepare`` to fit
+with the band and stabilized inverse alone. To compare output wavelets for
+the same fit, export RFs from
+the same fitted events with different output options.
+
+.. code-block:: python
+
+   unshaped = [client.submit(rf.receiver_functions, e, shaping="unshaped")
+               for e in fitted]
+   shaped = [client.submit(rf.receiver_functions, e,
+                           shaping="ricker", frequency=0.045)
+             for e in fitted]
+
+Use ``shaping="gaussian"`` to set its 1/e spectral frequency in Hz.
+The default RF retains the fitting choice. Each output trace records
+its wavelet and, when used, its frequency in Hz. All export modes retain
+the selected band and fitted source and path values. Unshaped output
+still uses the original stabilized reference inverse. It cannot restore
+frequencies outside the fitted band or compensate for poorly resolved
+source energy.
+
 Finite source duration and directional coverage
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

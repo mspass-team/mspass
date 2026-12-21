@@ -66,6 +66,8 @@ class PreparedKernel:
     arrivals: np.ndarray
     source_lags: np.ndarray | None = None
     source_operator: _SourceOperator | None = None
+    reference_inverse: np.ndarray | None = None
+    fit_peak: float | None = None
 
     @property
     def omega(self):
@@ -252,12 +254,15 @@ def prepare_kernel(
     `record_ids` gives their station order, `p` is the event plane slowness
     (east, north) in s/km, and `arrivals` gives station direct-P times in seconds
     on the supplied clock. `vs` is surface shear velocity in km/s.
-    `band` and the Ricker shaping `peak` are in Hz. Optionally provide
+    `band` and the Ricker shaping `peak` are in Hz. This peak weights the
+    inversion metric and defines the default RF output. Set `peak=None`
+    for the stabilized reference inverse without a shaping wavelet.
+    Optionally provide
     `source_lags` as strictly increasing integer sample offsets including
     zero to fit a real finite-duration incident correction before tapering.
     """
     dt = _positive(dt, "dt")
-    peak = _positive(peak, "shaping peak")
+    peak = None if peak is None else _positive(peak, "shaping peak")
     if (
         not isinstance(t0, Real)
         or isinstance(t0, (bool, np.bool_))
@@ -312,8 +317,11 @@ def prepare_kernel(
     floor = 0.05 * np.median(power.max(axis=-1))
     if not floor > 0:
         raise ValueError("empty reference incident band")
-    shape = (freq / peak) ** 2 * np.exp(1 - (freq / peak) ** 2)
-    decon = direct.conj() / (power + floor) * shape
+    reference_inverse = direct.conj() / (power + floor)
+    decon = reference_inverse
+    if peak is not None:
+        shape = (freq / peak) ** 2 * np.exp(1 - (freq / peak) ** 2)
+        decon = reference_inverse * shape
     nparameters = len(derivatives)
     shape = (len(ids), 3, len(bins), 1 + nparameters)
     early = np.empty(shape, dtype=complex)
@@ -350,6 +358,8 @@ def prepare_kernel(
         taper,
         phase,
         arrivals.copy(),
+        reference_inverse=reference_inverse,
+        fit_peak=peak,
     )
     if source_lags is not None:
         lags, operator = _source_bank(kernel, reference, early_gate, source_lags)
@@ -466,7 +476,11 @@ def prepare(
     t0=0.0,
     source_lags=None,
 ):
-    """Prepare both the elastic kernel and its observation for one event."""
+    """Prepare both the elastic kernel and its observation for one event.
+
+    Set `peak=None` for a fit without Ricker shaping. The frequency
+    band and stabilized reference inverse still define its RF metric.
+    """
     return observe(
         prepare_kernel(
             reference,
@@ -643,30 +657,72 @@ def update(e, back, step):
     return replace(e, delays=delays, transfer=e.transfer + re + 1j * im)
 
 
-def rf_spectrum(e):
+def rf_spectrum(e, *, shaping=None, frequency=None):
+    """Return RF spectra on the original fitted frequency bins."""
+    if shaping is None or shaping == "unshaped":
+        if frequency is not None:
+            raise ValueError("output frequency requires Ricker or Gaussian shaping")
+    elif shaping not in ("ricker", "gaussian"):
+        raise ValueError("output shaping must be unshaped, ricker, gaussian or None")
+    else:
+        frequency = _positive(frequency, "output shaping frequency")
+    inverse = e.decon
+    if shaping is not None:
+        inverse = e.kernel.reference_inverse
+        if inverse is None:
+            raise ValueError(
+                "output shaping needs an unshaped reference from prepare_kernel"
+            )
+        if frequency is not None:
+            freq = np.fft.rfftfreq(e.nfft, e.dt)[e.bins]
+            # Both filters are already below floating-point range at f/f0=32.
+            ratio = freq / np.maximum(frequency, freq / 32.0)
+            square = ratio**2
+            window = (
+                square * np.exp(1.0 - square)
+                if shaping == "ricker"
+                else np.exp(-square)
+            )
+            inverse = inverse * window
     p = phases(e)
     F = e.transfer * p[:, 0:1, :]
-    return e.observed * e.decon * F.conj() / (abs(F) ** 2 + 0.02)
+    return e.observed * inverse * F.conj() / (abs(F) ** 2 + 0.02)
 
 
-def receiver_functions(event):
+def receiver_functions(event, *, shaping=None, frequency=None):
     """Return deconvolved native SV receiver functions on a P-relative clock.
 
     Output includes station identity and the estimated path delays. If FIR
     source correction is fitted, its sample offsets and taps are stored on the
     ensemble. SV polarity follows the rotation used for both observed and forward fields.
     The periodic FFT output is unwrapped to retain up to 40 s of negative
-    lag, while keeping P at zero. Shaping and reference normalization are
-    applied prior to converting back to time.
+    lag, while keeping P at zero. The default output uses the fit's
+    shaping choice. Supply ``shaping="unshaped"`` to output just the
+    stabilized deconvolution, or choose ``"ricker"`` with its spectral
+    peak in Hz or ``"gaussian"`` with its spectral 1/e frequency in Hz.
+    These choices reuse the fitted source and delays and apply only within
+    the retained frequency bins. Set the inversion band and peak when
+    preparing the kernel.
     """
+    rf = rf_spectrum(event, shaping=shaping, frequency=frequency)
     out = TimeSeriesEnsemble()
     out["source_id"] = event.source_id
+    output_metadata = {}
+    if shaping is None and event.kernel.reference_inverse is not None:
+        frequency = event.kernel.fit_peak
+        shaping = "unshaped" if frequency is None else "ricker"
+    if shaping is not None:
+        output_metadata["rf_output_shaping"] = shaping
+        if frequency is not None:
+            output_metadata["rf_output_frequency_hz"] = float(frequency)
+    for key, value in output_metadata.items():
+        out[key] = value
     if event.source_taps is not None:
         out["source_lags"] = event.kernel.source_lags.tolist()
         out["source_taps"] = event.source_taps.tolist()
     shift = min(int(round(40 / event.dt)), event.nfft // 2)
     spectrum = np.zeros((len(event.ids), event.nfft // 2 + 1), dtype=complex)
-    spectrum[:, event.bins] = rf_spectrum(event)[:, 1]
+    spectrum[:, event.bins] = rf[:, 1]
     samples = np.roll(np.fft.irfft(spectrum, n=event.nfft), shift, axis=-1)
     for waveform, metadata, delay in zip(samples, event.metadata, event.delays):
         trace = TimeSeries(event.nfft)
@@ -674,6 +730,8 @@ def receiver_functions(event):
         trace.t0 = -shift * event.dt
         trace.dt = event.dt
         for key, value in metadata.items():
+            trace[key] = value
+        for key, value in output_metadata.items():
             trace[key] = value
         trace["direct_shift_s"] = float(delay[0])
         trace["coda_shift_s"] = float(delay[1])
@@ -795,6 +853,11 @@ def station_subset(event, index):
         early=kernel.early[selected],
         late=kernel.late[selected],
         decon=kernel.decon[selected],
+        reference_inverse=(
+            None
+            if kernel.reference_inverse is None
+            else kernel.reference_inverse[selected]
+        ),
         arrivals=kernel.arrivals[selected],
         phase=kernel.phase[selected],
         source_operator=(
@@ -842,7 +905,12 @@ def with_reference(event, kernel):
         raise ValueError("reference must preserve the incident source model")
     return replace(
         event,
-        kernel=replace(kernel, decon=previous.decon),
+        kernel=replace(
+            kernel,
+            decon=previous.decon,
+            reference_inverse=previous.reference_inverse,
+            fit_peak=previous.fit_peak,
+        ),
         delays=np.zeros_like(event.delays),
         transfer=np.ones_like(event.transfer),
         source_taps=(
