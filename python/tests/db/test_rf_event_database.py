@@ -123,10 +123,21 @@ def test_rf_event_gridfs_round_trip(event_files, method):
             db.wf_Seismogram.find({"data_tag": "fst"}), collection="wf_Seismogram"
         )
         with pytest.raises(ValueError, match="mixed|event"):
-            RFdecon_event(mixed, min_p_snr=3.0, method=method, arrival_key="Ptime")
+            RFdecon_event(
+                mixed,
+                preprocessing="legacy",
+                min_p_snr=3.0,
+                method=method,
+                arrival_key="Ptime",
+            )
 
     result = RFdecon_event(
-        ensemble, method=method, arrival_key="Ptime", min_stations=2, **options
+        ensemble,
+        preprocessing="legacy",
+        method=method,
+        arrival_key="Ptime",
+        min_stations=2,
+        **options,
     )
     assert result["status"] == "ok"
     assert result["indices"].tolist() == [0, 1]
@@ -198,6 +209,7 @@ def test_gridfs_estimated_duration_selects_native_wavelet_window(mongo_database)
     assert duration["indices"].tolist() == [0, 2, 3]
     result = RFdecon_event(
         event,
+        preprocessing="legacy",
         method="group_sparse",
         wavelet_window=duration["window"],
         gid_options={"gid_parameters": {"wavelet_window_end": duration["window"][1]}},

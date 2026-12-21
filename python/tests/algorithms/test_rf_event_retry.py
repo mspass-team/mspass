@@ -48,10 +48,11 @@ def test_retry_uses_effective_pf_and_returns_native_final_qc(
     before = _snapshot(stations)
     kwargs = dict(engine=engine, method=method, min_p_snr=0)
     actual = rf_event.RFdecon_event(
-        stations, retry_max_iterations=np.int64(4), **kwargs
+        stations, preprocessing="legacy", retry_max_iterations=np.int64(4), **kwargs
     )
     reference = rf_event.RFdecon_event(
         stations,
+        preprocessing="legacy",
         min_p_snr=0,
         method=method,
         gid_options={"gid_parameters": {**options, key: 4}},
@@ -101,6 +102,7 @@ def test_retry_cap_validation(stations):
         with pytest.raises(ValueError, match="retry_max_iterations"):
             rf_event.RFdecon_event(
                 stations,
+                preprocessing="legacy",
                 min_p_snr=0,
                 retry_max_iterations=cap,
                 gid_options={"gid_parameters": {"maximum_iterations": 1}},
@@ -110,11 +112,16 @@ def test_retry_cap_validation(stations):
 def test_retry_rejects_array_and_time_domain_methods(stations):
     with pytest.raises(ValueError, match="native GID"):
         rf_event.RFdecon_event(
-            stations, min_p_snr=0, method="array", retry_max_iterations=300
+            stations,
+            preprocessing="legacy",
+            min_p_snr=0,
+            method="array",
+            retry_max_iterations=300,
         )
     with pytest.raises(ValueError, match="FrequencyDomainGID"):
         rf_event.RFdecon_event(
             stations,
+            preprocessing="legacy",
             min_p_snr=0,
             engine=rf_event.RFdeconProcessor(alg="TimeDomainGID", gid_mode="ns_gid"),
             retry_max_iterations=300,
@@ -158,6 +165,7 @@ def test_retry_zero_first_output_and_final_failure_are_reported(monkeypatch, sta
     before = _snapshot(stations)
     actual = rf_event.RFdecon_event(
         stations,
+        preprocessing="legacy",
         min_p_snr=0,
         retry_max_iterations=2,
         gid_options={"gid_parameters": {"maximum_iterations": 1}},
@@ -209,6 +217,7 @@ def test_external_wavelets_and_station_selection_are_reused(monkeypatch, station
     monkeypatch.setattr(rf_event, "_event_folds", lambda *args: [0, 1, 2])
     result = rf_event.RFdecon_event(
         stations,
+        preprocessing="legacy",
         min_p_snr=0,
         source="robust",
         gid_options={"gid_parameters": {"maximum_iterations": 1}},
@@ -245,6 +254,7 @@ def test_nonfinite_dead_and_solver_errors_never_retry(monkeypatch, stations):
     monkeypatch.setattr(rf_event, "RFdecon", solve)
     result = rf_event.RFdecon_event(
         stations,
+        preprocessing="legacy",
         min_p_snr=0,
         gid_options={"gid_parameters": {"maximum_iterations": 1}},
         retry_max_iterations=2,
@@ -261,7 +271,11 @@ def test_nonfinite_dead_and_solver_errors_never_retry(monkeypatch, stations):
 
 def test_retry_indices_on_insufficient_stations(stations):
     result = rf_event.RFdecon_event(
-        stations, min_p_snr=0, min_stations=4, retry_max_iterations=400
+        stations,
+        preprocessing="legacy",
+        min_p_snr=0,
+        min_stations=4,
+        retry_max_iterations=400,
     )
     assert result["status"] == "insufficient_stations"
     assert result["diagnostics"]["retried_indices"].size == 0

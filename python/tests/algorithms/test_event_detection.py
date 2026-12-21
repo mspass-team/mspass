@@ -46,7 +46,9 @@ def config(**kwargs):
 
 def test_preparation_reports_review_and_reject_without_mutating_inputs(event):
     before = [np.asarray(m.data).copy() for m in event.member]
-    result = prepare_rf_event(event, p_detection=config(), detrend="linear")
+    result = prepare_rf_event(
+        event, preprocessing="legacy", p_detection=config(), detrend="linear"
+    )
     assert result["status"] == "ok"
     assert result["indices"].tolist() == [0, 2, 4]
     assert [row["reason"] for row in result["rejected"]] == [
@@ -74,29 +76,37 @@ def test_preparation_reports_review_and_reject_without_mutating_inputs(event):
         assert not original.is_defined("RF_p_detection")
         np.testing.assert_array_equal(np.asarray(original.data), values)
 
-    with_review = prepare_rf_event(event, p_detection=config(include_review=True))
+    with_review = prepare_rf_event(
+        event, preprocessing="legacy", p_detection=config(include_review=True)
+    )
     assert with_review["indices"].tolist() == [0, 1, 2, 4]
     assert with_review["ensemble"].member[1]["RF_p_detection"]["decision"] == "review"
 
 
 def test_detection_precedes_solver_bandpass_and_preserves_legacy_option(event):
-    base = prepare_rf_event(event, p_detection=config())
-    filtered = prepare_rf_event(event, p_detection=config(), bandpass=(0.15, 0.45))
+    base = prepare_rf_event(event, preprocessing="legacy", p_detection=config())
+    filtered = prepare_rf_event(
+        event, preprocessing="legacy", p_detection=config(), bandpass=(0.15, 0.45)
+    )
     assert base["p_detection"] == filtered["p_detection"]
     np.testing.assert_array_equal(base["indices"], filtered["indices"])
     assert not np.allclose(base["wavelets"], filtered["wavelets"])
-    legacy = prepare_rf_event(event, min_p_snr=0.0)
+    legacy = prepare_rf_event(event, preprocessing="legacy", min_p_snr=0.0)
     assert len(legacy["indices"]) == 5
     assert legacy["p_detection"] == {}
 
     with pytest.raises(ValueError, match="exactly one"):
         prepare_rf_event(event)
     with pytest.raises(ValueError, match="exactly one"):
-        prepare_rf_event(event, min_p_snr=2.0, p_detection=config())
+        prepare_rf_event(
+            event, preprocessing="legacy", min_p_snr=2.0, p_detection=config()
+        )
 
 
 def test_robust_source_excludes_review_records(event):
-    result = RFdecon_event(event, p_detection=config(), source="robust")
+    result = RFdecon_event(
+        event, preprocessing="legacy", p_detection=config(), source="robust"
+    )
     assert result["status"] == "ok"
     assert result["indices"].tolist() == [0, 2, 4]
     diagnostics = result["diagnostics"]
@@ -111,7 +121,12 @@ def test_robust_source_excludes_review_records(event):
 
 def test_dual_band_screen_requires_disjoint_windows_and_nonflat_raw_noise(event):
     with pytest.raises(ValueError, match="noise window ending before the P window"):
-        prepare_rf_event(event, p_detection=config(), noise_window=(-132.0, -2.0))
+        prepare_rf_event(
+            event,
+            preprocessing="legacy",
+            p_detection=config(),
+            noise_window=(-132.0, -2.0),
+        )
 
     l_axis = 2
     t0 = event.member[0].t0
@@ -120,6 +135,8 @@ def test_dual_band_screen_requires_disjoint_windows_and_nonflat_raw_noise(event)
     values = np.array(event.member[0].data)
     values[l_axis, first : last + 1] = 0.2
     event.member[0].data = dmatrix(values)
-    result = prepare_rf_event(event, p_detection=config(), detrend="linear")
+    result = prepare_rf_event(
+        event, preprocessing="legacy", p_detection=config(), detrend="linear"
+    )
     assert result["rejected"][0] == {"index": 0, "reason": "zero_l_noise"}
     assert 0 not in result["p_detection"]

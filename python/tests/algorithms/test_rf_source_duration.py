@@ -236,6 +236,7 @@ def test_wavelet_window_can_be_used_with_native_event_solver():
     assert window == (-5.0, 40.0)
     result = RFdecon_event(
         ensemble,
+        preprocessing="legacy",
         method="ns_gid",
         min_p_snr=0.0,
         wavelet_window=window,

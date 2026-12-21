@@ -334,6 +334,47 @@ def rf_event_precision(
     )
 
 
+_MATCHED_WINDOW = (-30.0, 120.0)
+_MATCHED_PRESETS = {
+    "ns_gid": "mtz_ns_gid_matched",
+    "group_sparse": "mtz_group_sparse_matched",
+}
+
+
+def _condition_rf_window(samples, mode, taper_fraction):
+    conditioned = (
+        detrend_samples(samples, axis=-1, type=mode) if mode else samples.copy()
+    )
+    edge = _nearest(taper_fraction * conditioned.shape[-1])
+    if edge:
+        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(edge) / edge)
+        conditioned[:, :edge] *= ramp
+        conditioned[:, -edge:] *= ramp[::-1]
+    return conditioned
+
+
+def _has_unremoved_response(member):
+    if member.is_defined("RF_preprocessing"):
+        qc = member["RF_preprocessing"]
+        if isinstance(qc, Mapping):
+            status = qc.get("status")
+            if status == "corrected" and qc.get("basis") == "SH/SV/L":
+                return False
+            if status in ("raw", "gain_only"):
+                return True
+    if member.is_defined("units"):
+        units = member["units"]
+        if isinstance(units, str) and units.strip().lower() in (
+            "count",
+            "counts",
+            "digital counts",
+            "gain only",
+            "gain_only",
+        ):
+            return True
+    return member.is_defined("response_removed") and member["response_removed"] is False
+
+
 def prepare_rf_event(
     ensemble,
     *,
@@ -343,14 +384,17 @@ def prepare_rf_event(
     station_keys=("net", "sta"),
     arrival_key=None,
     components=(0, 1, 2),
-    noise_window=(-195.0, -65.0),
-    data_window=(-10.0, 120.0),
-    wavelet_window=(-5.0, 20.0),
+    noise_window=None,
+    data_window=None,
+    wavelet_window=None,
     p_window=(-2.0, 6.0),
     min_stations=3,
     gap_key="gaps",
     detrend=None,
     bandpass=None,
+    window_detrend=None,
+    taper_fraction=None,
+    preprocessing=None,
     engine=None,
 ):
     """Prepare one preprocessed event without changing any input records.
@@ -363,6 +407,14 @@ def prepare_rf_event(
     traces. If supplied, bandpass=(low_hz, high_hz) applies a third-order
     Butterworth bandpass forward and backward after detrending. Both
     steps precede screening and cropping and are disabled by default.
+    The default standalone preparation uses matched P−30 to P+120 s data
+    and source windows, an equal-duration noise window from P−195 to
+    P−45 s, linear detrending within the data window, and a 5% cosine
+    taper at each edge. Supplying a window or engine selects legacy
+    conditioning unless preprocessing="matched" is specified. Use
+    preprocessing="legacy" for the old defaults. Set window_detrend and
+    taper_fraction to control conditioning after screening. The source is
+    cut from that same conditioned trace.
     A record whose sampling rate or length cannot support the requested
     filter is rejected. Returned full seismograms retain their input channel ordering
     and orientation. An algorithm that requires canonical FST axes for
@@ -413,6 +465,30 @@ def prepare_rf_event(
     """
     if not isinstance(ensemble, SeismogramEnsemble):
         raise TypeError("ensemble must be a SeismogramEnsemble")
+    if preprocessing is None:
+        preprocessing = (
+            "matched"
+            if engine is None
+            and all(w is None for w in (noise_window, data_window, wavelet_window))
+            else "legacy"
+        )
+    if preprocessing not in ("matched", "legacy"):
+        raise ValueError("preprocessing must be matched or legacy")
+    matched = preprocessing == "matched"
+    if data_window is None:
+        data_window = _MATCHED_WINDOW if matched else (-10.0, 120.0)
+    if wavelet_window is None:
+        wavelet_window = data_window if matched else (-5.0, 20.0)
+    if noise_window is None:
+        noise_window = (-195.0, -45.0) if matched else (-195.0, -65.0)
+    if matched and detrend is None and window_detrend is None:
+        window_detrend = "linear"
+    if taper_fraction is None:
+        taper_fraction = 0.05 if matched else 0.0
+    if window_detrend not in (None, "linear", "constant"):
+        raise ValueError("window_detrend must be None, linear or constant")
+    if not _finite_real(taper_fraction) or not 0 <= taper_fraction <= 0.5:
+        raise ValueError("taper_fraction must be in [0, 0.5]")
     if detrend not in (None, "linear", "constant"):
         raise ValueError("detrend must be None, linear or constant")
     if (min_p_snr is None) == (p_detection is None):
@@ -488,6 +564,9 @@ def prepare_rf_event(
             rejected[i] = "missing_event"
             continue
         events.add(event)
+        if _has_unremoved_response(datum):
+            rejected[i] = "full_response_correction_required"
+            continue
         ident = tuple(_identity(datum, key) for key in station_keys)
         if None in ident:
             rejected[i] = "missing_station"
@@ -624,6 +703,17 @@ def prepare_rf_event(
             rejected[i] = "low_p_snr"
             measured[i] = snr
             continue
+        if window_detrend is not None or taper_fraction:
+            conditioned = np.array(array)
+            cropped = _condition_rf_window(
+                array[:, data], window_detrend, taper_fraction
+            )
+            if not np.isfinite(cropped).all() or any(
+                not np.any(values) for values in (cropped[sv_axis], cropped[l_axis])
+            ):
+                rejected[i] = "invalid_conditioned_window"
+                continue
+            conditioned[:, data] = cropped
         zero = _nearest(-start / interval) - wave.start
         if not 0 <= zero < wave.stop - wave.start:
             rejected[i] = "invalid_wavelet_zero"
@@ -747,6 +837,7 @@ def estimate_rf_source_duration(
                 ensemble,
                 method="ns_gid",
                 min_p_snr=2.0,
+                preprocessing="legacy",
                 wavelet_window=window,
                 gid_options={"gid_parameters": {"wavelet_window_end": window[1]}},
             )
@@ -1123,20 +1214,34 @@ def RFdecon_event(
     station_keys=("net", "sta"),
     arrival_key=None,
     components=(0, 1, 2),
-    noise_window=(-195.0, -65.0),
-    data_window=(-10.0, 120.0),
-    wavelet_window=(-5.0, 20.0),
+    noise_window=None,
+    data_window=None,
+    wavelet_window=None,
     p_window=(-2.0, 6.0),
     min_stations=3,
     detrend=None,
     bandpass=None,
     gap_key="gaps",
+    preprocessing=None,
+    inventory=None,
+    response_options=None,
     gid_options=None,
     retry_max_iterations=None,
     array_options=None,
     wavelet_options=None,
 ):
     """Prepare and deconvolve one event without modifying its input members.
+
+    Inventory supplied with this call triggers instrument response
+    removal and SH/SV/L transformation. Otherwise the input must already
+    have complete response removal and be in the intended basis. Supply
+    options for this step as response_options.
+
+    New default calls use matched P−30 to P+120 s data and source,
+    linear detrending in that window and a 5% cosine taper on each edge.
+    Custom engines and GID parameter files select legacy preparation
+    unless they identify a matched preset or preprocessing="matched"
+    is specified. Use preprocessing="legacy" for the former defaults.
 
     The native ns_gid and group_sparse modes return a SeismogramEnsemble.
     The array mode returns joint, unshaped SV in a TimeSeriesEnsemble.
@@ -1219,7 +1324,61 @@ def RFdecon_event(
     if source == "local" and wavelet_options:
         raise ValueError("wavelet_options require source='robust' or 'consensus'")
 
+    if preprocessing is None:
+        preset = gid_options.get("preset")
+        if isinstance(engine, RFdeconProcessor) and engine.md.is_defined("rf_preset"):
+            preset = engine.md["rf_preset"]
+        preprocessing = (
+            "legacy"
+            if preset not in _MATCHED_PRESETS.values()
+            and (engine is not None or any(k in gid_options for k in ("pf", "preset")))
+            else "matched"
+        )
+    if preprocessing not in ("matched", "legacy"):
+        raise ValueError("preprocessing must be matched or legacy")
+    matched = preprocessing == "matched"
+    if (
+        matched
+        and gid
+        and engine is None
+        and not any(k in gid_options for k in ("pf", "preset"))
+    ):
+        gid_options["preset"] = _MATCHED_PRESETS[method]
     processor = _event_engine(method, engine, gid_options) if gid else None
+    if inventory is not None:
+        if tuple(components) != (0, 1, 2):
+            raise ValueError("instrument response correction emits SH, SV, L in order")
+        from mspasspy.algorithms.rf_preprocess import preprocess_rf_event
+
+        correction = dict(response_options or {})
+        correction.setdefault("arrival_key", arrival_key)
+        correction.setdefault("gap_key", gap_key)
+        if processor is not None:
+            correction.setdefault(
+                "output_dt", processor.md.get_double("target_sample_interval")
+            )
+        ensemble = preprocess_rf_event(ensemble, inventory, **correction)
+    elif response_options is not None:
+        raise ValueError("response_options require inventory")
+
+    if data_window is None:
+        data_window = (
+            (processor.dwin.start, processor.dwin.end)
+            if processor is not None
+            else _MATCHED_WINDOW if matched else (-10.0, 120.0)
+        )
+    if wavelet_window is None:
+        wavelet_window = (
+            (processor.waveletwin.start, processor.waveletwin.end)
+            if processor is not None
+            else data_window if matched else (-5.0, 20.0)
+        )
+    if noise_window is None:
+        noise_window = (
+            (processor.nwin.start, processor.nwin.end)
+            if matched and gid
+            else (-195.0, -45.0) if matched else (-195.0, -65.0)
+        )
     retry_processor = (
         None
         if retry_max_iterations is None
@@ -1240,6 +1399,8 @@ def RFdecon_event(
         min_stations=min_stations,
         detrend=detrend,
         bandpass=bandpass,
+        window_detrend="linear" if matched and detrend is None else None,
+        taper_fraction=0.05 if matched else 0.0,
         gap_key=gap_key,
         engine=processor,
     )
@@ -1250,12 +1411,26 @@ def RFdecon_event(
     output = kind(Metadata(prepared["ensemble"]), len(indices))
     diagnostics = dict(
         status=prepared["status"],
+        preprocessing=dict(
+            name=preprocessing,
+            data_window=tuple(data_window),
+            wavelet_window=tuple(wavelet_window),
+            noise_window=tuple(noise_window),
+            window_detrend="linear" if matched and detrend is None else None,
+            taper_fraction=0.05 if matched else 0.0,
+        ),
         method=method,
         source=source,
         prepared_indices=indices.copy(),
         snr=prepared["snr"].copy(),
         p_detection=prepared["p_detection"],
     )
+    if inventory is not None:
+        diagnostics["response_correction"] = {
+            i: member["RF_preprocessing"]
+            for i, member in enumerate(ensemble.member)
+            if member.is_defined("RF_preprocessing")
+        }
     kept = []
     retried = []
 

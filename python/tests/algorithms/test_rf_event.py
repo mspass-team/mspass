@@ -90,6 +90,7 @@ def test_prepare_rf_event_aligns_relative_and_utc_picks_on_native_sample_grid():
 
     result = rf_event.prepare_rf_event(
         ensemble,
+        preprocessing="legacy",
         min_p_snr=2.0,
         arrival_key="P_utc",
     )
@@ -168,7 +169,9 @@ def test_prepare_rf_event_hard_excludes_bad_rows_and_maps_survivors_to_input_ind
     ensemble = _ensemble(rows)
     original = _snapshot(ensemble)
 
-    result = rf_event.prepare_rf_event(ensemble, min_p_snr=5.0, min_stations=2)
+    result = rf_event.prepare_rf_event(
+        ensemble, preprocessing="legacy", min_p_snr=5.0, min_stations=2
+    )
 
     _assert_unchanged(ensemble, original)
     assert result["status"] == "ok"
@@ -197,11 +200,13 @@ def test_prepare_rf_event_rejects_mixed_events_and_preserves_dead_ensemble():
         ]
     )
     with pytest.raises(ValueError, match="more than one event"):
-        rf_event.prepare_rf_event(mixed, min_p_snr=0.0)
+        rf_event.prepare_rf_event(mixed, preprocessing="legacy", min_p_snr=0.0)
 
     dead_ensemble = _ensemble([_member(_trace(seed=42), sta="A")])
     dead_ensemble.kill()
-    result = rf_event.prepare_rf_event(dead_ensemble, min_p_snr=0.0)
+    result = rf_event.prepare_rf_event(
+        dead_ensemble, preprocessing="legacy", min_p_snr=0.0
+    )
     assert result["status"] == "insufficient_stations"
     assert result["indices"].size == 0
     assert result["rejected"] == [{"index": 0, "reason": "dead_ensemble"}]
@@ -224,6 +229,7 @@ def test_gid_excludes_incompatible_records_before_source_estimation(method, sour
     key = "maximum_iterations" if method == "ns_gid" else "group_sparse_max_iterations"
     result = rf_event.RFdecon_event(
         event,
+        preprocessing="legacy",
         min_p_snr=2.0,
         method=method,
         source=source,
@@ -273,7 +279,10 @@ def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypa
     monkeypatch.setattr(rf_event, "RFdecon", solve)
     options = dict(min_p_snr=2.0, source="consensus")
     result = rf_event.RFdecon_event(
-        event, wavelet_options={"prediction_window": (10.0, 18.0)}, **options
+        event,
+        preprocessing="legacy",
+        wavelet_options={"prediction_window": (10.0, 18.0)},
+        **options,
     )
     diagnostics = result["diagnostics"]
     prepared = diagnostics["prepared_indices"]
@@ -302,7 +311,9 @@ def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypa
         assert t0 == pytest.approx(-5.0 + 0.001 * index)
         np.testing.assert_array_equal(samples, wavelet["consensus"][row])
 
-    without_prediction = rf_event.RFdecon_event(event, **options)
+    without_prediction = rf_event.RFdecon_event(
+        event, preprocessing="legacy", **options
+    )
     np.testing.assert_array_equal(
         wavelet["consensus"], without_prediction["diagnostics"]["wavelet"]["consensus"]
     )
@@ -360,7 +371,12 @@ def test_conditioning_precedes_cropping_and_preserves_original():
     event = _ensemble([_member()])
     before = _snapshot(event)
     result = rf_event.prepare_rf_event(
-        event, min_p_snr=0.0, min_stations=1, detrend="linear", bandpass=(0.05, 0.7)
+        event,
+        preprocessing="legacy",
+        min_p_snr=0.0,
+        min_stations=1,
+        detrend="linear",
+        bandpass=(0.05, 0.7),
     )
     expected = sosfiltfilt(
         butter(3, (0.05, 0.7), btype="bandpass", fs=2.0, output="sos"),
@@ -369,7 +385,9 @@ def test_conditioning_precedes_cropping_and_preserves_original():
     np.testing.assert_allclose(result["sv"][0], expected[1, 420:681])
     np.testing.assert_allclose(result["noise"][0], expected[2, 50:311])
     _assert_unchanged(event, before)
-    invalid = rf_event.prepare_rf_event(event, min_p_snr=0.0, bandpass=(0.1, 1.0))
+    invalid = rf_event.prepare_rf_event(
+        event, preprocessing="legacy", min_p_snr=0.0, bandpass=(0.1, 1.0)
+    )
     assert invalid["rejected"] == [{"index": 0, "reason": "unsupported_bandpass"}]
 
 
@@ -377,6 +395,7 @@ def test_joint_nonconvergence_is_visible_on_each_output():
     event = _ensemble([_member(_trace(seed=i), sta=f"A{i}") for i in range(3)])
     result = rf_event.RFdecon_event(
         event,
+        preprocessing="legacy",
         min_p_snr=2.0,
         method="array",
         comparison_times_key=lambda m: [2.0, 4.0, 6.0],
@@ -428,6 +447,7 @@ def test_RFdecon_event_array_passes_member_times_and_keeps_original_indices(
     monkeypatch.setattr(rf_event, "array_deconvolution", fake_array)
     result = rf_event.RFdecon_event(
         ensemble,
+        preprocessing="legacy",
         min_p_snr=2.0,
         method="array",
         comparison_times_key="conversion_times",
@@ -616,7 +636,9 @@ def test_audit_rf_input_respects_gap_flags_before_and_after_processing():
         d = _member()
         d[key] = True
         assert rf_event.audit_rf_input(d)["reasons"] == ["gapped"]
-        report = rf_event.prepare_rf_event(_ensemble([d]), min_p_snr=0.0)
+        report = rf_event.prepare_rf_event(
+            _ensemble([d]), preprocessing="legacy", min_p_snr=0.0
+        )
         assert report["rejected"] == [{"index": 0, "reason": "gapped"}]
         d[key] = False
         assert rf_event.audit_rf_input(d)["decision"] == "accept"
@@ -642,3 +664,47 @@ def test_audit_rf_input_rejects_invalid_inputs_and_options():
     ):
         with pytest.raises(ValueError):
             rf_event.audit_rf_input(d, **args)
+
+
+@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
+def test_event_default_matches_conditioned_native_window(method):
+    from scipy.signal import detrend
+
+    dt, start = 0.05, -200.017
+    samples = _trace(n=6501, dt=dt, t0=start) + np.linspace(-1, 1, 6501)
+    raw = _member(samples, dt=dt, t0=start, sta="raw")
+    raw["units"] = "counts"
+    event = _ensemble([_member(samples, dt=dt, t0=start), raw])
+    before = _snapshot(event)
+    options = (
+        {"preset": "mtz_group_sparse_matched"} if method == "group_sparse" else None
+    )
+    output = rf_event.RFdecon_event(
+        event,
+        method=method,
+        min_p_snr=0.0,
+        min_stations=1,
+        gid_options=options,
+    )
+    assert output["rejected"] == [
+        {"index": 1, "reason": "full_response_correction_required"}
+    ]
+    _assert_unchanged(event, before)
+    assert output["status"] == "ok"
+    rf = output["ensemble"].member[0]
+    qc = rf["RFdecon_properties"]
+    assert qc["gid_analysis_samples"] == qc["gid_wavelet_samples"] == 3001
+    assert rf.t0 == pytest.approx(-30.017)
+    assert output["diagnostics"]["preprocessing"]["taper_fraction"] == 0.05
+    assert qc["rf_preset"] == f"mtz_{method}_matched"
+
+    prepared = rf_event.prepare_rf_event(event, min_p_snr=0.0, min_stations=1)
+    assert prepared["sv"].shape == prepared["sv_noise"].shape == (1, 3001)
+    assert prepared["wavelet_t0"].tolist() == pytest.approx([-30.017])
+    conditioned = np.asarray(prepared["ensemble"].member[0].data)
+    expected = detrend(samples[:, 3400:6401], axis=-1)
+    ramp = 0.5 * (1 - np.cos(np.pi * np.arange(150) / 150))
+    expected[:, :150] *= ramp
+    expected[:, -150:] *= ramp[::-1]
+    np.testing.assert_array_equal(conditioned[:, 3400:6401], expected)
+    np.testing.assert_array_equal(conditioned[:, :3400], samples[:, :3400])

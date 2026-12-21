@@ -2130,15 +2130,60 @@ does not replace the full-record audit. Preserve gap metadata through
 preprocessing. Both this check and ``prepare_rf_event`` recognize
 ``has_gap``, ``has_gaps`` and the configured gap key (default ``gaps``).
 
-This example assumes instrument-corrected, consistently band-limited
-seismograms in transverse, SV, longitudinal order. For unrotated data,
-check channel orientation, gains, timing and gaps first. Apply anti-alias
-filtering before downsampling. For a free-surface transformation, use
-``mspasspy.algorithms.basic.free_surface_transformation`` with east and north
-incident slowness components in s/km and local surface P and S speeds in
-km/s for each receiver. Verify the component order and P polarity.
-The event routine cannot infer physical orientation, station response
-or the validity of a pick from three sample rows.
+Matched preprocessing for transition-zone receiver functions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For an existing calibrated event, pass complete instrument-response-
+corrected traces in SH, SV, longitudinal order. The default event
+workflow uses the same P-relative −30 to +120 s data and incident
+wavelet window. It removes a linear trend within that window and applies
+a 5% cosine taper at each edge. The baseline NS-GID and group-sparse
+parameter files use a separate −200 to −30.05 s noise window and 20 Hz
+samples. The noise window remains in the original calibrated amplitude
+units. An ensemble must cover the required windows for each station.
+Use anti-alias filtering before reducing the sample rate.
+
+For raw digitizer counts, supply a StationXML-derived ObsPy inventory
+with the matching channel responses and orientations. Provide the station
+back azimuth in degrees as ``back_azimuth`` and incident slowness in s/km
+as ``p_s_km``. Supply the three channel codes in stored component order
+as ``channels``, or provide a native orientation matrix that can be
+matched uniquely to StationXML. The event workflow uses the full
+instrument response to produce ground velocity, rotates to geographic
+axes and applies the free-surface transformation. It retains station
+metadata and reports failures by original member index.
+
+For native GID it also applies anti-alias filtering before decimating
+to the solver's sample interval. At 40 Hz, leave at least one second of
+raw samples on each side of the required output interval to support the
+filter. Set local surface velocities, metadata keys or pre-filter band
+through ``response_options``.
+
+.. code-block:: python
+
+   from obspy import read_inventory
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   # event is a SeismogramEnsemble read from the raw waveform collection.
+   result = RFdecon_event(
+       event,
+       inventory=read_inventory("stations.xml"),
+       arrival_key="Ptime",
+       min_p_snr=3.0,
+   )
+
+Leave ``inventory`` out when the traces already have the full correction
+and rotation. Check the input component order and direct P polarity.
+The optional ``bandpass`` is applied before the solver-window conditioning.
+An explicit full-record ``detrend`` setting replaces the default linear
+detrend within the solver window. For the previous event defaults, use
+``preprocessing="legacy"``. Calling with a custom GID processor or
+parameter file selects legacy conditioning. A named matched preset
+(``mtz_ns_gid_matched`` or ``mtz_group_sparse_matched``) selects matched
+conditioning through the event API. You can also select it explicitly
+with ``preprocessing="matched"``.
+
+This is the corresponding example for an existing calibrated event.
 
 .. code-block:: python
 
@@ -2148,8 +2193,12 @@ or the validity of a pick from three sample rows.
    query = {"source_id": source_id, "data_tag": "fst"}
    cursor = db.wf_Seismogram.find(query).sort([("net", 1), ("sta", 1)])
    event = db.read_data(cursor, collection="wf_Seismogram")
-   options = dict(arrival_key="Ptime", min_p_snr=3.0, detrend="linear")
-   audit = prepare_rf_event(event, **options)
+   options = dict(arrival_key="Ptime", min_p_snr=3.0)
+   audit = prepare_rf_event(
+       event, data_window=(-30.0, 120.0), wavelet_window=(-30.0, 120.0),
+       noise_window=(-200.0, -30.05), window_detrend="linear",
+       taper_fraction=0.05, **options,
+   )
    print(audit["status"], audit["indices"], audit["snr"], audit["rejected"])
 
    # RFdecon_event repeats the screen and checks the GID parameter file.
@@ -2393,6 +2442,7 @@ illustrative. Choose them for the source, instrument and desired RF.
        print(i, report["decision"], report.get("reason"),
              report.get("target"), report.get("timing"))
    result = RFdecon_event(event, method="group_sparse", source="robust",
+                           preprocessing="legacy",
                           **settings)
 
 For archives that store UTC picks under ``arrival_time``, select P records

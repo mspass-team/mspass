@@ -61,6 +61,8 @@ RFDECON_PRESET_FILES = {
 
 
 _FREQUENCY_DOMAIN_GID_PRESETS = {
+    "mtz_ns_gid_matched": ("RFdeconGIDMTZNSMatched.pf", "ns_gid"),
+    "mtz_group_sparse_matched": ("RFdeconGIDMTZGSMatched.pf", "group_sparse"),
     "mtz_ns_gid_80s": ("RFdeconGIDMTZNS80.pf", "ns_gid"),
     "mtz_group_sparse_65s": ("RFdeconGIDMTZGS65.pf", "group_sparse"),
 }
