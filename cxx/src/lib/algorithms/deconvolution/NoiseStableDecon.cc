@@ -158,31 +158,39 @@ int NoiseStableDecon::load_wavelet_welch_noise(
   const double scale = static_cast<double>(wavelet_samples) /
                        (aperture * static_cast<double>(segments));
   vector<double> power(nfft, 0.0);
-  vector<double> fft_input(nfft, 0.0);
-  if (segments > 1 && aperture * aperture <= static_cast<size_t>(nfft)) {
+  if (segments > 1 && aperture <= static_cast<size_t>(nfft) / aperture) {
+    vector<double> autocorrelation(nfft, 0.0);
     // For very short apertures the FFT of the summed autocorrelations is
     // equivalent and avoids one large FFT per handful of input samples.
     for (size_t i = 0; i < segments; ++i) {
       const size_t start = i * last_start / intervals;
       for (size_t lag = 0; lag < aperture; ++lag)
         for (size_t j = 0; j < aperture - lag; ++j)
-          fft_input[lag] +=
+          autocorrelation[lag] +=
               noise_samples[start + j] * noise_samples[start + j + lag];
     }
     for (size_t lag = 1; lag < aperture; ++lag)
-      fft_input[nfft - lag] = fft_input[lag];
-    ComplexArray spectrum(nfft, fft_input.data());
+      autocorrelation[nfft - lag] = autocorrelation[lag];
+    ComplexArray spectrum(nfft, autocorrelation.data());
     gsl_fft_complex_forward(spectrum.ptr(), 1, nfft, wavetable, workspace);
     for (int k = 0; k < nfft; ++k) {
       const double real = spectrum[k].real();
       power[k] = isfinite(real) ? max(0.0, real) * scale : real;
     }
   } else {
+    ComplexArray spectrum(nfft);
+    auto *const buffer = spectrum.ptr();
+    const size_t fft_values = 2 * static_cast<size_t>(nfft);
     for (size_t i = 0; i < segments; ++i) {
       const size_t start = intervals > 0 ? i * last_start / intervals : 0;
-      copy_n(noise_samples.data() + start, aperture, fft_input.data());
-      ComplexArray spectrum(nfft, fft_input.data());
-      gsl_fft_complex_forward(spectrum.ptr(), 1, nfft, wavetable, workspace);
+      // The transform overwrites its input. Reload the interleaved real
+      // samples and clear the imaginary and padding entries for each segment.
+      for (size_t j = 0; j < aperture; ++j) {
+        buffer[2 * j] = noise_samples[start + j];
+        buffer[2 * j + 1] = 0.0;
+      }
+      fill(buffer + 2 * aperture, buffer + fft_values, 0.0);
+      gsl_fft_complex_forward(buffer, 1, nfft, wavetable, workspace);
       for (int k = 0; k < nfft; ++k)
         power[k] += norm(spectrum[k]);
     }

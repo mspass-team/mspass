@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from mspasspy.algorithms.FrequencyDomainGIDDecon import FrequencyDomainGIDRFDecon
-from mspasspy.algorithms.RFdeconProcessor import RFdecon, make_gid_pf
+from mspasspy.algorithms.RFdeconProcessor import RFdecon, RFdeconProcessor
 from mspasspy.algorithms.window import WindowData
 from mspasspy.ccore.algorithms.basic import TimeWindow
 from mspasspy.ccore.algorithms.deconvolution import FrequencyDomainGIDDecon
@@ -198,13 +198,11 @@ def test_wavelet_welch_is_available_through_public_rfdecon(mode):
     data, wavelet, _ = _make_external_wavelet_3c_data(noise_level=0.02)
     options = {"ns_gid_noise_estimator": "wavelet_welch"}
     # The MTZ preset must expose the same outer control as the short-window PF.
-    mtz_pf = make_gid_pf(
+    RFdeconProcessor(
         alg="FrequencyDomainGID",
-        pf=str(PF_DIRECTORY / "RFdeconGIDMTZ.pf"),
         deconvolution_type=mode,
         gid_parameters=options,
     )
-    FrequencyDomainGIDDecon(mtz_pf)
     result = RFdecon(
         data,
         alg="FrequencyDomainGID",

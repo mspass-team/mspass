@@ -152,6 +152,8 @@ deconvolution_operator_type &Arr{
         noise_window_start -200.0
         noise_window_end -10.0
         noise_component 2
+        # wavelet_welch averages noise spectra at the source-window length.
+        ns_gid_noise_estimator periodogram
 
         maximum_iterations 100
         residual_ratio_floor 0.01
