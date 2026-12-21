@@ -2268,6 +2268,61 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Process calibrated events with Dask
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use one input query per earthquake and one processing version for the survey.
+The example assumes a connected MsPASS client and a batch of MongoDB event
+identifiers in ``source_ids``. Each input member is a response-corrected
+SH/SV/L seismogram with ``source_id``, ``net``, ``sta`` and the UTC P pick
+``Ptime``. For P-relative data, omit ``arrival_key`` and align P to zero
+before saving. The matched native GID presets use an output Ricker peak
+of 0.125 Hz. Each station needs calibrated samples from at least P−200
+to P+120 s. Include additional margins on the raw data for response
+removal, anti-alias filtering and off-grid arrivals.
+
+.. code-block:: python
+
+   from distributed import wait
+   from mspasspy.algorithms.rf_event import RFdecon_event
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+   from mspasspy.io.distributed import read_distributed_data, write_distributed_data
+
+   def deconvolve(event):
+       return RFdecon_event(event, method="ns_gid",
+                            arrival_key="Ptime", min_p_snr=3.0)
+
+   def summarize(result):
+       return {
+           "status": result["status"],
+           "n_solved": len(result["indices"]),
+           "rejected": result["rejected"],
+       }
+
+   def select(result):
+       return select_receiver_functions(result["ensemble"],
+                                        include=("accept", "review"))
+
+   client = mspass_client.get_scheduler()
+   db = mspass_client.get_database()
+   events = read_distributed_data(
+       [{"source_id": key} for key in source_ids], db,
+       collection="wf_Seismogram", data_tag="fst", scheduler="dask",
+       sort_clause=[("net", 1), ("sta", 1)],
+   )
+   solved = client.persist(events.map(deconvolve))
+   wait(solved)
+   reports = client.compute(solved.map(summarize)).result()
+   selected = solved.map(select).filter(lambda event: event.live)
+   write_distributed_data(
+       selected, db, collection="wf_Seismogram", data_are_atomic=False,
+       storage_mode="gridfs", data_tag="rf_ns_gid_001", dask_client=client,
+   )
+
+Use bounded batches so worker memory can hold their solved ensembles. Save
+the summaries alongside the ordered query list, and use a unique output tag
+per run. Apply your interpretation criteria to retained review records.
+
 Estimate an event source window
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
