@@ -7,7 +7,11 @@ import numpy as np
 import pytest
 
 from mspasspy.algorithms.FrequencyDomainGIDDecon import FrequencyDomainGIDRFDecon
-from mspasspy.algorithms.RFdeconProcessor import RFdecon, RFdeconProcessor
+from mspasspy.algorithms.RFdeconProcessor import (
+    RFdecon,
+    RFdeconProcessor,
+    make_gid_pf_text,
+)
 from mspasspy.algorithms.window import WindowData
 from mspasspy.ccore.algorithms.basic import TimeWindow
 from mspasspy.ccore.algorithms.deconvolution import FrequencyDomainGIDDecon
@@ -221,3 +225,72 @@ def test_wavelet_welch_is_available_through_public_rfdecon(mode):
             "ns_gid_noise_segment_samples",
             "ns_gid_noise_segment_count",
         }
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_wavelet_welch_override_supports_legacy_parameter_file(tmp_path, mode):
+    path = tmp_path / "legacy.pf"
+    source = (PF_DIRECTORY / "FrequencyDomainGIDDecon.pf").read_text()
+    scalar = "        ns_gid_noise_estimator periodogram\n"
+    assert source.count(scalar) == 1
+    path.write_text(source.replace(scalar, ""))
+    data, wavelet, _ = _make_external_wavelet_3c_data(noise_level=0.02)
+    result = RFdecon(
+        data,
+        alg="FrequencyDomainGID",
+        pf=str(path),
+        deconvolution_type=mode,
+        gid_parameters={"ns_gid_noise_estimator": "wavelet_welch"},
+        wavelet=wavelet,
+    )
+    assert result.live, [err.message for err in result.elog.get_error_log()]
+    assert_estimator(result["RFdecon_properties"], "wavelet_welch", 101, 11)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    (
+        "        ns_gid_noise_estimator periodogram\n        ns_gid_noise_estimator wavelet_welch\n",
+        "        ns_gid_noise_estimator # missing value\n",
+        "        child &Arr{\n            ns_gid_noise_estimator periodogram\n        }\n",
+    ),
+)
+def test_legacy_optional_key_does_not_mask_malformed_declarations(replacement):
+    source = (PF_DIRECTORY / "FrequencyDomainGIDDecon.pf").read_text()
+    scalar = "        ns_gid_noise_estimator periodogram\n"
+    assert source.count(scalar) == 1
+    with pytest.raises(MsPASSError, match="expected one scalar key"):
+        make_gid_pf_text(
+            "FrequencyDomainGID",
+            gid_parameters={"ns_gid_noise_estimator": "wavelet_welch"},
+            _pf_text=source.replace(scalar, replacement),
+        )
+
+
+def test_wavelet_welch_override_requires_native_support(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("mspasspy.algorithms.RFdeconProcessor")
+
+    class LegacyFrequencyDomainGID:
+        def __init__(self, pf):
+            pass
+
+        def QCMetrics(self):
+            return Metadata()
+
+    monkeypatch.setattr(module, "FrequencyDomainGIDDecon", LegacyFrequencyDomainGID)
+    with pytest.raises(MsPASSError, match="build with Welch support"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            gid_parameters={"ns_gid_noise_estimator": "wavelet_welch"},
+        )
+
+
+def test_wavelet_welch_rejects_non_noise_stable_mode():
+    with pytest.raises(MsPASSError, match="ns_gid or group_sparse solver"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            deconvolution_type="least_square",
+            gid_parameters={"ns_gid_noise_estimator": "wavelet_welch"},
+        )

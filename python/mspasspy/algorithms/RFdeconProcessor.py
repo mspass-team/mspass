@@ -342,28 +342,45 @@ def _find_pf_branch_line_range(lines, branch_name, context):
     )
 
 
-def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
+def _replace_pf_scalar_in_branch(
+    text, branch_name, key, value, context, *, allow_missing=False
+):
     lines = text.splitlines()
     start, end = _find_pf_branch_line_range(lines, branch_name, context)
-    key_pattern = re.compile(r"^(\s*)" + re.escape(key) + r"\s+\S+(\s*(#.*)?)$")
+    token = r"[^\s#&]\S*" if allow_missing else r"\S+"
+    key_pattern = re.compile(
+        r"^(\s*)" + re.escape(key) + r"\s+" + token + r"(\s*(#.*)?)$"
+    )
+    declaration = re.compile(r"^\s*" + re.escape(key) + r"(?:\s|$)")
     matches = []
+    declarations = 0
+    nested_declaration = False
     depth = 1
     for i in range(start + 1, end):
         match = key_pattern.match(lines[i])
         if depth == 1 and match:
             matches.append((i, match))
+        if allow_missing and declaration.match(lines[i]):
+            if depth == 1:
+                declarations += 1
+            else:
+                nested_declaration = True
         depth += lines[i].count("{")
         depth -= lines[i].count("}")
-    if len(matches) != 1:
+    if allow_missing and declarations == 0 and not nested_declaration:
+        opener_indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+        lines.insert(start + 1, f"{opener_indent}    {key} {_format_pf_value(value)}")
+    elif len(matches) == 1 and (not allow_missing or declarations == 1):
+        line_index, match = matches[0]
+        indent = match.group(1)
+        suffix = match.group(2) or ""
+        lines[line_index] = f"{indent}{key} {_format_pf_value(value)}{suffix}"
+    else:
         raise MsPASSError(
             f"{context}: expected one scalar key {key!r} in {branch_name!r}, "
             f"found {len(matches)}",
             ErrorSeverity.Fatal,
         )
-    line_index, match = matches[0]
-    indent = match.group(1)
-    suffix = match.group(2) or ""
-    lines[line_index] = f"{indent}{key} {_format_pf_value(value)}{suffix}"
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
 
@@ -460,7 +477,26 @@ def make_gid_pf_text(
     branch_name = _gid_branch_name(canonical_alg)
     context = f"make_gid_pf_text({canonical_alg})"
     for key, value in overrides.items():
-        text = _replace_pf_scalar_in_branch(text, branch_name, key, value, context)
+        noise_estimator_override = key == "ns_gid_noise_estimator"
+        if noise_estimator_override:
+            if canonical_alg != "FrequencyDomainGID":
+                raise MsPASSError(
+                    f"{context}: ns_gid_noise_estimator requires FrequencyDomainGID",
+                    ErrorSeverity.Fatal,
+                )
+            if value not in ("periodogram", "wavelet_welch"):
+                raise MsPASSError(
+                    f"{context}: ns_gid_noise_estimator must be periodogram or wavelet_welch",
+                    ErrorSeverity.Fatal,
+                )
+        text = _replace_pf_scalar_in_branch(
+            text,
+            branch_name,
+            key,
+            value,
+            context,
+            allow_missing=noise_estimator_override,
+        )
     return text
 
 
@@ -533,7 +569,26 @@ def make_gid_engine(
     )
     if canonical_alg == "TimeDomainGID":
         return TimeDomainGIDDecon(pfhandle)
-    return FrequencyDomainGIDDecon(pfhandle)
+    return _make_frequency_domain_gid_engine(pfhandle)
+
+
+def _make_frequency_domain_gid_engine(pf):
+    engine = FrequencyDomainGIDDecon(pf)
+    options = pf.get_branch("deconvolution_operator_type").get_branch(
+        "frequency_domain_gid_deconvolution"
+    )
+    key = "ns_gid_noise_estimator"
+    if (
+        options.is_defined(key)
+        and options.get_string(key) == "wavelet_welch"
+        and not engine.QCMetrics().is_defined("ns_gid_noise_estimator_used")
+    ):
+        raise MsPASSError(
+            "wavelet_welch requires a FrequencyDomainGID build with Welch support "
+            "and the ns_gid or group_sparse solver",
+            ErrorSeverity.Fatal,
+        )
+    return engine
 
 
 class RFdeconProcessor:
@@ -817,7 +872,7 @@ class RFdeconProcessor:
         elif alg == "FrequencyDomainGID":
             mdtop = pfhandle.get_branch("deconvolution_operator_type")
             self.md = Metadata(mdtop.get_branch("frequency_domain_gid_deconvolution"))
-            self.processor = FrequencyDomainGIDDecon(pfhandle)
+            self.processor = _make_frequency_domain_gid_engine(pfhandle)
             self.__uses_noise = True
             self.__is_3c_engine = True
         else:
