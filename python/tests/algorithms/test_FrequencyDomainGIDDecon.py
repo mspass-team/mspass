@@ -506,7 +506,6 @@ def test_FrequencyDomainGIDDecon_final_refit_audit_does_not_bypass_first_floor(
         tmp_path,
     )
 
-
     # Run the same adversarial fixture with the complete scan. A lower-ranked
     # trial can justify another epoch, and the final refit must exhaust all
     # eligible trials before reporting a fractional-floor stop.
