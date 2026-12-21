@@ -3427,6 +3427,57 @@ basis. Persist or write the resulting SV ``TimeSeriesEnsemble`` objects
 on workers. Use ``fit_serial`` on a small subset to check event ordering,
 clock conventions and polarity.
 
+Finite source duration and directional coverage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A shifted pulse can enter or leave a finite analysis window. Applying
+only a phase rotation to a tapered spectrum also shifts the taper.
+This matters when different ray directions place strong arrivals near
+a window edge. For a short incident correction use the optional
+``source_lags`` argument to ``prepare_kernel``. It estimates real filter
+coefficients at the given integer sample offsets. Include zero and use
+strictly increasing offsets shorter than the trace. For example, at
+0.8 s sampling, ``np.arange(-4, 25, 4)`` spans -3.2 to +19.2 s. Choose
+the range using the incident wave and the passband before looking at
+the target image. The default retains the independent complex
+correction at each frequency.
+
+In this option, the reference pulse is shifted with zero extension
+before tapering. The direct time derivative includes a taper boundary
+term. The coda derivative also accounts for the transition window.
+Structural perturbations still use the linearized propagation operator.
+The event's ``source_taps`` stores the estimated coefficients. Validate
+the correction on independent waveforms with different source duration
+and incidence, particularly where propagation times approach the ends
+of the recording.
+
+To identify weak illumination, group events by incident direction using
+the survey geometry. Keep repeated incidence together. Given a sector
+label per input event, and a matrix ``projection`` whose rows evaluate
+the common spatial basis at the points of interest, compute the
+following on the same pre-fit inputs used for ``fit_dask``.
+
+.. code-block:: python
+
+   info = client.map(rf.reference_information, inputs)
+   grouped = {}
+   for label, matrix in zip(sector_labels, client.gather(info), strict=True):
+       grouped[label] = grouped.get(label, 0) + matrix
+   audit = rf.illumination(model, modes, projection, list(grouped.values()))
+
+For a large survey, reduce the matrices per sector on workers before
+gathering. Use the same damping, penalty and joint setting as the fit.
+The reference calculation ignores observed amplitudes and fitted delays.
+``information_fraction`` measures how much the reference sensitivity
+reduces the prior variance. ``effective_sectors`` measures concentration
+of local sensitivity across the supplied groups. Nearby directions can
+remain correlated even when they have different labels.
+
+Use ``score`` to compare peaks relative to the linearized uncertainty
+scale and read physical amplitudes from ``estimate``. The score depends
+on the regularizer and noise model. It does not establish a false alarm
+probability. Check both whole-map and flat-reference peaks.
+
 Validate with disjoint earthquakes, spatial station holdouts and a
 flat-interface control at the observed noise level. Measure signed peak
 locations and amplitudes separately. A lower residual or a large stack

@@ -101,7 +101,7 @@ rf_coherent
 -----------
 
 .. automodule:: mspasspy.algorithms.rf_coherent
-   :members: prepare_kernel, observe, prepare, pre_event_weights, noise_weights, station_subset, prepare_bag, fit_serial, fit_dask, profiled_cost, receiver_functions
+   :members: prepare_kernel, observe, prepare, pre_event_weights, noise_weights, station_subset, prepare_bag, fit_serial, fit_dask, profiled_cost, receiver_functions, reference_information, illumination
 
 rf_event
 --------

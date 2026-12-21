@@ -2,17 +2,20 @@
 
 from dataclasses import replace
 import os
+import pickle
 
 from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
 import numpy as np
 import pytest
 
 from mspasspy.algorithms.rf_coherent import (
+    _fir_prediction,
     eliminate,
     fit_dask,
     fit_serial,
     noise_weights,
     observe,
+    phases,
     prepare,
     prepare_bag,
     prepare_kernel,
@@ -174,23 +177,24 @@ def test_native_rf_clock_polarity_and_metadata():
         assert abs(t[np.argmin(samples)] - 69.6) <= 3 * f.dt
 
 
-def prepare_in_worker(args, driver_pid):
+def prepare_in_worker(args, driver_pid, source_lags):
     assert os.getpid() != driver_pid
-    return prepare_kernel(*args[1:], nfft=192)
+    return prepare_kernel(*args[1:], nfft=192, source_lags=source_lags)
 
 
-def test_prepare_bag_and_fit_dask_match_serial():
+@pytest.mark.parametrize("source_lags", [None, (-4, 0, 4)])
+def test_prepare_bag_and_fit_dask_match_serial(source_lags):
     bag = pytest.importorskip("dask.bag")
     distributed = pytest.importorskip("distributed")
     # Exercise a partial reduction batch and more than one tree level.
     inputs = [synthetic(f"event-{i}") for i in reversed(range(11))]
     kernels = {args[0]["source_id"]: args for args in inputs}
-    events = [prepare(*args, nfft=192) for args in inputs]
+    events = [prepare(*args, nfft=192, source_lags=source_lags) for args in inputs]
     expected, oracle_events, expected_history = fit_serial(events, MODES, iterations=3)
     driver = os.getpid()
 
     def worker_kernel(ensemble):
-        return prepare_in_worker(kernels[ensemble["source_id"]], driver)
+        return prepare_in_worker(kernels[ensemble["source_id"]], driver, source_lags)
 
     with (
         distributed.LocalCluster(
@@ -227,6 +231,10 @@ def test_prepare_bag_and_fit_dask_match_serial():
         assert result.ids == oracle.ids
         np.testing.assert_allclose(result.delays, oracle.delays, atol=1e-12)
         np.testing.assert_allclose(result.transfer, oracle.transfer, atol=1e-12)
+        if source_lags is not None:
+            np.testing.assert_allclose(
+                result.source_taps, oracle.source_taps, atol=1e-12
+            )
 
 
 def test_invalid_native_ensemble_and_forward_inputs():
@@ -362,3 +370,170 @@ def test_pre_event_weights_fft_and_shrinkage():
         pre_event_weights(event, noise, background=-background)
     with pytest.raises(ValueError, match="shrinkage"):
         pre_event_weights(event, noise, shrinkage=1.01)
+
+
+def test_fir_schur_against_dense_finite_difference_design():
+    event = prepare(*synthetic(), nfft=192, source_lags=(-4, 0, 4))
+    rng = np.random.default_rng(256)
+    taps = np.array([-0.08, 0.91, 0.14])
+    bank = event.kernel.source_operator
+    event = replace(
+        event,
+        source_taps=taps,
+        transfer=bank.response @ taps,
+        delays=rng.uniform(-0.5, 0.5, event.delays.shape),
+        weight=rng.uniform(0.7, 1.2, event.weight.shape),
+    )
+    count = len(event.ids)
+    h = np.array([0.17, -0.08])
+    m = len(h)
+    factor = phases(event)[:, :1] * event.transfer
+    scale = event.decon * event.weight * factor.conj() / (abs(factor) ** 2 + 0.02)
+
+    def predict(parameters):
+        clocks = parameters[m : m + 2 * count].reshape(count, 2)
+        coefficients = parameters[m + 2 * count :]
+        state = replace(
+            event,
+            delays=clocks,
+            source_taps=coefficients,
+            transfer=bank.response @ coefficients,
+        )
+        return _fir_prediction(state, parameters[:m], phases(state))[0]
+
+    parameters = np.r_[h, event.delays.ravel(), taps]
+    eps = 1e-5
+    columns = [
+        (
+            (predict(parameters + d) - predict(parameters - d)) * scale / (2 * eps)
+        ).ravel()
+        for d in np.eye(len(parameters)) * eps
+    ]
+    jac = np.column_stack(columns)
+    target = ((event.observed - predict(parameters)) * scale).ravel()
+    clock_power = np.sum(abs(jac[:, m : m + 2 * count : 2]) ** 2) / count
+    tap_power = np.mean(np.sum(abs(jac[:, -len(taps) :]) ** 2, axis=0))
+    prior = np.sqrt(
+        np.r_[
+            np.tile(clock_power * np.array([0.002, 0.004]), count),
+            np.full(len(taps), 0.0001 * tap_power),
+        ]
+    )
+    design = np.vstack(
+        (jac.real, jac.imag, np.c_[np.zeros((len(prior), m)), np.diag(prior)])
+    )
+    target = np.r_[
+        target.real, target.imag, -prior * np.r_[event.delays.ravel(), taps - [0, 1, 0]]
+    ]
+    nuisance = design[:, m:]
+    model_and_data = np.c_[design[:, :m], target]
+    projected = (
+        model_and_data
+        - nuisance @ np.linalg.lstsq(nuisance, model_and_data, rcond=None)[0]
+    )
+    (normal, rhs, energy), back = eliminate(event, h)
+    actual = np.block([[normal, rhs[:, None]], [rhs[None, :], np.array([[energy]])]])
+    np.testing.assert_allclose(actual, projected.T @ projected, atol=5e-10, rtol=3e-8)
+    step = np.linalg.solve(normal, rhs)
+    inferred = update(event, back, step)
+    dense = np.linalg.lstsq(design, target, rcond=None)[0]
+    source_step, clock_step = back
+    tap_increment = source_step @ np.r_[-step, 1.0]
+    clock_increment = clock_step @ np.r_[-step, 1.0, -tap_increment]
+    np.testing.assert_allclose(
+        np.r_[step, clock_increment.ravel(), inferred.source_taps - taps],
+        dense,
+        atol=5e-9,
+        rtol=2e-7,
+    )
+    np.testing.assert_array_equal(
+        inferred.delays, np.clip(event.delays + clock_increment, -3, 3)
+    )
+    np.testing.assert_allclose(inferred.transfer, bank.response @ inferred.source_taps)
+    subset = station_subset(inferred, [2, 0])
+    weighted = noise_weights(subset, np.ones_like(subset.observed.real))
+    np.testing.assert_array_equal(weighted.source_taps, inferred.source_taps)
+    np.testing.assert_array_equal(weighted.transfer, inferred.transfer)
+    assert weighted.kernel.source_operator.response is bank.response
+    np.testing.assert_allclose(
+        weighted.kernel.source_operator.windowed, bank.windowed[[2, 0]]
+    )
+    original_rf = receiver_functions(inferred)
+    held_rf = pickle.loads(pickle.dumps(receiver_functions(weighted)))
+    assert held_rf["source_lags"] == [-4, 0, 4]
+    np.testing.assert_array_equal(held_rf["source_taps"], inferred.source_taps)
+    for i, j in enumerate((2, 0)):
+        np.testing.assert_array_equal(
+            held_rf.member[i].data, original_rf.member[j].data
+        )
+
+
+def test_fir_profiles_zero_padded_clock_mismatch_without_structure():
+    ensemble, reference, derivative, ids, p, arrivals = synthetic()
+    # Generate the observed flat model in time without using the inverse
+    # or any structural coefficients. Each station has a different clock.
+    shifts = np.array([1, -1, 2])
+    for station in ensemble.member:
+        i = ids.index(station["record_id"])
+        shift = shifts[i]
+        displaced = np.roll(reference[i], shift, axis=-1)
+        if shift > 0:
+            displaced[..., :shift] = 0
+        else:
+            displaced[..., shift:] = 0
+        np.asarray(station.data)[:] = displaced[[1, 2, 0]]
+    event = prepare(
+        ensemble,
+        reference,
+        derivative,
+        ids,
+        p,
+        arrivals,
+        nfft=192,
+        source_lags=(-4, 0, 4),
+    )
+    flat = np.zeros(len(MODES))
+    assert profiled_cost(event, flat, nsteps=4) < 0.002 * profiled_cost(
+        event, flat, nsteps=0
+    )
+    recovered, (state,), _ = fit_serial([event], MODES, iterations=5)
+    np.testing.assert_allclose(recovered, flat, atol=2e-7)
+    np.testing.assert_allclose(
+        np.diff(state.delays[:, 0]), np.diff(shifts) * event.dt, atol=0.06
+    )
+    assert observe(event.kernel, ensemble).kernel is event.kernel
+    ensemble.member[0].t0 += event.dt
+    with pytest.raises(ValueError, match="relative kernel clock"):
+        observe(event.kernel, ensemble)
+
+
+@pytest.mark.parametrize(
+    "source_lags", [[], (2, 4), (0, 0), (0, -1), (0.0, 1.0), (-184, 0), (0, 184)]
+)
+def test_fir_invalid_source_lags(source_lags):
+    with pytest.raises(ValueError, match="source_lags"):
+        prepare(*synthetic(), nfft=192, source_lags=source_lags)
+
+
+def test_directional_illumination():
+    from mspasspy.algorithms.rf_coherent import illumination, reference_information
+
+    e = prepare(*synthetic(), nfft=192, source_lags=[-2, 0, 3])
+    matrix = reference_information(e)
+    np.testing.assert_allclose(
+        reference_information(replace(e, observed=-e.observed)), matrix
+    )
+    b = np.vstack([np.eye(2), [1.0, -1.0]])
+    sectors = np.array([np.diag([2.0, 0.0]), np.diag([2.0, 6.0])])
+    out = illumination(TRUTH, MODES, b, sectors, penalty=[1.0, 2.0])
+    variance = np.diag(b @ np.diag([1 / 5.0, 1 / 8.0]) @ b.T)
+    np.testing.assert_allclose(out["estimate"], b @ TRUTH)
+    np.testing.assert_allclose(out["score"], (b @ TRUTH) / np.sqrt(variance))
+    np.testing.assert_allclose(out["information_fraction"][:2], [0.8, 0.75])
+    np.testing.assert_allclose(out["effective_sectors"][:2], [2.0, 1.0])
+    weak = illumination(TRUTH, MODES, np.eye(2), sectors[:1], penalty=[1.0, 2.0])
+    assert weak["information_fraction"][1] < 1e-12
+    assert weak["effective_sectors"][1] == 0
+    for bad in (-sectors, sectors[:, ::-1], sectors[0]):
+        with pytest.raises(ValueError):
+            illumination(TRUTH, MODES, b, bad)

@@ -28,6 +28,22 @@ from mspasspy.ccore.seismic import (
 
 
 @dataclass(frozen=True)
+class _SourceOperator:
+    windowed: np.ndarray
+    taper_edge: np.ndarray
+    coda_derivative: np.ndarray
+    response: np.ndarray
+
+    def subset(self, index):
+        return replace(
+            self,
+            windowed=self.windowed[index],
+            taper_edge=self.taper_edge[index],
+            coda_derivative=self.coda_derivative[index],
+        )
+
+
+@dataclass(frozen=True)
 class PreparedKernel:
     """Reusable event geometry and RF-domain reference and sensitivity operators.
 
@@ -47,6 +63,8 @@ class PreparedKernel:
     taper: np.ndarray
     phase: np.ndarray
     arrivals: np.ndarray
+    source_lags: np.ndarray | None = None
+    source_operator: _SourceOperator | None = None
 
     @property
     def omega(self):
@@ -66,6 +84,7 @@ class Event:
     weight: np.ndarray
     delays: np.ndarray
     transfer: np.ndarray
+    source_taps: np.ndarray | None = None
 
     @property
     def ids(self):
@@ -161,6 +180,52 @@ def _spectrum(fields, rotation, taper, nfft, bins, phase):
     return np.fft.rfft(rotated * taper, nfft)[..., bins] * phase
 
 
+def _source_bank(kernel, reference, early_gate, source_lags):
+    lags = np.asanyarray(source_lags)
+    if (
+        lags.ndim != 1
+        or lags.dtype.kind not in "iu"
+        or np.ma.is_masked(lags)
+        or np.count_nonzero(lags == 0) != 1
+        or np.any(lags[1:] <= lags[:-1])
+        or np.any(lags <= -kernel.nt)
+        or np.any(lags >= kernel.nt)
+    ):
+        raise ValueError(
+            "source_lags must be increasing integer sample offsets inside the record "
+            "and contain zero exactly once"
+        )
+    lags = np.array(lags, dtype=np.intp)
+    rotated = kernel.rotation @ reference
+    late_gate = kernel.taper * (1 - early_gate)
+    late_derivative = np.gradient(late_gate, kernel.dt, axis=-1)
+    taper_edge = np.gradient(kernel.taper, kernel.dt)
+    omega = kernel.omega
+    shape = (*kernel.early.shape[:-1], len(lags))
+    bank, edge, late = (np.empty(shape, dtype=complex) for _ in range(3))
+
+    def spectrum(values):
+        return np.fft.rfft(values, kernel.nfft)[..., kernel.bins] * kernel.phase
+
+    for i, shift in enumerate(lags):
+        values = np.zeros_like(rotated)
+        if shift < 0:
+            values[..., :shift] = rotated[..., -shift:]
+        elif shift > 0:
+            values[..., shift:] = rotated[..., :-shift]
+        else:
+            values = rotated
+        bank[..., i] = spectrum(kernel.taper * values)
+        edge[..., i] = spectrum(taper_edge * values)
+        # Integration by parts differentiates the physical motion inside
+        # the coda window without differentiating the sampled traces.
+        late[..., i] = spectrum(late_gate[:, None, :] * values) + spectrum(
+            late_derivative[:, None, :] * values
+        ) / (-1j * omega)
+    response = np.exp(-1j * np.outer(omega, lags * kernel.dt))
+    return lags, _SourceOperator(bank, edge, late, response)
+
+
 def prepare_kernel(
     reference,
     derivatives,
@@ -174,6 +239,7 @@ def prepare_kernel(
     nfft=384,
     *,
     t0=0.0,
+    source_lags=None,
 ):
     """Process an event's elastic reference and derivatives once.
 
@@ -185,7 +251,9 @@ def prepare_kernel(
     `record_ids` gives their station order, `p` is the event plane slowness
     (east, north) in s/km, and `arrivals` gives station direct-P times in seconds
     on the supplied clock. `vs` is surface shear velocity in km/s.
-    `band` and the Ricker shaping `peak` are in Hz.
+    `band` and the Ricker shaping `peak` are in Hz. Optionally provide
+    `source_lags` as strictly increasing integer sample offsets including
+    zero to fit a real finite-duration incident correction before tapering.
     """
     dt = _positive(dt, "dt")
     peak = _positive(peak, "shaping peak")
@@ -267,7 +335,7 @@ def prepare_kernel(
         stop = min(first + block_size, nparameters)
         block = _real_array(derivatives[first:stop], "derivatives")
         process(block, slice(1 + first, 1 + stop))
-    return PreparedKernel(
+    kernel = PreparedKernel(
         ids,
         dt,
         nfft,
@@ -282,6 +350,10 @@ def prepare_kernel(
         phase,
         arrivals.copy(),
     )
+    if source_lags is not None:
+        lags, operator = _source_bank(kernel, reference, early_gate, source_lags)
+        kernel = replace(kernel, source_lags=lags, source_operator=operator)
+    return kernel
 
 
 def observe(kernel, ensemble, p=None, arrivals=None, vs=4.65):
@@ -361,6 +433,9 @@ def observe(kernel, ensemble, p=None, arrivals=None, vs=4.65):
     observed = _spectrum(
         fields, kernel.rotation, kernel.taper, kernel.nfft, kernel.bins, kernel.phase
     )
+    taps = None
+    if kernel.source_lags is not None:
+        taps = (kernel.source_lags == 0).astype(float)
     return Event(
         source,
         metadata,
@@ -370,6 +445,7 @@ def observe(kernel, ensemble, p=None, arrivals=None, vs=4.65):
         np.ones((len(kernel.ids), 1, 1)),
         np.zeros((len(kernel.ids), 2)),
         np.ones(len(kernel.bins), dtype=complex),
+        taps,
     )
 
 
@@ -387,6 +463,7 @@ def prepare(
     nfft=384,
     *,
     t0=0.0,
+    source_lags=None,
 ):
     """Prepare both the elastic kernel and its observation for one event."""
     return observe(
@@ -402,6 +479,7 @@ def prepare(
             peak,
             nfft,
             t0=t0,
+            source_lags=source_lags,
         ),
         ensemble,
     )
@@ -414,6 +492,8 @@ def phases(e):
 def eliminate(e, h, joint=True):
     """Profile station times and event spectrum, preserving h cross-terms."""
     p = phases(e)
+    if e.source_taps is not None:
+        return _eliminate_fir(e, h, p, joint)
     factor = e.transfer * p[:, 0:1, :]
     # Stabilized inverse of the estimated event source. Freeze the RF
     # metric during each Gauss-Newton step.
@@ -462,10 +542,80 @@ def eliminate(e, h, joint=True):
         abs(e.transfer - 1) ** 2
     )
     rhs = np.concatenate([F, X], axis=-1)
-    inv = np.linalg.solve(W, rhs)
-    schur = np.block([[H, B.T], [B, V]]) - rhs.reshape(-1, nc + 2 * nf).T @ inv.reshape(
-        -1, nc + 2 * nf
+    return _schur(np.block([[H, B.T], [B, V]]), W, rhs, m)
+
+
+def _fir_prediction(event, h, p):
+    bank = event.kernel.source_operator
+    arrival, coda = p[:, 0:1, :], p[:, 1:2, :]
+    shape = event.early[..., 1:] + event.late[..., 1:] * coda[..., None]
+    # Linearize the direct taper translation about zero delay. The coda
+    # phase interpolates a physical time derivative rather than a
+    # derivative of the windowed signal.
+    transfer = (
+        bank.windowed
+        + event.delays[:, 0, None, None, None] * bank.taper_edge
+        + (coda - 1)[..., None] * bank.coda_derivative
+        + (shape @ h)[..., None] * bank.response
     )
+    return arrival * (transfer @ event.source_taps), shape, transfer
+
+
+def _eliminate_fir(event, h, p, joint):
+    pred, shape, transfer = _fir_prediction(event, h, p)
+    arrival, coda = p[:, 0:1, :], p[:, 1:2, :]
+    factor = arrival * event.transfer
+    scale = event.decon * event.weight * factor.conj() / (abs(factor) ** 2 + 0.02)
+    physical = shape * (factor * scale)[..., None]
+    residual = (event.observed - pred) * scale
+    m = len(h)
+    if not joint:
+        design = physical.reshape(-1, m)
+        return (
+            (design.conj().T @ design).real,
+            (design.conj().T @ residual.ravel()).real,
+            np.vdot(residual, residual).real,
+        ), None
+
+    source = transfer * (arrival * scale)[..., None]
+    design = np.concatenate((physical, residual[..., None], source), axis=-1)
+    flat = design.reshape(-1, design.shape[-1])
+    normal = (flat.conj().T @ flat).real
+    bank = event.kernel.source_operator
+    frequency = -1j * event.omega
+    direct_clock = frequency * pred + arrival * (bank.taper_edge @ event.source_taps)
+    coda_clock = (
+        frequency
+        * arrival
+        * coda
+        * (
+            (bank.coda_derivative @ event.source_taps)
+            + event.transfer * (event.late[..., 1:] @ h)
+        )
+    )
+    clocks = (np.stack((direct_clock, coda_clock), axis=-1) * scale[..., None]).reshape(
+        len(event.ids), -1, 2
+    )
+    ct = clocks.conj().transpose(0, 2, 1)
+    W = (ct @ clocks).real
+    rhs = (ct @ design.reshape(len(event.ids), -1, design.shape[-1])).real
+    penalty = np.mean(W[:, 0, 0]) * np.array([0.002, 0.004])
+    W += np.diag(penalty)
+    rhs[:, :, m] -= penalty * event.delays
+    source_prior = 0.0001 * np.mean(normal.diagonal()[m + 1 :])
+    normal[m + 1 :, m + 1 :] += np.eye(len(event.source_taps)) * source_prior
+    offset = event.source_taps - (event.kernel.source_lags == 0)
+    normal[m + 1 :, m] -= source_prior * offset
+    normal[m, m + 1 :] = normal[m + 1 :, m]
+    normal[m, m] += np.sum(penalty * event.delays**2) + source_prior * (offset @ offset)
+    return _schur(normal, W, rhs, m)
+
+
+def _schur(normal, W, rhs, m):
+    inv = np.linalg.solve(W, rhs)
+    columns = normal.shape[1]
+    schur = normal - rhs.reshape(-1, columns).T @ inv.reshape(-1, columns)
+    nc = m + 1
     source_step = np.linalg.solve(schur[nc:, nc:], schur[nc:, :nc])
     reduced = schur[:nc, :nc] - schur[:nc, nc:] @ source_step
     A = (reduced + reduced.T) / 2
@@ -479,10 +629,17 @@ def update(e, back, step):
     b = np.r_[-step, 1.0]
     src = S @ b
     tau = T @ np.r_[b, -src]
+    delays = np.clip(e.delays + tau, -3.0, 3.0)
+    if e.source_taps is not None:
+        taps = e.source_taps + src
+        return replace(
+            e,
+            delays=delays,
+            source_taps=taps,
+            transfer=e.kernel.source_operator.response @ taps,
+        )
     re, im = np.split(src, 2)
-    return replace(
-        e, delays=np.clip(e.delays + tau, -3.0, 3.0), transfer=e.transfer + re + 1j * im
-    )
+    return replace(e, delays=delays, transfer=e.transfer + re + 1j * im)
 
 
 def rf_spectrum(e):
@@ -494,14 +651,18 @@ def rf_spectrum(e):
 def receiver_functions(event):
     """Return deconvolved native SV receiver functions on a P-relative clock.
 
-    Output includes station identity and the estimated path delays. SV
-    polarity follows the rotation used for both observed and forward fields.
+    Output includes station identity and the estimated path delays. If FIR
+    source correction is fitted, its sample offsets and taps are stored on the
+    ensemble. SV polarity follows the rotation used for both observed and forward fields.
     The periodic FFT output is unwrapped to retain up to 40 s of negative
     lag, while keeping P at zero. Shaping and reference normalization are
     applied prior to converting back to time.
     """
     out = TimeSeriesEnsemble()
     out["source_id"] = event.source_id
+    if event.source_taps is not None:
+        out["source_lags"] = event.kernel.source_lags.tolist()
+        out["source_taps"] = event.source_taps.tolist()
     shift = min(int(round(40 / event.dt)), event.nfft // 2)
     spectrum = np.zeros((len(event.ids), event.nfft // 2 + 1), dtype=complex)
     spectrum[:, event.bins] = rf_spectrum(event)[:, 1]
@@ -635,6 +796,11 @@ def station_subset(event, index):
         decon=kernel.decon[selected],
         arrivals=kernel.arrivals[selected],
         phase=kernel.phase[selected],
+        source_operator=(
+            None
+            if kernel.source_operator is None
+            else kernel.source_operator.subset(selected)
+        ),
     )
     return replace(
         event,
@@ -666,8 +832,12 @@ def profiled_cost(event, h, nsteps=5, joint=True):
             _, back = eliminate(event, h)
             event = update(event, back, np.zeros_like(h))
     p = phases(event)
-    predicted = (event.early + event.late * p[:, 1:2, :, None]) @ np.r_[1.0, h]
-    residual = event.observed - predicted * event.transfer * p[:, 0:1, :]
+    if event.source_taps is None:
+        predicted = (event.early + event.late * p[:, 1:2, :, None]) @ np.r_[1.0, h]
+        predicted = predicted * event.transfer * p[:, 0:1, :]
+    else:
+        predicted, _, _ = _fir_prediction(event, h, p)
+    residual = event.observed - predicted
     residual *= event.decon * event.weight
     return float(np.vdot(residual, residual).real)
 
@@ -883,3 +1053,107 @@ def prepare_bag(client, bag, *, load_kernel=None):
         for part, count in zip(partitions, lengths)
         for index in range(count)
     ]
+
+
+def reference_information(event, *, joint=True):
+    """Return the reduced structural normal matrix at the reference model.
+
+    Map over prepared events before fitting. The calculation uses geometry,
+    kernels and pre-event weights, and ignores measured amplitudes, fitted
+    spectra and station delays. Sum matrices within each independent
+    illumination group before passing them to :func:`illumination`.
+    """
+    if not isinstance(event, Event):
+        raise TypeError("expected a prepared Event")
+    taps = event.kernel.source_lags
+    flat = replace(
+        event,
+        observed=event.early[..., 0] + event.late[..., 0],
+        delays=np.zeros_like(event.delays),
+        transfer=np.ones_like(event.transfer),
+        source_taps=None if taps is None else (taps == 0).astype(float),
+    )
+    normal = eliminate(flat, np.zeros(flat.early.shape[-1] - 1), joint)[0][0]
+    return normal.copy()
+
+
+def illumination(
+    model, modes, projection, sector_information, *, damping=0.01, penalty=None
+):
+    """Diagnose resolution and directional concentration at model points.
+
+    Supply the fit's modes and damping or explicit positive penalty. Each
+    row of `projection` maps the shared coefficients to one physical value.
+    For example, use a row of sampled basis functions at a point, with
+    zeros in the columns of the other interface. Supply one summed
+    :func:`reference_information` matrix per sector in a three-dimensional
+    array. Decide on sectors from acquisition geometry before examining the
+    image. Identical incidence directions belong to the same sector.
+
+    For projection row b and the regularized reference normal matrix H,
+    relative_scale is sqrt(b H^-1 b.T). The score divides the signed
+    estimate by this scale. It ranks candidates under the linearized
+    model and assumed noise metric. Neither the scale nor the score is a
+    calibrated geological uncertainty or detection probability. Use the
+    estimate itself for amplitude and compare flat controls.
+
+    information_fraction measures the variance reduction relative to the
+    prior. effective_sectors is the inverse concentration of nonnegative
+    sector contributions b H^-1 A_sector H^-1 b.T. Zero indicates no
+    measured support. Uneven angular sampling, repeated paths or coherent
+    noise can reduce independent coverage further.
+    """
+    basis, damping, penalty = _fit_config(modes, penalty, 1, damping)
+    h = _real_array(model, "model")
+    points = _real_array(projection, "projection")
+    groups = _real_array(sector_information, "sector_information")
+    n = len(basis)
+    if h.shape != (n,) or points.ndim != 2 or points.shape[1] != n or not len(points):
+        raise ValueError("model and projection must match the number of modes")
+    if groups.ndim != 3 or not len(groups) or groups.shape[1:] != (n, n):
+        raise ValueError("expected one square normal matrix per sector")
+    scale = np.max(np.abs(groups), axis=(1, 2))
+    tol = 100 * n * np.finfo(float).eps * scale
+    if np.any(
+        np.max(np.abs(groups - groups.transpose(0, 2, 1)), axis=(1, 2)) > tol
+    ) or np.any(np.linalg.eigvalsh(groups)[:, 0] < -tol):
+        raise ValueError("sector information must be symmetric positive semidefinite")
+    normal = groups.sum(axis=0)
+    if penalty is None:
+        penalty = basis * damping * np.mean(normal.diagonal())
+    if np.any(penalty <= 0):
+        raise ValueError("illumination requires positive regularization")
+    # One factorization, with the grid in blocks to limit intermediate storage.
+    from scipy.linalg import cho_factor, cho_solve
+
+    factor = cho_factor(normal + np.diag(penalty))
+    estimate = points @ h
+    sigma = np.empty(len(points))
+    fraction = np.empty_like(sigma)
+    effective = np.empty_like(sigma)
+    for start in range(0, len(points), 2048):
+        sl = slice(start, start + 2048)
+        b = points[sl]
+        prior = np.sum(b**2 / penalty, axis=1)
+        if np.any(prior <= 0):
+            raise ValueError("each projection row must have nonzero support")
+        u = cho_solve(factor, b.T).T
+        variance = np.sum(u * b, axis=1)
+        sigma[sl] = np.sqrt(variance)
+        fraction[sl] = np.clip(1 - variance / prior, 0.0, 1.0)
+        total = np.zeros(len(b))
+        squared = np.zeros(len(b))
+        for matrix in groups:
+            contribution = np.maximum(np.sum((u @ matrix) * u, axis=1), 0.0)
+            total += contribution
+            squared += contribution**2
+        effective[sl] = np.divide(
+            total**2, squared, out=np.zeros_like(total), where=squared > 0
+        )
+    return dict(
+        estimate=estimate,
+        relative_scale=sigma,
+        score=estimate / sigma,
+        information_fraction=fraction,
+        effective_sectors=effective,
+    )
