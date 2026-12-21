@@ -25,6 +25,7 @@ from mspasspy.algorithms.rf_array_wavelet import (
     estimate_array_wavelets,
 )
 from mspasspy.algorithms.rf_p_detection import PDetectionConfig, _p_detection
+from mspasspy.algorithms.rf_quality import _finite_real
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
 from mspasspy.ccore.seismic import (
     DoubleVector,
@@ -36,15 +37,6 @@ from mspasspy.ccore.seismic import (
 from mspasspy.ccore.utility import Metadata, MsPASSError, dmatrix
 
 
-def _finite(value):
-    if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
-        return False
-    try:
-        return isfinite(value)
-    except OverflowError:
-        return False
-
-
 def _window(values, name):
     try:
         start, stop = values
@@ -52,7 +44,7 @@ def _window(values, name):
         raise ValueError(
             f"{name} must contain two finite increasing endpoints"
         ) from exc
-    if not (_finite(start) and _finite(stop) and start < stop):
+    if not (_finite_real(start) and _finite_real(stop) and start < stop):
         raise ValueError(f"{name} must contain two finite increasing endpoints")
     return float(start), float(stop)
 
@@ -71,7 +63,7 @@ def _identity(datum, key):
         return None
     if isinstance(value, str) and not value.strip():
         return None
-    if isinstance(value, Real) and not _finite(value):
+    if isinstance(value, Real) and not _finite_real(value):
         return None
     try:
         hash(value)
@@ -124,7 +116,7 @@ def audit_rf_input(datum, *, flat_seconds=1.0, extreme_samples=4, gap_key="gaps"
     """
     if not isinstance(datum, (TimeSeries, Seismogram)):
         raise TypeError("datum must be a TimeSeries or Seismogram")
-    if not _finite(flat_seconds) or flat_seconds <= 0:
+    if not _finite_real(flat_seconds) or flat_seconds <= 0:
         raise ValueError("flat_seconds must be finite and positive")
     if not isinstance(extreme_samples, Integral) or extreme_samples < 2:
         raise ValueError("extreme_samples must be an integer of at least two")
@@ -138,7 +130,7 @@ def audit_rf_input(datum, *, flat_seconds=1.0, extreme_samples=4, gap_key="gaps"
         return reject("dead")
     if _gapped(datum, gap_key):
         return reject("gapped")
-    if not (_finite(datum.t0) and _finite(datum.dt) and datum.dt > 0):
+    if not (_finite_real(datum.t0) and _finite_real(datum.dt) and datum.dt > 0):
         return reject("invalid_clock")
     values = np.atleast_2d(np.asarray(datum.data))
     ncomp = 1 if isinstance(datum, TimeSeries) else 3
@@ -283,14 +275,16 @@ def rf_event_precision(
             raise ValueError("require one event and distinct physical stations")
         stations.add(station)
         value = tr[leverage_key] if tr.is_defined(leverage_key) else None
-        if not _finite(value) or value < 0:
+        if not _finite_real(value) or value < 0:
             raise ValueError(f"invalid station leverage at member {i}")
         if value == 0:
             omitted.append(i)
             continue
         if not tr.time_is_relative() or _gapped(tr, "gaps"):
             raise ValueError(f"require ungapped P-relative data at member {i}")
-        if not (_finite(tr.t0) and _finite(tr.dt) and tr.dt > 0 and tr.npts >= 3):
+        if not (
+            _finite_real(tr.t0) and _finite_real(tr.dt) and tr.dt > 0 and tr.npts >= 3
+        ):
             raise ValueError(f"invalid sample grid at member {i}")
         used.append(i)
         intervals.append(tr.dt)
@@ -425,7 +419,7 @@ def prepare_rf_event(
         raise ValueError("supply exactly one of min_p_snr and p_detection")
     if p_detection is not None and not isinstance(p_detection, PDetectionConfig):
         raise TypeError("p_detection must be a PDetectionConfig")
-    if min_p_snr is not None and (not _finite(min_p_snr) or min_p_snr < 0):
+    if min_p_snr is not None and (not _finite_real(min_p_snr) or min_p_snr < 0):
         raise ValueError("min_p_snr must be finite and nonnegative")
     if (
         isinstance(min_stations, (bool, np.bool_))
@@ -514,14 +508,14 @@ def prepare_rf_event(
             rejected[i] = "gapped"
             continue
         start, interval = datum.t0, datum.dt
-        if not (_finite(start) and _finite(interval) and interval > 0):
+        if not (_finite_real(start) and _finite_real(interval) and interval > 0):
             rejected[i] = "invalid_clock"
             continue
         arrival = None
         if not datum.time_is_relative():
             if arrival_key is not None and datum.is_defined(arrival_key):
                 arrival = datum[arrival_key]
-            if not _finite(arrival):
+            if not _finite_real(arrival):
                 rejected[i] = "missing_or_invalid_arrival"
                 continue
             start -= float(arrival)
@@ -1028,7 +1022,12 @@ def _full_source_lag_range(qc, dt):
     wavelet_t0 = qc.get("gid_wavelet_t0")
     analysis_samples = qc.get("gid_analysis_samples")
     wavelet_samples = qc.get("gid_wavelet_samples")
-    if not (_finite(dt) and dt > 0 and _finite(analysis_t0) and _finite(wavelet_t0)):
+    if not (
+        _finite_real(dt)
+        and dt > 0
+        and _finite_real(analysis_t0)
+        and _finite_real(wavelet_t0)
+    ):
         return None
     if (
         any(

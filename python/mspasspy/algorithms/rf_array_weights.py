@@ -8,17 +8,10 @@ from numbers import Integral, Real
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .rf_quality import _finite_real
+
 _EARTH_RADIUS_KM = 6371.0
 _DT_RELATIVE_TOLERANCE = 1e-6
-
-
-def _finite_real(value):
-    if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
-        return False
-    try:
-        return isfinite(value)
-    except OverflowError:
-        return False
 
 
 @dataclass(frozen=True)

@@ -26,7 +26,7 @@ def _pair(value, name):
     return limits
 
 
-def _taper(rows):
+def _demean_and_taper(rows):
     return (rows - rows.mean(axis=-1, keepdims=True)) * tukey(rows.shape[-1], alpha=0.1)
 
 
@@ -55,26 +55,28 @@ def _window_filter(rows, sos):
     return sosfiltfilt(sos, centered, padlen=min(rows.shape[-1] - 1, 27))
 
 
-def _align(template, trace, times, fit, shifts, sos=None):
-    """Return signed correlation, gain and lag of trace relative to template."""
-    source = times[fit]
+def _shift_candidates(template, times, source, shifts, sos):
     candidates = _resample(template, times, (source[None] - shifts[:, None]).ravel())
-    candidates = candidates.reshape(len(shifts), len(source))
-    candidates = _window_filter(candidates, sos)
-    target = _window_filter(trace[fit], sos)
+    candidates = _window_filter(candidates.reshape(len(shifts), len(source)), sos)
+    return candidates, np.sqrt(np.einsum("ij,ij->i", candidates, candidates))
+
+
+def _align(template, trace, times, source, shifts, candidates, lengths, sos=None):
+    """Return lag, signed correlation and gain relative to the template."""
+    target = _window_filter(trace, sos)
     target_norm = np.linalg.norm(target)
     if target_norm == 0:
         return 0.0, 0.0, 0.0
-    energy = np.einsum("ij,ij->i", candidates, candidates)
     correlation = np.divide(
         candidates @ target,
-        np.sqrt(energy) * target_norm,
+        lengths * target_norm,
         out=np.zeros(len(shifts)),
-        where=energy > 0,
+        where=lengths > 0,
     )
     absolute = np.abs(correlation)
     best = int(np.argmax(absolute))
     lag = shifts[best]
+    fitted = candidates[best]
     if 0 < best < len(shifts) - 1:
         before, center, after = absolute[best - 1 : best + 2]
         left, right = lag - shifts[best - 1], shifts[best + 1] - lag
@@ -90,8 +92,7 @@ def _align(template, trace, times, fit, shifts, sos=None):
                 trial_norm
                 and abs(trial @ target) / (trial_norm * target_norm) >= absolute[best]
             ):
-                lag, candidates[best] = refined, trial
-    fitted = candidates[best]
+                lag, fitted = refined, trial
     length = np.linalg.norm(fitted)
     if length == 0:
         return float(lag), 0.0, 0.0
@@ -121,7 +122,14 @@ def _beam(rows, band_rows, times, fit, shifts, snr, quality, sos):
     quality = quality / quality.max()
     trace = band_rows[:, fit]
     unit = trace / np.linalg.norm(trace, axis=1, keepdims=True)
-    score = np.abs(unit @ unit.T).sum(axis=1)
+    # Keep the exact all-station medoid while bounding matrix workspace.
+    score = np.empty(len(unit))
+    block = max(1, 1_048_576 // len(unit))
+    for start in range(0, len(unit), block):
+        section = slice(start, start + block)
+        similarities = unit[section] @ unit.T
+        np.abs(similarities, out=similarities)
+        score[section] = similarities.sum(axis=1)
     best = np.flatnonzero(np.isclose(score, score.max(), rtol=1e-13, atol=1e-13))
     best = best[snr[best] == snr[best].max()]
     if len(best) > 1:
@@ -140,14 +148,18 @@ def _beam(rows, band_rows, times, fit, shifts, snr, quality, sos):
     template = orient * rows[candidate] / strength[candidate]
     band = orient * band_rows[candidate] / strength[candidate]
     ess = 1.0
+    fit_time = times[fit]
     for _ in range(_ITERATIONS):
         aligned, residual, weight = [], [], []
+        candidates, lengths = _shift_candidates(band, times, fit_time, shifts, None)
         for row, filtered, rel, q in zip(rows, band_rows, reliability, quality):
-            lag, corr, gain = _align(band, filtered, times, fit, shifts)
+            lag, corr, gain = _align(
+                band, filtered[fit], times, fit_time, shifts, candidates, lengths
+            )
             if abs(corr) < _MIN_COHERENCE or gain == 0:
                 continue
             change = _resample(row, times, times + lag) / gain
-            filtered_change = _resample(filtered, times, times[fit] + lag) / gain
+            filtered_change = _resample(filtered, times, fit_time + lag) / gain
             aligned.append(change)
             residual.append(_rms(filtered_change - band[fit]))
             weight.append(rel * q)
@@ -355,14 +367,14 @@ def estimate_array_wavelets(
     sos = butter(4, band, btype="bandpass", fs=1 / dt, output="sos")
 
     source, local_scale = _scaled(wavelets)
-    source = _taper(source)
+    source = _demean_and_taper(source)
     if np.any(np.max(np.abs(source), axis=1) == 0):
         raise ValueError("every target source must have nonzero tapered energy")
     local_scale = local_scale[:, 0]
     noise_rows, noise_scale = _scaled(noise)
     noise_scale = noise_scale[:, 0]
     count = noise.shape[1] // m
-    pre = _taper(noise_rows[:, : count * m].reshape(n, count, m))
+    pre = _demean_and_taper(noise_rows[:, : count * m].reshape(n, count, m))
     noise_rms = _rms(pre.reshape(n, -1))
     local_rms = np.array([_rms(row[use]) for row, use in zip(source, native_fit)])
     with np.errstate(divide="ignore"):
@@ -408,6 +420,7 @@ def estimate_array_wavelets(
         norm = _rms(aligned[:, fit])
         use = norm > 0
         simple = (aligned[use] / norm[use, None]).mean(axis=0) if use.any() else None
+        cached_fit = None
         for i in held:
             if simple is not None:
                 mean = _resample(simple, common, time[i])
@@ -433,10 +446,26 @@ def estimate_array_wavelets(
             if np.count_nonzero(target_fit) < 4:
                 continue
             early_samples, early_scale = _scaled(wavelets[i, early])
-            fit_samples = _resample(early_samples, early_time, common[target_fit])
-            station = np.zeros(m)
-            station[target_fit] = fit_samples - fit_samples[0]
-            lag, corr, gain = _align(shared, station, common, target_fit, shifts, sos)
+            fit_time = common[target_fit]
+            fit_samples = _resample(early_samples, early_time, fit_time)
+            # Neighboring targets usually have identical fit support.
+            # Keep only the last candidate bank so workspace stays bounded.
+            fit_bounds = (fit_time[0], fit_time[-1])
+            if fit_bounds != cached_fit:
+                candidates, lengths = _shift_candidates(
+                    shared, common, fit_time, shifts, sos
+                )
+                cached_fit = fit_bounds
+            lag, corr, gain = _align(
+                shared,
+                fit_samples - fit_samples[0],
+                common,
+                fit_time,
+                shifts,
+                candidates,
+                lengths,
+                sos,
+            )
             result["lag"][i] = lag
             result["correlation"][i] = corr
             physical_gain = gain * early_scale.item()

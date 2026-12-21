@@ -2976,519 +2976,39 @@ weights in production. Compare target and nearby background in the migrated
 image under comparable fold and coverage.
 
 
-Checking for bias from reusing the coda
-"""""""""""""""""""""""""""""""""""""""
-
-When the samples used to estimate coherence also enter the stack,
-chance agreement can increase the stacked power. This can happen even
-when the station set, illumination and distribution of effective fold
-are identical. The following example enumerates all eight assignments
-of independent random polarities to three stations with a common pulse.
-The expected signed stack is zero by symmetry.
-
-.. code-block:: python
-
-   from itertools import product
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import rf_array_weights
-
-   # Each row is a possible assignment of independent station polarities.
-   signs = np.array(list(product([-1.0, 1.0], repeat=3)))
-   time = np.arange(0.0, 120.0, 0.1)
-   pulse = np.exp(-((time - 55.0) / 2.0) ** 2)
-   shares = []
-   for sign in signs:
-       estimate = rf_array_weights(
-           sign[:, None] * pulse,
-           0.1, 0.0, [0.0, 0.0, 0.0], [-0.5, 0.0, 0.5],
-           illumination=np.ones(3),
-       )
-       weights = estimate["weights"]
-       shares.append(weights / weights.sum())
-
-   # Rows choose the data to stack. Columns choose the weight estimate.
-   amplitudes = signs @ np.asarray(shares).T
-   reuse_power = np.mean(np.diag(amplitudes) ** 2)
-   independent_power = np.mean(amplitudes ** 2)
-   np.testing.assert_allclose(
-       independent_power, np.mean(np.sum(np.square(shares), axis=1))
-   )
-   assert reuse_power > independent_power
-
-The diagonal pairs each stack with its own coherence weights. Averaging
-over the entire matrix instead pairs every stack with every possible
-weight vector, so the weights and polarities are independent. Both
-comparisons use each weight vector equally often. With the default
-configuration the mean squared amplitude is about 0.65 on the diagonal
-and 0.38 over the entire matrix.
-
-For a migration check, draw two independent sets of station polarities
-per event. Migrate the first signed gather twice, once with weights
-estimated on that gather and once with weights estimated on the other
-signed gather. Hold the station mask, ray geometry, aperture and
-illumination fixed. Repeat the draws and compare the resulting image
-power on common support. Random signs disrupt coherent noise as well
-as conversions, so this diagnostic cannot supply a correction factor
-for observed amplitudes. Check repeatability on independent events
-before interpreting larger amplitudes as better recovery.
-
-
-Comparing precision across events
-"""""""""""""""""""""""""""""""""
-
-Use the experimental ``rf_event_precision`` on one event at a time
-after deconvolution. Supply a database gather of P-relative SH/SV/L
-receiver functions or an ensemble of their SH components. Preserve a
-common shaping wavelet, amplitude convention, sampling and processing
-window across events. Store each station's nonnegative full-depth
-migration leverage on the matching member, joining by record ID.
-Use the same membership and geometry for the event image. Station
-identifiers must distinguish physical sites. For example:
-
-.. code-block:: python
-
-   from mspasspy.algorithms.rf_event import rf_event_precision
-
-   estimates = rf_event_precision(
-       gather, event_key="source_id", station_key="site_id",
-       leverage_key="native_illumination", window=(30.0, 98.0),
-   )
-   candidate_precision = estimates["joint"]
-
-The function interpolates transverse RFs on a common time grid and
-removes their individual means. If :math:`C` is the resulting population
-covariance across stations and :math:`a` is the vector of leverage
-shares, ``joint`` returns :math:`1/(a^T C a)`. Compare with ``diagonal``
-(independent stations), ``uniform`` (equal illuminated station shares),
-and ``effective_stations`` (unit independent variance). Check the indices
-of dead and zero-leverage records. At least two illuminated stations
-are required. A vanishing stack power does not establish a noiseless
-image. Inspect low powers, sign conventions and station coverage before
-combining events.
-
-Use these factors across normalized event images, masking unsupported
-samples before normalizing the event shares. Recompute the same
-weighted stack for synthetic calibration pulses. This scalar proxy
-omits ray-dependent time shifts and differences in local aperture
-coverage. Transverse energy may contain anisotropic or dipping
-conversions. Compare against equal event shares on independent
-earthquakes and check the effective event fold within every image.
-A quiet transverse stack can coincide with an SV image that agrees
-with a reference at one depth and has the opposite polarity at another.
-Check the signed response and adjacent backgrounds separately at each
-depth. Avoid adopting a single event factor across the volume from
-transverse power alone. Do not use this estimate to reject a trace
-automatically.
-
-
-Limiting concentration within an aperture or an event stack
-"""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
-
-The same stations can contribute to an aperture even when a few of them
-carry most of its weight. To bound this effect, compare the proposed
-weights to the original positive weights on the same support.
-``limit_weight_concentration`` returns normalized shares.
-
-.. code-block:: python
-
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import limit_weight_concentration
-
-   # Three supported receivers and one outside the aperture.
-   native = np.array([1., 1., 1., 0.])
-   proposed = np.array([8., 1., 1., 0.])
-   result = limit_weight_concentration(native, proposed,
-                                       min_effective_fraction=0.8)
-   adjusted = result["shares"] * native.sum()
-   assert result["effective_fold"] >= 0.8 * 3 - 1.e-12
-   assert adjusted[-1] == 0.0
-
-The function mixes the two normalized distributions and retains as much
-of the proposal as the requested fold allows. For normalized shares
-:math:`s_i`, effective fold is :math:`1/\sum_i s_i^2`. The example uses
-80 percent of the original effective fold, an illustrative choice.
-A weight of zero in only one input is a support change. Resolve exclusions
-before applying this bound.
-
-When related earthquakes should count as one source family, sum the
-event weights within each family before calling the function. Pass
-arrays shaped as families by image points, with zero mass for absent
-families. Use the returned ``mixing_fraction`` to combine the original
-and proposed event stacks at each point, after normalizing each stack
-by its own weight sum. For example, if two events belong to the first
-family and one to the second, the family masses are the sums of weights
-for those two groups. Averaging the event amplitudes within each group
-first would define a different estimator. Recompute the bound on each
-subset in a split or deletion test. The bound controls concentration
-only. Inspect illumination, directional coverage and image repeatability
-separately.
-
-
-Checking noise after a change in event weights
-""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
-
-Preserving effective fold can still give a noisy event more influence.
-For independent errors of equal variance, the variance of a weighted
-mean scales as the reciprocal of effective fold. Unequal noise levels
-or correlated errors change that relationship.
-
-Check the proposed shares on an independent noise probe migrated with
-the same operator. For each event multiply its signed probe image by
-its normalized share. Squaring each contribution before summing gives
-the energy from individual events. Squaring the sum also includes
-cross terms between events. Positive cross terms indicate reinforcement
-in aggregate, while negative values indicate cancellation.
-
-.. code-block:: python
-
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import limit_weight_concentration
-
-   # Rows are events, columns are the same supported image points.
-   probe = np.array([[3., -3.], [1., 1.], [-1., -1.]])
-   reference = np.ones_like(probe)
-   proposed = np.array([[8., 8.], [1., 1.], [1., 1.]])
-   limited = limit_weight_concentration(
-       reference, proposed, min_effective_fraction=0.8, axis=0
-   )
-
-   def probe_energy(shares):
-       terms = shares * probe
-       by_event = np.sum(terms**2, axis=1)
-       total = np.sum(terms.sum(axis=0)**2)
-       return total, by_event, total - by_event.sum()
-
-   before = probe_energy(reference / reference.sum(axis=0))
-   after = probe_energy(limited["shares"])
-   assert np.all(limited["effective_fold"] >= 2.4 - 1.e-12)
-   assert after[0] > before[0]
-   assert after[1][0] > before[1][0]
-   assert after[2] < 0
-
-Here the first event contributes more noise even though the other two
-cancel. Compare the per-event changes on identical support and repeat
-the check on separate probes. In a volume, sum over all spatial and
-depth axes for each event. Exclude unsupported points before computing
-energies and report the coverage loss separately. A transverse component
-can contain real scattered or converted energy, so its response alone
-cannot establish that a weight improves the image.
-
-
-Estimating how RF noise propagates into an image
-""""""""""""""""""""""""""""""""""""""""""""""""
-
-A station can contribute to many image points. The same noise can
-cancel at one point and add coherently at another. To examine this,
-carry a perturbation of a whole event through the same RF solver and
-migration operator as the observations. ``rf_migration_noise_weights``
-takes the resulting **normalized noise images for one event**. Its
-weights act across events at each image point, after the station
-weights and the imaging geometry have been fixed.
-
-For example, select disjoint pre-P intervals with comparable noise
-levels, preserving timing across receivers and components within each
-interval. For each interval add and subtract the same perturbation in
-the analysis window. Keep the source, solver configuration, station
-selection and migration weights fixed. Take half the difference of
-the two RF solutions and migrate that signed response with the same
-geometry and normalization as the original RF. For a nonlinear imaging
-operator, take half the difference after migrating the two solutions.
-This odd response omits even nonlinear effects. Do not use the target
-image itself as a noise probe.
-
-At a supported cell let :math:`v` be the mean squared response over
-probes and eligible samples in a centered depth window. The precision
-factor is :math:`P=1/(1+v/s^2)` for a positive RMS floor :math:`s` in
-the same units. A zero response can indicate a dead solution, so the
-function flags it and uses a factor of one half. The illumination factor
-is :math:`q=\sqrt{2d/(d+m)}`, where :math:`d` is the migration
-denominator and :math:`m` its median over this event's supported cells.
-The product :math:`qP` gives less influence to a poorly illuminated
-image point. This differs from compensating for dense station sampling
-inside an aperture.
-
-The example uses two events with the same grid and two probes per
-event. The last axis is uniformly spaced depth. A half width of one
-includes the current sample and at most one neighbor on either side.
-Gaps contribute no samples or power.
-
-.. code-block:: python
-
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import rf_migration_noise_weights
-
-   illumination = np.array([[1., 2., 1.], [0., 2., 1.]])
-   noise = np.array([[[1., 2., 1.], [1., 1., 1.]],
-                     [[0., 1., 0.], [2., 1., 2.]]])
-   records = [
-       rf_migration_noise_weights(
-           probes, d, d > 0, rms_floor=1.0, half_width_samples=1
-       )
-       for probes, d in zip(noise, illumination)
-   ]
-   assert records[1]["depth_count"].tolist() == [0, 2, 2]
-   weights = np.stack([r["weights"] for r in records])
-   images = np.array([[2., 1., 0.], [0., 3., 1.]])
-   total = weights.sum(axis=0)
-   stack = np.divide(
-       (images * weights).sum(axis=0), total,
-       out=np.zeros_like(total), where=total > 0,
-   )
-   assert stack[0] == 2.0
-
-Choose a shared floor from separate calibration data and a window
-consistent with the pulse width and depth sampling. Keep a separate
-mask for points where ``total`` is zero. Check effective fold and test
-one probe on another before interpreting a smaller noise response.
-Different noise intervals can share a source of interference. A weak
-response can also mean the solver has lost sensitivity to conversions.
-Changing the event mix can change the lateral resolution even when
-the average amplitude of a known input is preserved. Before adopting
-the weights, migrate a laterally varying test signal through both the
-original and weighted apertures. Compare the recovered spatial pattern
-as well as the amplitude. Check the repeatability of observed images
-on independent events and adjacent depth intervals. This optional
-diagnostic does not change station selection or the default stack.
-
-
-One way to set a common scale is to compute the median power within
-each training event's supported volume, take its square root, and then
-take the median across training events. This gives each event one
-vote regardless of footprint size. Use the same solver, shaping and
-amplitude convention throughout. The result is a reference scale for
-the weights, not a calibrated noise standard deviation.
-
-.. code-block:: python
-
-   import numpy as np
-
-   def training_floor(events):
-       scales = []
-       for probe, support in events:
-           # One normalized, signed probe volume per training event.
-           data = np.asarray(probe, dtype=float)
-           mask = np.asarray(support)
-           if mask.dtype != bool or mask.shape != data.shape:
-               raise ValueError("Expected a matching boolean mask")
-           values = data[mask]
-           if values.size == 0 or not np.isfinite(values).all():
-               raise ValueError("Missing or invalid training support")
-           scales.append(np.sqrt(np.median(values**2)))
-       if not scales or not np.isfinite(scales).all() or min(scales) <= 0:
-           raise ValueError("Inspect empty or degenerate probe images")
-       return float(np.median(scales))
-
-   events = [(np.array([1., 1., 0.]), np.array([True, True, False])),
-             (np.array([3.]), np.array([True]))]
-   assert training_floor(events) == 2.0
-
-Keep this floor fixed on the test events. Re-estimating it separately
-for each test event would cancel any common amplitude multiplier on
-that event's probe. Recompute the floor when deleting a training event.
-
-Use a transverse RF passed through the SV imaging operator as a diagnostic
-probe. Keep its original sample times and
-station order. Check a control with the depth order of the supported
-probe samples reversed in each column. Compare the illumination factor
-alone and the precision factor alone against the product. A gain in the
-regional mean need not imply better lateral resolution.
-
-
-Calibrating depth-band repeatability
-""""""""""""""""""""""""""""""""""""
-
-Migrate isolated synthetic arrivals with the same geometry, grid and
-shaping used for observed RFs. Fix the target depth band and the two
-neighboring background bands before inspecting the images. Compare the
-same lateral nodes with adequate illumination in both split images and
-all three bands. Report the target and background scores without searching
-for a peak.
-
-A cosine calculated separately in each band can be large for matching
-sidelobes even when their amplitudes are small. A complementary check uses
-the signed cross-power between the split images in each band. Divide
-twice each cross-product by the total energy of both images across the
-three bands. Subtract the average of the background scores from the target
-score. Calculate this diagnostic on the signed fields and, separately,
-after subtracting the lateral mean at each depth. A planar synthetic
-conversion can have little lateral variation, so its score after lateral
-demeaning may be small even when its depth and amplitude are recovered.
-
-The arrays in this example contain only the fixed common support. The
-first axis identifies target, shallower background and deeper background.
-The second and third axes are the common lateral nodes and depth samples.
-A zero total energy leaves the score undefined.
-
-.. code-block:: python
-
-   import numpy as np
-
-   def split_cross_power(left, right):
-       energy = np.sum(left**2 + right**2)
-       if energy == 0:
-           return np.full(3, np.nan), np.nan
-       bands = 2 * np.sum(left * right, axis=(1, 2)) / energy
-       return bands, bands[0] - bands[1:].mean()
-
-   pulse = np.array([[1.0, -1.0], [2.0, -2.0]])
-   left = np.stack([pulse, 0.1 * pulse, 0.1 * pulse])
-   bands, contrast = split_cross_power(left, left)
-   np.testing.assert_allclose(bands, np.array([1.0, 0.01, 0.01]) / 1.02)
-   np.testing.assert_allclose(contrast, 0.99 / 1.02)
-   assert np.isnan(split_cross_power(left * 0, left * 0)[1])
-
-Use this supplemental diagnostic alongside the separate band scores and
-inspect pulse recovery at the prescribed depths. Validation still requires
-repeatable target structure relative to both background bands on independent
-observed events under comparable illumination.
-
-
-Predicting a conversion on held-out events
-""""""""""""""""""""""""""""""""""""""""""
-
-A horizontal layer with constant conversion amplitude can produce lateral
-structure through the aperture and ray geometry alone. For each event
-group, forward model a unit conversion at each of the three band centers.
-Use the appropriate incident slowness, conversion path, sample clock and
-shaping wavelet for each station. Migrate each synthetic layer separately
-on that group's actual rays. Translating a target image in depth gives
-the wrong moveout and illumination for the neighboring layers.
-
-For the same array layout as above, put each unit response in its own
-band of ``train_kernel`` or ``test_kernel``. Fit one signed amplitude per
-band in the training group and predict the held-out group with its own
-kernels. The score measures the reduction in squared prediction error
-relative to predicting zero, divided by the observed energy over all
-three test bands. A negative value means the prediction increased error.
-
-.. code-block:: python
-
-   import numpy as np
-
-   def conversion_prediction(train, train_kernel, test, test_kernel, lateral=False):
-       axes = (1, 2)
-       power = np.sum(train_kernel**2, axis=axes, keepdims=True)
-       if np.any(power == 0):
-           return np.full(3, np.nan)
-       scale = np.sum(train * train_kernel, axis=axes, keepdims=True) / power
-       prediction = scale * test_kernel
-       if lateral:
-           test = test - test.mean(axis=1, keepdims=True)
-           prediction = prediction - prediction.mean(axis=1, keepdims=True)
-       energy = np.sum(test**2)
-       if energy == 0:
-           return np.full(3, np.nan)
-       return np.sum(test**2 - (test - prediction)**2, axis=axes) / energy
-
-   train_kernel = np.ones((3, 2, 2))
-   test_kernel = train_kernel * np.array([1.0, 2.0])[None, :, None]
-   train = train_kernel * np.array([0.5, 0.0, 0.0])[:, None, None]
-   test = 0.5 * test_kernel
-   scores = conversion_prediction(train, train_kernel, test, test_kernel)
-   np.testing.assert_allclose(scores, [1 / 3, 0, 0])
-
-Swap the groups and report both directions. Refit the training scales
-when omitting a source family for uncertainty estimates. Compare the
-target with both flanks before and after lateral demeaning. A strong
-regional prediction alone cannot establish lateral resolution. Keep
-the test images out of weight selection and depth calibration.
-
-
-Checking whether the aperture resolves moveout
-""""""""""""""""""""""""""""""""""""""""""""""
-
-A conversion with very little differential moveout can resemble a
-reverberation at constant delay from the direct P. Subtracting a common
-trace then removes energy from both. Use ``rf_moveout_resolution`` to
-assess this ambiguity before applying a common-trace subtraction.
-
-For one position, let each station see an identical pulse shifted by
-its modeled delay. After removing the weighted mean trace, the fraction
-of weighted pulse energy left is one minus the weighted average of the
-pulse autocorrelation over all station pairs. The calculation uses
-zero padding and approximates fractional lags by linear interpolation
-of the autocorrelation. Supply the actual RF shaping pulse and the
-station weights of each aperture you want to compare. Exclude a station
-by giving it zero weight. Pass finite differential times in seconds
-with the same station order as the columns of the weight matrix.
-
-.. code-block:: python
-
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import rf_moveout_resolution
-
-   # Two stations and two trial positions. The first has no moveout.
-   delays = np.array([[40.0, 60.0], [40.0, 61.0]])
-   pulse = np.array([0.0, 1.0, 0.0])
-   apertures = np.array([[1.0, 1.0], [1.0, 0.0]])
-   fraction = rf_moveout_resolution(delays, pulse, 0.05, apertures)
-   np.testing.assert_allclose(fraction, [[0.0, 0.5], [0.0, 0.0]])
-
-The first aperture can distinguish the separated impulses at the second
-position. The single-station aperture loses the entire pulse at both
-positions. A wider pulse can change this result. Real receivers can
-differ in amplitude, waveform and path. This calculation predicts a
-geometric limitation under the common-pulse model. It does not measure
-the presence of a conversion, set an acceptance threshold, or change
-the RF weights. Dividing amplitudes by a small returned fraction can
-severely amplify noise.
-
-
-At a single station, the rows can instead represent independent
-earthquake families. Use one delay per family and trial depth, measured
-relative to that family's direct P. This tests whether subtracting a
-station waveform at fixed lag would also remove a predicted conversion.
-For example, compare two sets of events with the same count and a
-different spread of predicted delays.
-
-.. code-block:: python
-
-   import numpy as np
-   from mspasspy.algorithms.rf_array_weights import rf_moveout_resolution
-
-   time = np.arange(-240, 241) * 0.05
-   u = (np.pi * 0.125 * time) ** 2
-   pulse = (1 - 2 * u) * np.exp(-u)
-   delays = np.array([44.0, 44.1, 44.2, 42.0, 45.0, 48.0])[:, None]
-   groups = np.array([[1, 1, 1, 0, 0, 0], [0, 0, 0, 1, 1, 1]])
-   fraction = rf_moveout_resolution(delays, pulse, 0.05, groups)[:, 0]
-   assert fraction[0] < fraction[1]
-
-With independent equal-variance white noise, equal weights and a
-known common pulse amplitude pattern, removing the mean also projects
-the signal template. For equal amplitudes the standard error of a
-fitted common amplitude increases by a factor of :math:`1/\sqrt{R}`
-relative to a known, removable station contribution. At zero resolution
-the two terms cannot be separated this way. This calculation uses the
-mean of all records. Subtracting the mean of the *other* records from
-each of :math:`n` records scales the residual by :math:`n/(n-1)`.
-Neither prediction is a migrated image gain.
-
-A reverberation correction that stretches time by ray parameter
-changes pulse widths as well as delays. In that case, transform the
-full synthetic traces through the proposed correction and migration
-before using it on observed data. Check amplitude retention and
-adjacent depth bands on the same paths. A repeatable early H–κ stack
-alone cannot establish late signal preservation.
-
-For a plane wave, use the dot product of each station's horizontal
-offset in km and the trial slowness offset in s/km as its delay. Both
-vectors must use the same coordinate axes. As a check, a continuous
-Gaussian aperture of standard deviation :math:`\sigma` along the
-slowness offset and a Ricker pulse of peak frequency :math:`f_0`
-give the following fraction of energy in the weighted mean trace:
-
-.. math::
-
-   1 - R = \left[1 + 2(\pi f_0 \sigma |\Delta u|)^2\right]^{-5/2}.
-
-Here :math:`R` is the residual energy fraction returned by
-``rf_moveout_resolution``. The expression follows by averaging the
-squared Gaussian aperture response over the Ricker power spectrum.
-A finite, irregular array can give different results in different
-directions. Use the actual receiver offsets and weights to evaluate
-that case. This energy fraction does not describe the time at which
-a migration operator samples each slowness branch.
+Testing a stack against noise
+"""""""""""""""""""""""""""""
+
+A weight estimated from the same coda samples that enter a stack can
+amplify chance agreement. Hold out complete events or disjoint station
+groups when selecting windows and weights. Keep the support, taper,
+shaping, gain and polarity fixed in every comparison. Always include a
+uniform-weight control and propagate independent pre-P noise through the
+same processing. Repeating a trace under another identifier adds no
+independent information.
+
+* Use :func:`~mspasspy.algorithms.rf_array_weights.rf_moveout_resolution`
+  with predicted delays, a sampled shaping pulse, and the actual aperture
+  to check whether the array resolves differential moveout.
+* :func:`~mspasspy.algorithms.rf_event.rf_event_precision` estimates a
+  whole-event precision from transverse energy and migration leverage.
+  Transverse energy can include coherent scattering. Check the estimate
+  against migrated noise before using it to pool events.
+* :func:`~mspasspy.algorithms.rf_array_weights.rf_migration_noise_weights`
+  uses normalized signed noise images, the original denominator, a fixed
+  support mask and a depth-window RMS floor. Give unsupported cells zero
+  contribution in both numerator and denominator. Retain an explicit
+  support mask so a missing cell cannot be mistaken for zero signal.
+* Use :func:`~mspasspy.algorithms.rf_array_weights.limit_weight_concentration`
+  along the station or event axis to preserve a chosen fraction of the
+  original effective fold. Inspect the largest weight and the number of
+  independent earthquakes as well as the nominal fold.
+
+For independent zero-mean noise with variances :math:`v_e`, the variance
+of a normalized stack is :math:`\sum_e w_e^2 v_e/(\sum_e w_e)^2`. Shared
+noise adds cross terms. Compare signed images from disjoint events and
+measure false peaks on the full search grid. A large local maximum inside
+a weakly illuminated region can also occur on a flat reference model.
 
 
 Estimating a P source wavelet from an array
@@ -3627,136 +3147,16 @@ before changing production settings.
 
 
 Checking the beam with disjoint station groups
-""""""""""""""""""""""""""""""""""""""""""""""
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Use the experimental ``estimate_array_wavelet_consensus`` when you want to
-check how much the fitted P waveform depends on the choice of training
-stations. It takes the same inputs as ``estimate_array_wavelets`` and
-requires exactly five populated station groups. Keep repeated records
-from the same station together. Distribute the aperture across the groups
-if you want to compare estimates with similar illumination.
-
-For each held group, divide the other four groups into two pairs in all
-three possible ways. Each pair supplies a separate prediction of the
-incident P wave at the receiver. A signed, energy-normalized inner product
-penalizes differences in waveform, polarity and amplitude. A failed
-prediction or a fit at a positive search limit gives that comparison
-zero weight. Both predictions use the held receiver's early P to fit
-gain and lag. They can also share source-side coda or coherent noise.
-
-The median of the three nonnegative scores controls how much of the
-array correction to apply. An unusable fit from the full set of training
-stations sets this median to zero. The returned ``consensus`` wavelet
-equals the **original input** plus ``agreement`` times the difference
-between ``robust`` and ``local``. At zero agreement the input is preserved,
-including its original mean and ends. At unit agreement the correction
-still retains the difference between the original and tapered inputs.
-
-.. code-block:: python
-
-   from mspasspy.algorithms.rf_array_wavelet import estimate_array_wavelet_consensus
-
-   # Reuse the synthetic records above, with one record per station.
-   five_groups = np.arange(n) % 5
-   checked = estimate_array_wavelet_consensus(direct, noise, dt, starts, five_groups)
-   assert checked["pair_agreement"].shape == (n, 3)
-   keep = checked["agreement"] == 0
-   np.testing.assert_array_equal(checked["consensus"][keep], direct[keep])
-
-To use this result with either GID solver, set ``samples`` in
-``external_source`` above to ``checked["consensus"][i]``. This check
-calls the beam estimator eleven times per event. Use ``agreement`` to
-inspect the stability of the fitted predictions. It is neither a
-probability of a correct source estimate nor a reason to reject a trace
-by itself. A stable source estimate can still yield a poor RF. Check
-solver convergence, zero outputs and independent image repeatability.
-
-**Predicting a later part of the incident P wave**
-
-Two beams can agree on the direct pulse and still predict the coda
-poorly. To check how much of a later segment transfers across receivers,
-set an optional P-relative ``prediction_window`` after the fit window.
-Choose the interval before inspecting the results. It must cover at
-least four native samples per station. Both windows must avoid the
-tapered ends of the input. Keep the prediction interval within the
-incident-wavelet window. This example
-reuses the synthetic inputs above.
-
-.. code-block:: python
-
-   trial = estimate_array_wavelet_consensus(
-       direct, noise, dt, starts, five_groups, prediction_window=(10.0, 18.0)
-   )
-   scale = trial["prediction_scale"]
-   count = trial["prediction_count"]
-   assert np.all((0 <= scale) & (scale <= 1))
-   np.testing.assert_array_equal(trial["consensus"], checked["consensus"])
-
-For each held group the other four groups supply all calibration data.
-Across the three possible splits, one pair predicts the other pair and
-then the roles reverse. For each usable forecast :math:`x` of observed
-samples :math:`y`, divide both vectors by the norm of :math:`y`. Fit
-one slope through the origin to the pooled vectors and clip it to
-[0, 1]. This limits the shared contribution when early alignment alone
-would overpredict the later waveform. Predictions with failed alignment,
-a lag at a positive search boundary or zero energy in either vector
-do not enter the fit.
-
-``prediction_count`` counts usable forecasts, including repeated
-predictions of the same station. A count of zero produces a scale of
-zero and indicates missing support. A zero scale with positive support
-means the training data did not favor a positive slope. The same
-scale and count apply to all receivers in the held group. Compare the
-scaled and unscaled shared predictions against held observations in
-the specified interval, excluding unsupported fits consistently.
-The two-group calibration may transfer poorly to a four-group beam.
-
-For a prepared event gather, request the same diagnostic through
-``RFdecon_event``. The prediction interval is inside the configured source
-window. The source window supplies the samples for the source estimate.
-The prediction interval supplies the samples for evaluating the late
-forecast.
-
-.. code-block:: python
-
-   from mspasspy.algorithms.rf_event import RFdecon_event
-
-   solved = RFdecon_event(
-       ensemble,
-       method="group_sparse",
-       source="consensus",
-       min_p_snr=2.0,
-       wavelet_window=(-5.0, 20.0),
-       wavelet_options={"prediction_window": (10.0, 18.0)},
-   )
-   diagnostics = solved["diagnostics"]
-   if "wavelet" in diagnostics:
-       row_by_input = {
-           index: row for row, index in enumerate(diagnostics["prepared_indices"])
-       }
-       fit = diagnostics["wavelet"]
-       for rf, index in zip(solved["ensemble"].member, solved["indices"], strict=True):
-           row = row_by_input[index]
-           group = diagnostics["folds"][row]
-           scale = fit["prediction_scale"][row]
-           count = fit["prediction_count"][row]
-           print(rf["sta"], group, scale, count)
-
-The fold and prediction arrays follow the order in
-``diagnostics["prepared_indices"]``, which excludes stations rejected during
-preparation. The output ensemble follows ``solved["indices"]``, which also
-excludes stations whose solve failed. Both index arrays refer to the input
-ensemble. Use those indices to associate diagnostic rows with the surviving
-RFs. Station wavelets are evaluated on their native P-relative clocks,
-including fractional sample offsets.
-
-The diagnostic leaves all wavelet estimates unchanged. Applying a
-constant factor to the entire source would also rescale the direct P
-pulse. Check the effect of any waveform changes on RF amplitudes and
-on independent events before using them for imaging. For an additional
-check, hold out spatially contiguous groups of stations along and across
-the incident direction. Nearby sites can share coherent noise and
-propagation effects even across group boundaries.
+:func:`~mspasspy.algorithms.rf_array_wavelet.estimate_array_wavelet_consensus`
+uses five populated station groups. For each held group it splits the
+remaining four groups into two pairs in all three ways. Compare the two
+incident predictions at each held receiver before using the shared
+wavelet. Failed predictions and boundary lags contribute zero agreement.
+Keep repeated records from a physical station together. Each prediction
+uses that station's early P for gain and time alignment, so a positive
+consensus score alone cannot rule out coherent source coda.
 
 
 Joint array deconvolution for a single event
@@ -3913,190 +3313,118 @@ geometry, including nearby background, coverage, and independent
 waveform or imaging baselines.
 
 
-Unthresholded array inversion in a station subspace
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Alternatives for one event
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The experimental ``array_subspace_deconvolution`` provides a smooth,
-unthresholded comparison for ``array_deconvolution``. Supply an
-orthonormal station-by-mode basis :math:`U` in the same station order as
-the waveform rows. For each shared conversion coordinate, the solver fits
-signed mode amplitudes :math:`Z`. The station reflectivity is
-:math:`X=M\odot(UZ)`, where :math:`M` combines native temporal support
-with an optional Boolean physical mask. As in the sparse array inverse,
-the fit uses the station source wavelets and P-relative delays, with each
-station's source and observations normalized by its source wavelet L2
-norm. The objective is the weighted data misfit plus
-:math:`\text{ridge}\,\lVert Z\rVert_F^2/2`. Specify a positive
-``ridge`` coefficient explicitly. The function uses LSMR, a matrix-free
-least-squares method, and returns the unshaped original-grid RF,
-original-unit SV prediction and residual, signed station reflectivity,
-and latent mode coefficients.
+Use :func:`~mspasspy.algorithms.rf_array_subspace.array_subspace_deconvolution`
+for a smooth comparison with the sparse inverse. Supply an orthonormal
+station-by-mode basis in waveform order and a positive ridge penalty.
+Check temporal support before interpreting the original-grid, unshaped RFs.
 
-For example, a graph Laplacian on station coordinates can supply the
-basis. Choose the graph and rank before inspecting the desired arrivals.
-The following example uses synthetic coordinates in a planar local
-kilometer system. The eigenvalue cutoff keeps whole tied eigenspaces.
-An orthogonal change of basis in the retained subspace leaves the
-modeled waveforms invariant up to numerical tolerance.
+For station holdout, :func:`~mspasspy.algorithms.rf_array_spectral.predict_array_waveforms`
+predicts held SV using training SV, direct wavelets and modeled conversion
+times. Withhold the target station's SV and noise when estimating the
+prediction. Fit mixture weights with
+:func:`~mspasspy.algorithms.rf_array_spectral.fit_array_prediction_weights`
+on out-of-fold predictions. Use
+:func:`~mspasspy.algorithms.rf_array_spectral.array_spectral_deconvolution`
+for the subsequent RF estimate. Use a common delay coordinate, keep
+station-specific travel times and restrict interpretation to supported
+lags. Compare held-out prediction errors before choosing a solver.
 
-.. code-block:: python
+Coherent inversion across events with Dask
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   import numpy as np
-   from mspasspy.algorithms.rf_array_subspace import array_subspace_deconvolution
+Use :mod:`mspasspy.algorithms.rf_coherent` when a forward solver supplies
+a reference three-component wavefield and sensitivities for each event.
+Each column must refer to the same physical parameter in every event.
+For example, perturb a common interface basis and divide the waveform
+difference by the signed depth step. Keep source initialization, receiver
+order, units, boundaries and reference structure consistent. A changed
+illumination pattern generally requires new sensitivities.
 
-   # Same row order for coordinates, SV, L wavelets, and modeled delays.
-   xy_km = np.array([[0.0, 0.0], [25.0, 0.0], [50.0, 0.0], [75.0, 0.0]])
-   distance = np.linalg.norm(xy_km[:, None] - xy_km[None, :], axis=-1)
-   adjacency = np.exp(-0.5 * (distance / 35.0) ** 2)
-   adjacency[distance > 70.0] = 0.0
-   np.fill_diagonal(adjacency, 0.0)
-   laplacian = np.diag(adjacency.sum(axis=1)) - adjacency
-   values, vectors = np.linalg.eigh(laplacian)
-   rank = 2
-   tie_tolerance = 1e-12 * max(1.0, np.max(np.abs(values)))
-   basis = vectors[:, values <= values[rank - 1] + tie_tolerance]
+The solver fits a common real model in RF space. For each event it
+estimates a complex spectrum and two delays per station, one for the
+whole waveform and an additional delay for the coda. It eliminates those
+unknowns locally and sums signed, noise-weighted normal equations across
+events before solving for the model. Independent noise can cancel while
+a conversion with consistent moveout reinforces the shared response.
+Common source coda, correlated noise and forward-model errors can also
+stack coherently. A source-wide phase ramp and a common clock shift
+are not separately identifiable.
 
-   dt, t0 = 0.25, -5.0
-   delays = np.tile([10.0, 12.0, 15.0], (4, 1))
-   wavelets = np.ones((4, 1))  # Unit impulse sources for this synthetic case.
-   sv = np.zeros((4, 121))
-   sv[:, 60] = 0.15
-   sv[0, 80] = -0.55
-   result = array_subspace_deconvolution(
-       sv, wavelets, dt, t0, 0, delays, basis, ridge=0.1
-   )
-   assert result["converged"]
+Input conventions
+^^^^^^^^^^^^^^^^^
 
-Use a distance measure appropriate to the array footprint. Station
-geometry controls the retained modes. Graph disconnection and tied or
-near-tied eigenvalues can make an exact-rank truncation sensitive to
-station order or numerical perturbations. Include the full tied
-eigenspace, and keep all row indices aligned if stations are reordered.
-A low-rank basis may attenuate or spread laterally rough or local
-conversions. Independent events and waveform injections at different
-spatial scales can test that limitation.
+* Read one live, calibrated east/north/up ``SeismogramEnsemble`` per
+  earthquake on a relative clock. Provide ``source_id`` on the ensemble
+  and members, plus ``record_id``, ``net`` and ``sta`` on each member.
+  Resolve gaps, sensor orientation, duplicate stations and mixed versions
+  before submitting the event.
+* Forward arrays use **up/east/north** order. A reference has dimensions
+  station, component, time. Derivatives add a leading model axis. Supply
+  a unique record ID and a direct-P arrival in seconds for each row.
+  Use the east and north components of horizontal propagation slowness
+  in s/km, with the near-surface shear speed in km/s.
+* Specify the sample interval, start time, FFT length, frequency band
+  and shaping peak for the acquisition. Defaults describe a low-frequency
+  simulation. Check the available direct-P spectrum and the recording
+  margins before adopting them. The event model uses one incident
+  slowness and a smooth early/coda transition 18 to 42 seconds after P.
+* Pass independent pre-P samples to ``pre_event_weights`` in east/north/up
+  order on the observation scale. Keep the noise segment separate from
+  the converted phases used in the fit. When a compatible independent
+  reference spectrum is available, specify it through ``background``.
 
-Inspect ``converged``, ``stop_reason``, and ``optimality`` together.
-``optimality`` is the relative normal-equation residual, while the
-``tolerance`` input controls the solver's residual stopping criteria.
-An iteration or conditioning limit needs a convergence check before the
-fit is interpreted. Compare the solution and objective under a tighter
-tolerance, especially when weakly constrained coefficients affect a
-downstream image. Dense nonzero coefficients occur with this objective,
-so nonzero support describes the solution numerically. It does not
-identify the presence of a conversion.
-
-
-Array spectral deconvolution with station holdout
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Use the experimental ``rf_array_spectral`` module to ask how much of a
-station's SV waveform can be predicted from the rest of the same event.
-The predictor needs the station's own direct L wavelet and modeled
-delays. It has no access to that station's SV or noise samples. A second
-step uses the station's actual SV to estimate its receiver function.
-
-Supply a single event on a uniform time grid in seconds, with rows
-aligned by station. ``lag0`` is the lag of the first SV sample relative
-to the source wavelet's zero sample. Account for fractional offsets
-between that sample and the measured P pick when mapping the RF back to
-the archive. Every column of ``comparison_times`` must represent the same
-conversion coordinate across stations. Use station-specific slowness
-and a consistent velocity model. Supply a dense delay grid over the
-usable lag interval, including any nuisance intervals needed at the
-ends. Samples outside a station's RF window contribute zero mass.
-Restrict interpretation to the common interior.
-
-For each station the solver removes the mean of the SV, direct L and
-pre-event SV windows separately and applies a Tukey taper with shape
-parameter 0.1. It divides the cross-spectrum by the source power plus
-a stabilizer. The stabilizer adds one percent of peak source power to
-pre-event noise power smoothed over approximately 0.04 Hz and scaled
-by the source-to-noise window length ratio. Equal-length SV and noise
-windows must have comparable gains. This model assumes stationary noise.
-
-The solver low-pass filters the individual RFs before transferring
-signed impulse mass to the modeled grid. Two templates predict each
-station from the remaining stations. One averages across the event.
-The other also weights by the supplied adjacency and falls back to the
-first at isolated stations. Both use inverse pre-event RF RMS in
-0.04–0.35 Hz, clipped to 0.25–4 times the training median, multiplied
-by optional positive ``quality_weights``. These can encode independent
-illumination information. Exclude any information from held-out SV
-when computing training weights.
-
-The following synthetic example builds out-of-fold predictions. The
-station graph and delay grid are illustrative. Set them from survey
-geometry before processing field data.
+The example assumes a connected ``db``, a running distributed ``client``,
+and a shared directory containing one NumPy archive per source. Each
+archive includes a common array of parameter labels ``modes``, with rows
+(interface, east cosine order, north cosine order). The noise rows follow
+the reference record order. Use ``penalty`` to specify a positive diagonal
+regularizer for a different parameterization.
 
 .. code-block:: python
 
    import numpy as np
-   from mspasspy.algorithms.rf_array_spectral import (
-       array_spectral_deconvolution,
-       fit_array_prediction_weights,
-       predict_array_waveforms,
+   from mspasspy.algorithms import rf_coherent as rf
+   from mspasspy.io.distributed import read_distributed_data
+
+   def prepare_event(ensemble):
+       source = ensemble.member[0]["source_id"]
+       ensemble["source_id"] = source
+       with np.load(f"/shared/elastic/{source}.npz") as a:
+           if not np.array_equal(a["modes"], modes):
+               raise ValueError("inconsistent model parameter order")
+           kernel = rf.prepare_kernel(
+               a["reference"], a["derivatives"], a["record_ids"],
+               a["p"], a["arrivals"], dt=float(a["dt"]), t0=float(a["t0"]),
+               vs=float(a["vs"]), band=a["band"], peak=float(a["peak"]),
+               nfft=int(a["nfft"]),
+           )
+           return rf.pre_event_weights(rf.observe(kernel, ensemble), a["noise"])
+
+   with np.load(f"/shared/elastic/{source_ids[0]}.npz") as a:
+       modes = a["modes"]
+   events = read_distributed_data(
+       [{"source_id": key} for key in source_ids], db,
+       collection="wf_Seismogram", data_tag="calibrated", scheduler="dask",
    )
+   inputs = rf.prepare_bag(client, events.map(prepare_event))
+   model, fitted, history = rf.fit_dask(client, inputs, modes)
+   responses = [client.submit(rf.receiver_functions, e) for e in fitted]
 
-   rng = np.random.default_rng(731)
-   n, m, dt, lag0, zero = 12, 801, 0.1, -5.0, 30
-   station = np.arange(n)
-   t = lag0 + dt * np.arange(m)
-   u = dt * (np.arange(101) - zero)
-   source = u * np.exp(-0.5 * (u / 0.7) ** 2)
-   wavelets = np.tile(source, (n, 1))
-   noise = rng.normal(0, 0.002, (n, m))
-   sv = rng.normal(0, 0.002, (n, m))
-   sv[:, 240:341] += 0.12 * wavelets
-   times = np.tile(t[::2], (n, 1))
-   edges = np.exp(-0.5 * ((station[:, None] - station) / 2) ** 2)
-   np.fill_diagonal(edges, 0.0)
+Load arrays on workers and keep each event in a manageable partition.
+The reduction transfers a small matrix per event. Its size grows
+quadratically with the number of parameters, so use a compact shared
+basis. Persist or write the resulting SV ``TimeSeriesEnsemble`` objects
+on workers. Use ``fit_serial`` on a small subset to check event ordering,
+clock conventions and polarity.
 
-   event_prediction = np.empty_like(sv)
-   local_prediction = np.empty_like(sv)
-   for fold in range(3):
-       held = station % 3 == fold
-       train = ~held
-       pred = predict_array_waveforms(
-           sv[train], wavelets[train], noise[train], dt, zero, lag0,
-           times[train], wavelets[held], times[held], edges[held][:, train],
-       )
-       event_prediction[held] = pred["global_prediction"]
-       local_prediction[held] = pred["local_prediction"]
-
-   fit = fit_array_prediction_weights(
-       sv, event_prediction, local_prediction, sample_mask=(t >= 5) & (t <= 65)
-   )
-   result = array_spectral_deconvolution(
-       sv, wavelets, noise, dt, zero, lag0, times, edges,
-       global_weight=fit["global_weight"], local_weight=fit["local_weight"],
-   )
-   assert result["receiver_functions"].shape == sv.shape
-
-The fitted coefficients minimize the mean of each station's squared
-prediction error divided by its observed energy. They are nonnegative
-and sum to at most one. A zero forecast has relative squared error one.
-The fitted error is a calibration statistic. For a generalization test,
-set aside an outer group of stations before the entire example, fit on
-the remaining stations, and evaluate the frozen combination on that
-outer group. Keep all records from a station in the same fold. Apply
-any scoring filter identically to observations and both predictions.
-
-For each station, let :math:`P` be the Fourier transform of its
-combined template, :math:`Y` the SV spectrum, :math:`W` the centered
-source spectrum at the correct time origin and :math:`\lambda` the
-stabilizer. The updated spectrum is
-
-.. math::
-
-   H = \frac{\overline{W}Y + \lambda P}{|W|^2 + \lambda}.
-
-The returned RFs are unshaped. Inspect ``prior_gain`` for frequencies
-dominated by the prior. Use zero coefficients to reproduce the
-individual station solution. A coherent source artifact can transfer
-between stations, and a strong prior can suppress a local conversion.
-Test these risks using independent events, shuffled station geometry,
-signed injections and migration with identical spatial support.
+Validate with disjoint earthquakes, spatial station holdouts and a
+flat-interface control at the observed noise level. Measure signed peak
+locations and amplitudes separately. A lower residual or a large stack
+does not establish reliable depth resolution. Treat the geological
+interpretation as experimental until these controls pass for the survey.
 
 
 Implementation and compatibility notes

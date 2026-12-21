@@ -97,11 +97,17 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_coherent
+-----------
+
+.. automodule:: mspasspy.algorithms.rf_coherent
+   :members: prepare_kernel, observe, prepare, pre_event_weights, noise_weights, station_subset, prepare_bag, fit_serial, fit_dask, profiled_cost, receiver_functions
+
 rf_event
 --------
 
 .. automodule:: mspasspy.algorithms.rf_event
-   :members: audit_rf_input, prepare_rf_event, RFdecon_event
+   :members: audit_rf_input, prepare_rf_event, RFdecon_event, estimate_rf_source_duration, rf_event_precision
 
 rf_p_detection
 --------------

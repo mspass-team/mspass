@@ -1,0 +1,878 @@
+"""Source- and path-profiled elastic receiver-function inversion for MsPASS.
+
+The observations are calibrated native ENZ SeismogramEnsembles with one event
+per ensemble. Supply a reference elastic wavefield and its derivatives in a
+common structural basis, together with the ray geometry for each event. The
+solver shares only the structural coefficients across events. It estimates a
+complex incident correction per event and direct/coda delays per record.
+
+The linearization and priors assume small structural perturbations and use an
+event-wide horizontal slowness vector. Validate the supplied forward model
+and station alignment on the target acquisition before interpreting results.
+"""
+
+from dataclasses import dataclass, replace
+from numbers import Integral, Real
+from operator import itemgetter
+
+import numpy as np
+from scipy.ndimage import gaussian_filter1d
+from scipy.signal.windows import tukey
+
+from mspasspy.ccore.seismic import (
+    SeismogramEnsemble,
+    TimeReferenceType,
+    TimeSeries,
+    TimeSeriesEnsemble,
+)
+
+
+@dataclass(frozen=True)
+class PreparedKernel:
+    """Reusable event geometry and RF-domain reference and sensitivity operators.
+
+    Construct via :func:`prepare_kernel` and treat its arrays as read-only.
+    """
+
+    ids: tuple
+    dt: float
+    nfft: int
+    t0: float
+    nt: int
+    bins: np.ndarray
+    early: np.ndarray
+    late: np.ndarray
+    decon: np.ndarray
+    rotation: np.ndarray
+    taper: np.ndarray
+    phase: np.ndarray
+    arrivals: np.ndarray
+
+    @property
+    def omega(self):
+        """Angular frequency in radians per second."""
+        return 2 * np.pi * self.bins / (self.nfft * self.dt)
+
+
+@dataclass(frozen=True)
+class Event:
+    """Prepared event and current nuisance state, constructed via :func:`observe`."""
+
+    source: str
+    metadata: tuple
+    source_id: object
+    kernel: PreparedKernel
+    observed: np.ndarray
+    weight: np.ndarray
+    delays: np.ndarray
+    transfer: np.ndarray
+
+    @property
+    def ids(self):
+        return self.kernel.ids
+
+    @property
+    def dt(self):
+        return self.kernel.dt
+
+    @property
+    def nfft(self):
+        return self.kernel.nfft
+
+    @property
+    def bins(self):
+        return self.kernel.bins
+
+    @property
+    def omega(self):
+        return self.kernel.omega
+
+    @property
+    def early(self):
+        return self.kernel.early
+
+    @property
+    def late(self):
+        return self.kernel.late
+
+    @property
+    def decon(self):
+        return self.kernel.decon
+
+
+def _real_array(values, label):
+    data = np.asarray(values)
+    if data.dtype.kind not in "fiu" or not np.isfinite(data).all():
+        raise ValueError(f"{label} must contain finite real values")
+    return np.asarray(data, dtype=float)
+
+
+def _positive(value, label):
+    if (
+        not isinstance(value, Real)
+        or isinstance(value, (bool, np.bool_))
+        or not np.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{label} must be finite and positive")
+    return float(value)
+
+
+def _identity(value, key):
+    if value is None or isinstance(value, (bool, np.bool_)) or not str(value).strip():
+        raise ValueError(f"missing or invalid {key}")
+    if isinstance(value, Real) and not np.isfinite(value):
+        raise ValueError(f"missing or invalid {key}")
+    return str(value)
+
+
+def _metadata_id(obj, key):
+    return _identity(obj[key] if obj.is_defined(key) else None, key)
+
+
+def _source_id(ensemble):
+    if (
+        not isinstance(ensemble, SeismogramEnsemble)
+        or ensemble.dead()
+        or not ensemble.member
+    ):
+        raise ValueError("expected a live nonempty SeismogramEnsemble")
+    return _metadata_id(ensemble, "source_id")
+
+
+def _rotation(p, vs):
+    p = _real_array(p, "slowness")
+    if p.shape != (2,):
+        raise ValueError("slowness must have east and north components in s/km")
+    norm = np.linalg.norm(p)
+    sine = norm * _positive(vs, "surface shear velocity")
+    if not 0 < sine < 1:
+        raise ValueError("invalid slowness for the supplied surface shear velocity")
+    east, north = p / norm
+    theta = 2 * np.arcsin(sine)
+    c, s = np.cos(theta), np.sin(theta)
+    return np.array(
+        [[c, s * east, s * north], [-s, c * east, c * north], [0, -north, east]]
+    )
+
+
+def _spectrum(fields, rotation, taper, nfft, bins, phase):
+    rotated = rotation @ fields
+    return np.fft.rfft(rotated * taper, nfft)[..., bins] * phase
+
+
+def prepare_kernel(
+    reference,
+    derivatives,
+    record_ids,
+    p,
+    arrivals,
+    dt=0.8,
+    vs=4.65,
+    band=(0.008, 0.064),
+    peak=0.028,
+    nfft=384,
+    *,
+    t0=0.0,
+):
+    """Process an event's elastic reference and derivatives once.
+
+    The reference has shape (station, 3, sample) and derives from the same
+    source as the derivatives, shaped (parameter, station, 3, sample).
+    Provide both in up/east/north order and in the observations' units. All
+    fields start at the same relative time `t0` and have sample spacing
+    `dt` seconds.
+    `record_ids` gives their station order, `p` is the event plane slowness
+    (east, north) in s/km, and `arrivals` gives station direct-P times in seconds
+    on the supplied clock. `vs` is surface shear velocity in km/s.
+    `band` and the Ricker shaping `peak` are in Hz.
+    """
+    dt = _positive(dt, "dt")
+    peak = _positive(peak, "shaping peak")
+    if (
+        not isinstance(t0, Real)
+        or isinstance(t0, (bool, np.bool_))
+        or not np.isfinite(t0)
+    ):
+        raise ValueError("t0 must be a finite relative origin")
+    reference = _real_array(reference, "reference")
+    derivatives = np.asarray(derivatives)
+    if isinstance(record_ids, str):
+        raise ValueError("record_ids must contain one ID per station")
+    ids = tuple(_identity(value, "record_id") for value in record_ids)
+    if not isinstance(nfft, Integral) or isinstance(nfft, (bool, np.bool_)):
+        raise ValueError("nfft must be an integer")
+    if (
+        reference.ndim != 3
+        or reference.shape[:2] != (len(ids), 3)
+        or not 2 <= reference.shape[-1] <= nfft
+        or derivatives.ndim != 4
+        or derivatives.shape[1:] != reference.shape
+        or not derivatives.shape[0]
+    ):
+        raise ValueError("forward clock or dimensions mismatch")
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("kernel needs unique station record_ids")
+    band = _real_array(band, "band")
+    if band.shape != (2,) or not 0 < band[0] < band[1] < 0.5 / dt:
+        raise ValueError("band must lie strictly between zero and Nyquist")
+    f = np.fft.rfftfreq(nfft, dt)
+    bins = np.flatnonzero((f >= band[0]) & (f <= band[1]))
+    if not len(bins):
+        raise ValueError("empty incident band")
+    freq = f[bins]
+    nt = reference.shape[-1]
+    times = t0 + np.arange(nt) * dt
+    arrivals = _real_array(arrivals, "arrivals")
+    if arrivals.shape != (len(ids),) or np.any(
+        (arrivals < times[0]) | (arrivals > times[-1])
+    ):
+        raise ValueError("arrivals must contain one direct P within each trace")
+    lag = times - arrivals[:, None]
+    taper = tukey(nt, 0.10)
+    phase = np.exp(2j * np.pi * np.outer(arrivals - t0, freq))[:, None, :]
+    rotation = _rotation(p, vs)
+    # Gaussian taper around the modeled direct P establishes the RF gain and
+    # phase reference. Split the full scattering operator with a smooth gate.
+    early_gate = 0.5 + 0.5 * np.cos(np.pi * np.clip((lag - 18) / 24, 0, 1))
+    direct_gate = np.exp(-0.5 * (lag / 15) ** 2)
+    direct = _spectrum(
+        reference * direct_gate[:, None, :], rotation[:1], taper, nfft, bins, phase
+    )
+    power = abs(direct) ** 2
+    floor = 0.05 * np.median(power.max(axis=-1))
+    if not floor > 0:
+        raise ValueError("empty reference incident band")
+    shape = (freq / peak) ** 2 * np.exp(1 - (freq / peak) ** 2)
+    decon = direct.conj() / (power + floor) * shape
+    nparameters = len(derivatives)
+    shape = (len(ids), 3, len(bins), 1 + nparameters)
+    early = np.empty(shape, dtype=complex)
+    late = np.empty_like(early)
+    # Limit time-domain and FFT intermediates even when all derivatives for a
+    # large 3-D model are memory mapped. At least one parameter is processed.
+    block_bytes = max(reference.size * 8, reference.size * nfft * 8 // nt)
+    block_size = max(1, (16 * 1024**2) // block_bytes)
+
+    def process(fields, target):
+        gate = early_gate[:, None, :]
+        early_block = _spectrum(fields * gate, rotation, taper, nfft, bins, phase)
+        late_block = _spectrum(fields, rotation, taper, nfft, bins, phase)
+        late_block -= early_block
+        early[..., target] = np.moveaxis(early_block, 0, -1)
+        late[..., target] = np.moveaxis(late_block, 0, -1)
+
+    process(reference[None], slice(0, 1))
+    for first in range(0, nparameters, block_size):
+        stop = min(first + block_size, nparameters)
+        block = _real_array(derivatives[first:stop], "derivatives")
+        process(block, slice(1 + first, 1 + stop))
+    return PreparedKernel(
+        ids,
+        dt,
+        nfft,
+        float(t0),
+        nt,
+        bins,
+        early,
+        late,
+        decon,
+        rotation,
+        taper,
+        phase,
+        arrivals.copy(),
+    )
+
+
+def observe(kernel, ensemble, p=None, arrivals=None, vs=4.65):
+    """Apply a prepared kernel to a live native ENZ ensemble.
+
+    The ensemble and its members must define `source_id`. Each member must
+    provide a unique `record_id` and (net, sta) pair. The native trace clock
+    must match the kernel clock. Member order may differ from the
+    kernel order. If supplied, `p` and `arrivals` confirm kernel geometry.
+
+    Repeated observations can use the same kernel with a different noise
+    realization. Calling this on an existing Event also checks its source ID.
+    """
+    source = _source_id(ensemble)
+    if isinstance(kernel, Event):
+        if source != kernel.source:
+            raise ValueError("observation and elastic operator source IDs differ")
+        kernel = kernel.kernel
+    if not isinstance(kernel, PreparedKernel):
+        raise TypeError("kernel must be a PreparedKernel or Event")
+    if p is not None and not np.allclose(
+        _rotation(p, vs), kernel.rotation, rtol=0, atol=1e-12
+    ):
+        raise ValueError("observation and kernel slowness differ")
+    if arrivals is not None and not np.array_equal(arrivals, kernel.arrivals):
+        raise ValueError("observation and kernel arrivals differ")
+    records = {}
+    stations = set()
+    for trace in ensemble.member:
+        station = tuple(_metadata_id(trace, key) for key in ("net", "sta"))
+        record = _metadata_id(trace, "record_id")
+        if _metadata_id(trace, "source_id") != source:
+            raise ValueError(f"record {record} contains a mixed source_id")
+        if record in records or station in stations:
+            raise ValueError(f"duplicate record or station in event {source}")
+        if (
+            trace.dead()
+            or not trace.time_is_relative()
+            or not np.isfinite(trace.dt)
+            or abs(trace.dt - kernel.dt) > 1e-12
+            or not np.isfinite(trace.t0)
+            or abs(trace.t0 - kernel.t0) > 1e-9
+            or trace.npts != kernel.nt
+        ):
+            raise ValueError(
+                f"record {record} must match the live, relative kernel clock"
+            )
+        if not trace.cardinal():
+            raise ValueError(f"record {record} must be in the cardinal ENZ basis")
+        samples = np.asarray(trace.data)
+        if samples.shape != (3, kernel.nt) or not np.isfinite(samples).all():
+            raise ValueError(f"record {record} needs finite three-component samples")
+        records[record] = trace
+        stations.add(station)
+    if set(records) != set(kernel.ids):
+        raise ValueError("station/order mismatch between observation and kernel")
+    metadata_keys = (
+        "record_id",
+        "net",
+        "sta",
+        "loc",
+        "site_id",
+        "channel_id",
+        "source_id",
+    )
+    metadata = tuple(
+        {
+            key: records[record][key]
+            for key in metadata_keys
+            if records[record].is_defined(key)
+        }
+        for record in kernel.ids
+    )
+    fields = np.stack(
+        [np.asarray(records[record].data)[[2, 0, 1]] for record in kernel.ids]
+    )
+    observed = _spectrum(
+        fields, kernel.rotation, kernel.taper, kernel.nfft, kernel.bins, kernel.phase
+    )
+    return Event(
+        source,
+        metadata,
+        ensemble["source_id"],
+        kernel,
+        observed,
+        np.ones((len(kernel.ids), 1, 1)),
+        np.zeros((len(kernel.ids), 2)),
+        np.ones(len(kernel.bins), dtype=complex),
+    )
+
+
+def prepare(
+    ensemble,
+    reference,
+    derivatives,
+    record_ids,
+    p,
+    arrivals,
+    dt=0.8,
+    vs=4.65,
+    band=(0.008, 0.064),
+    peak=0.028,
+    nfft=384,
+    *,
+    t0=0.0,
+):
+    """Prepare both the elastic kernel and its observation for one event."""
+    return observe(
+        prepare_kernel(
+            reference,
+            derivatives,
+            record_ids,
+            p,
+            arrivals,
+            dt,
+            vs,
+            band,
+            peak,
+            nfft,
+            t0=t0,
+        ),
+        ensemble,
+    )
+
+
+def phases(e):
+    return np.exp(-1j * e.delays[:, :, None] * e.omega)
+
+
+def eliminate(e, h, joint=True):
+    """Profile station times and event spectrum, preserving h cross-terms."""
+    p = phases(e)
+    factor = e.transfer * p[:, 0:1, :]
+    # Stabilized inverse of the estimated event source. Freeze the RF
+    # metric during each Gauss-Newton step.
+    decon = e.decon * factor.conj() / (abs(factor) ** 2 + 0.02)
+    op = e.early + e.late * p[:, 1:2, :, None]
+    pred = op @ np.r_[1.0, h]
+    scale = decon * e.weight
+    residual = (e.observed - factor * pred) * scale
+    n, _, nf, nc = op.shape
+    m = nc - 1
+    op[..., :-1] = op[..., 1:] * (scale * factor)[..., None]
+    op[..., -1] = residual
+    flat = op.reshape(-1, nc)
+    if not joint:
+        A = flat[:, :m]
+        return (
+            np.real(A.conj().T @ A),
+            np.real(A.conj().T @ residual.ravel()),
+            np.vdot(residual, residual).real,
+        ), None
+    late = (e.late @ np.r_[1.0, h]) * p[:, 1:2, :]
+    clocks = (
+        np.stack([pred, late], axis=-1) * (-1j * e.omega * factor * scale)[..., None]
+    )
+    # Real and imaginary parts of a common complex source per bin.
+    source = pred * p[:, 0:1, :] * scale
+    H = np.real(flat.conj().T @ flat)
+    B = np.einsum("scf,scfj->fj", source.conj(), op)
+    B = np.vstack([B.real, B.imag])
+    V = np.diag(np.tile((abs(source) ** 2).sum((0, 1)), 2))
+    U = clocks.reshape(n, -1, 2)
+    Ct = U.conj().transpose(0, 2, 1)
+    W = np.real(Ct @ U)
+    F = np.real(Ct @ op.reshape(n, -1, nc))
+    X = np.einsum("scfi,scf->sif", clocks.conj(), source)
+    X = np.concatenate([X.real, -X.imag], axis=2)
+    # Fixed weak priors limit tradeoff of a common shift with source phase.
+    strength = np.mean(W[:, 0, 0])
+    penalty = strength * np.array([0.002, 0.004])
+    W += np.diag(penalty)
+    F[:, :, -1] -= penalty * e.delays
+    prior = np.mean(np.diag(V)) * 0.001
+    V += np.eye(2 * nf) * prior
+    B[:, -1] -= prior * np.r_[e.transfer.real - 1, e.transfer.imag]
+    H[-1, -1] += np.sum(penalty * e.delays**2) + prior * np.sum(
+        abs(e.transfer - 1) ** 2
+    )
+    rhs = np.concatenate([F, X], axis=-1)
+    inv = np.linalg.solve(W, rhs)
+    schur = np.block([[H, B.T], [B, V]]) - rhs.reshape(-1, nc + 2 * nf).T @ inv.reshape(
+        -1, nc + 2 * nf
+    )
+    source_step = np.linalg.solve(schur[nc:, nc:], schur[nc:, :nc])
+    reduced = schur[:nc, :nc] - schur[:nc, nc:] @ source_step
+    A = (reduced + reduced.T) / 2
+    return (A[:m, :m], A[:m, m], A[m, m]), (source_step, inv)
+
+
+def update(e, back, step):
+    if back is None:
+        return e
+    S, T = back
+    b = np.r_[-step, 1.0]
+    src = S @ b
+    tau = T @ np.r_[b, -src]
+    re, im = np.split(src, 2)
+    return replace(
+        e, delays=np.clip(e.delays + tau, -3.0, 3.0), transfer=e.transfer + re + 1j * im
+    )
+
+
+def rf_spectrum(e):
+    p = phases(e)
+    F = e.transfer * p[:, 0:1, :]
+    return e.observed * e.decon * F.conj() / (abs(F) ** 2 + 0.02)
+
+
+def receiver_functions(event):
+    """Return deconvolved native SV receiver functions on a P-relative clock.
+
+    Output includes station identity and the estimated path delays. SV
+    polarity follows the rotation used for both observed and forward fields.
+    The periodic FFT output is unwrapped to retain up to 40 s of negative
+    lag, while keeping P at zero. Shaping and reference normalization are
+    applied prior to converting back to time.
+    """
+    out = TimeSeriesEnsemble()
+    out["source_id"] = event.source_id
+    shift = min(int(round(40 / event.dt)), event.nfft // 2)
+    spectrum = np.zeros((len(event.ids), event.nfft // 2 + 1), dtype=complex)
+    spectrum[:, event.bins] = rf_spectrum(event)[:, 1]
+    samples = np.roll(np.fft.irfft(spectrum, n=event.nfft), shift, axis=-1)
+    for waveform, metadata, delay in zip(samples, event.metadata, event.delays):
+        trace = TimeSeries(event.nfft)
+        trace.tref = TimeReferenceType.Relative
+        trace.t0 = -shift * event.dt
+        trace.dt = event.dt
+        for key, value in metadata.items():
+            trace[key] = value
+        trace["direct_shift_s"] = float(delay[0])
+        trace["coda_shift_s"] = float(delay[1])
+        trace["rf_component"] = "SV"
+        np.asarray(trace.data)[:] = waveform
+        trace.set_live()
+        out.member.append(trace)
+    out.set_live()
+    return out
+
+
+def noise_weights(event, psd, level=1.0):
+    """Apply inverse-variance weighting from independent pre-P noise.
+
+    `psd` is expected squared FFT amplitude in L/SV/SH order on the selected
+    frequency bins, with shape matching `event.observed`. Use the same
+    transform scaling as the observation and the amplitude multiplier
+    `level` to convert noise to observation units. These are diagonal metric
+    weights. A robust floor and clipping limit spuriously high precision.
+    """
+    psd = _real_array(psd, "noise PSD")
+    level = _positive(level, "noise scale")
+    if psd.shape != event.observed.shape or np.any(psd < 0):
+        raise ValueError("noise PSD must be nonnegative and match observed spectra")
+    noise = np.sqrt(psd) * level * abs(event.decon)
+    q = np.median(noise)
+    if not np.isfinite(q) or q <= 0:
+        raise ValueError("empty or nonfinite noise model")
+    return replace(event, weight=np.clip(1 / np.hypot(noise, 0.3 * q), 0.2 / q, 3 / q))
+
+
+def pre_event_weights(
+    event,
+    noise,
+    *,
+    background=None,
+    shrinkage=0.25,
+    smoothing_hz=0.003125,
+):
+    """Estimate RF inverse-variance weights from independent pre-P noise.
+
+    Supply calibrated ENZ samples in kernel station order with shape
+    (station, 3, sample), on the same sample interval and in the same
+    physical units as the observations. Each noise window must be independent
+    of the signal window. Remove data gaps before calling this function.
+
+    The estimator rotates to L/SV/SH, removes the mean, applies a 10% Tukey
+    taper and smooths squared FFT amplitudes with a Gaussian standard
+    deviation of `smoothing_hz`. Supply `background` as independent raw FFT
+    power on the same bins, with the same window length, taper and transform
+    normalization. Otherwise the background is the per-component, per-bin
+    median across receivers. The estimate assigns the background the fraction
+    `shrinkage` and the local station spectrum the remaining fraction.
+    """
+    noise = np.asarray(noise)
+    if (
+        noise.ndim != 3
+        or noise.dtype.kind not in "fiu"
+        or noise.shape[:2] != (len(event.ids), 3)
+        or not 4 <= noise.shape[-1] <= event.nfft
+    ):
+        raise ValueError("noise must have shape (station, 3, 4..nfft) in ENZ order")
+    settings = _real_array([shrinkage, smoothing_hz], "noise estimator settings")
+    shrinkage, smoothing_hz = settings
+    if not 0 <= shrinkage <= 1 or smoothing_hz < 0:
+        raise ValueError("shrinkage must be in [0, 1] and smoothing_hz nonnegative")
+    sigma = smoothing_hz * event.nfft * event.dt
+    if sigma > len(event.bins):
+        raise ValueError("smoothing bandwidth exceeds the selected RF bandwidth")
+
+    taper = tukey(noise.shape[-1], 0.10)
+    local = np.empty(event.observed.shape)
+    station_bytes = 3 * event.nfft * 8
+    block_size = max(1, 16 * 1024**2 // station_bytes)
+    for first in range(0, len(event.ids), block_size):
+        block = slice(first, first + block_size)
+        samples = _real_array(noise[block], "noise samples")[:, [2, 0, 1]]
+        samples = event.kernel.rotation @ samples
+        samples -= np.mean(samples, axis=-1, keepdims=True)
+        samples *= taper
+        local[block] = abs(np.fft.rfft(samples, n=event.nfft)[..., event.bins]) ** 2
+    if sigma > 0:
+        gaussian_filter1d(local, sigma, axis=-1, output=local)
+    if background is None:
+        reference = np.median(local, axis=0)
+    else:
+        reference = _real_array(background, "background")
+        if reference.shape != local.shape or np.any(reference < 0):
+            raise ValueError(
+                "background power must be nonnegative and match observed spectra"
+            )
+        if sigma > 0:
+            reference = gaussian_filter1d(reference, sigma, axis=-1)
+    local *= 1 - shrinkage
+    local += shrinkage * reference
+    return noise_weights(event, local)
+
+
+def station_subset(event, index):
+    """Return a consistent station subset of a prepared event for holdout tests.
+
+    Accept a slice, a boolean mask, or a one-dimensional array of unique
+    positional indices in the current event's kernel order.
+    """
+    try:
+        selected = np.arange(len(event.ids))[index]
+    except (TypeError, IndexError) as exc:
+        raise ValueError("invalid station subset") from exc
+    if (
+        selected.ndim != 1
+        or not selected.size
+        or np.unique(selected).size != selected.size
+    ):
+        raise ValueError("station subset must select unique nonempty records")
+    kernel = event.kernel
+    kernel = replace(
+        kernel,
+        ids=tuple(kernel.ids[i] for i in selected),
+        early=kernel.early[selected],
+        late=kernel.late[selected],
+        decon=kernel.decon[selected],
+        arrivals=kernel.arrivals[selected],
+        phase=kernel.phase[selected],
+    )
+    return replace(
+        event,
+        kernel=kernel,
+        metadata=tuple(event.metadata[i] for i in selected),
+        observed=event.observed[selected],
+        weight=event.weight[selected],
+        delays=event.delays[selected],
+    )
+
+
+def profiled_cost(event, h, nsteps=5, joint=True):
+    """Score frozen structural coefficients using an independent event or subset.
+
+    Optionally re-estimate its nuisance parameters and return residual energy
+    in the fixed reference RF metric so source gain cannot shrink that metric.
+    """
+    h = _real_array(h, "model")
+    if h.shape != (event.early.shape[-1] - 1,):
+        raise ValueError("model dimension must match the event sensitivity basis")
+    if (
+        not isinstance(nsteps, Integral)
+        or isinstance(nsteps, (bool, np.bool_))
+        or nsteps < 0
+    ):
+        raise ValueError("nsteps must be a nonnegative integer")
+    if joint:
+        for _ in range(nsteps):
+            _, back = eliminate(event, h)
+            event = update(event, back, np.zeros_like(h))
+    p = phases(event)
+    predicted = (event.early + event.late * p[:, 1:2, :, None]) @ np.r_[1.0, h]
+    residual = event.observed - predicted * event.transfer * p[:, 0:1, :]
+    residual *= event.decon * event.weight
+    return float(np.vdot(residual, residual).real)
+
+
+def _add(left, right):
+    return tuple(a + b for a, b in zip(left, right))
+
+
+def _reduce(values, combine):
+    while len(values) > 1:
+        tail = values[-1:] if len(values) % 2 else []
+        values = [combine(a, b) for a, b in zip(values[::2], values[1::2])] + tail
+    return values[0]
+
+
+def regularizer(modes):
+    """Relative roughness weights for unnormalised cosine modes.
+
+    Each row is (interface identifier, east mode, north mode). East and
+    north modes are nonnegative integers. Set an explicit penalty through
+    `fit_serial` or `fit_dask` for other bases.
+    """
+    modes = _real_array(modes, "modes")
+    if modes.ndim != 2 or modes.shape[1] != 3 or not len(modes):
+        raise ValueError("modes must contain (interface, east mode, north mode) rows")
+    ij = modes[:, 1:]
+    if np.any(ij < 0) or np.any(ij != np.round(ij)):
+        raise ValueError("east and north mode indices must be nonnegative integers")
+    if len(np.unique(modes, axis=0)) != len(modes):
+        raise ValueError("duplicate mode")
+    i, j = ij.T
+    k2 = (i / 3.0) ** 2 + (j / 2.0) ** 2
+    return (0.5 ** np.count_nonzero(ij, axis=1)) * (1 + k2**2)
+
+
+def model_step(summary, h, penalty):
+    """Solve one damped structural increment from reduced normal equations."""
+    normal, rhs, energy = summary
+    try:
+        step = np.linalg.solve(normal + np.diag(penalty), rhs - penalty * h)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("singular structural normal equations") from exc
+    return h + step, step, float(np.sqrt(max(energy, 0.0)))
+
+
+def _fit_config(modes, penalty, iterations, damping):
+    if (
+        not isinstance(iterations, Integral)
+        or isinstance(iterations, (bool, np.bool_))
+        or iterations <= 0
+    ):
+        raise ValueError("iterations must be a positive integer")
+    damping = _positive(damping, "damping")
+    basis = regularizer(modes)
+    if penalty is None:
+        return basis, damping, None
+    penalty = _real_array(penalty, "penalty")
+    if penalty.shape != basis.shape or np.any(penalty < 0):
+        raise ValueError("penalty must contain a nonnegative value per mode")
+    return basis, damping, penalty
+
+
+def _event_identity(event, nparameters):
+    if not isinstance(event, Event):
+        raise TypeError("expected a prepared Event")
+    if event.early.shape[-1] - 1 != nparameters:
+        raise ValueError(
+            f"event {event.source} has incompatible kernel parameter dimension"
+        )
+    return event.source
+
+
+def _order(ids, values):
+    if not ids:
+        raise ValueError("no events")
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate event source_id")
+    return [value for _, value in sorted(zip(ids, values), key=itemgetter(0))]
+
+
+def _iterate(
+    events, basis, damping, iterations, joint, penalty, start, summarize, advance
+):
+    h = np.zeros(len(basis))
+    history = []
+    for _ in range(iterations if joint else 1):
+        blocks = start(events, h, joint)
+        summary = summarize(blocks)
+        if penalty is None:
+            strength = np.mean(np.diag(summary[0]))
+            if not np.isfinite(strength) or strength <= 0:
+                raise ValueError("no identifiable elastic sensitivity")
+            penalty = basis * damping * strength
+        h, step, cost = model_step(summary, h, penalty)
+        size = float(np.linalg.norm(step))
+        history.append((cost, size))
+        if not joint:
+            break
+        events = advance(events, blocks, step)
+        if size < 1e-5 * (1 + np.linalg.norm(h)):
+            break
+    return h, events, history
+
+
+def fit_serial(events, modes, joint=True, iterations=5, damping=0.01, *, penalty=None):
+    """Fit a common structural model to an iterable of prepared events.
+
+    Return (coefficients, fitted events in source ID order, history).
+    Each history row is the profiled residual norm and model step norm.
+    With `joint=False` the event source and paths are fixed and only one
+    linear solve is performed. By default `damping` scales the cosine
+    roughness weights by the mean initial normal diagonal. An explicit
+    `penalty` supplies the diagonal of the model regularizer directly.
+    """
+    basis, damping, penalty = _fit_config(modes, penalty, iterations, damping)
+    events = list(events)
+    events = _order([_event_identity(e, len(basis)) for e in events], events)
+    return _iterate(
+        events,
+        basis,
+        damping,
+        iterations,
+        joint,
+        penalty,
+        lambda current, h, j: [eliminate(e, h, j) for e in current],
+        lambda blocks: _reduce([block[0] for block in blocks], _add),
+        lambda current, blocks, step: [
+            update(e, b[1], step) for e, b in zip(current, blocks)
+        ],
+    )
+
+
+def _advance(event, block, step):
+    return update(event, block[1], step)
+
+
+def fit_dask(
+    client, events, modes, joint=True, iterations=5, damping=0.01, *, penalty=None
+):
+    """Fit the same model as :func:`fit_serial` from Dask event futures.
+
+    Build event futures with :func:`prepare_bag`. Event-local spectra and
+    nuisance backsolve matrices remain distributed. Only the event IDs and
+    reduced model normal equations are gathered. The returned fitted events
+    are worker futures, ordered by source ID. Map :func:`receiver_functions`
+    over them to derive native RFs on workers.
+    """
+    from distributed import Future, wait
+
+    basis, damping, penalty = _fit_config(modes, penalty, iterations, damping)
+    events = list(events)
+    if not all(isinstance(e, Future) for e in events):
+        raise TypeError("events must be Dask futures from prepare_bag")
+    ids = client.gather([client.submit(_event_identity, e, len(basis)) for e in events])
+    events = _order(ids, events)
+
+    def start(current, h, use_nuisance):
+        return [client.submit(eliminate, e, h, use_nuisance) for e in current]
+
+    def summarize(blocks):
+        leaves = [client.submit(itemgetter(0), block) for block in blocks]
+        return _reduce(leaves, lambda a, b: client.submit(_add, a, b)).result()
+
+    def advance(current, blocks, step):
+        return [
+            client.submit(_advance, e, block, step) for e, block in zip(current, blocks)
+        ]
+
+    fitted = _iterate(
+        events, basis, damping, iterations, joint, penalty, start, summarize, advance
+    )
+    wait(fitted[1])
+    for future in fitted[1]:
+        if future.status == "error":
+            raise future.exception()
+    return fitted
+
+
+def _load_event(ensemble, load_kernel):
+    return observe(load_kernel(ensemble), ensemble)
+
+
+def prepare_bag(client, bag, *, load_kernel=None):
+    """Build event futures from a Dask Bag with arbitrary partition sizes.
+
+    For a Bag of native ensembles, `load_kernel(ensemble)` runs on a
+    worker and supplies that ensemble's PreparedKernel. The loader may open
+    worker-local or shared storage. It should avoid closing over all waveforms
+    or all sensitivity arrays. A Bag of already prepared events can also be
+    submitted directly. For a MsPASS database, group `wf_Seismogram` documents
+    by source with `read_distributed_data(..., scheduler="dask")` and attach
+    the required source/station identities before calling this function.
+    """
+    from dask.bag import Bag
+
+    if not isinstance(bag, Bag):
+        raise TypeError("bag must be a Dask Bag")
+    if load_kernel is not None:
+        if not callable(load_kernel):
+            raise TypeError("load_kernel must be callable")
+        bag = bag.map(_load_event, load_kernel)
+    partitions = client.compute(bag.to_delayed())
+    lengths = client.gather([client.submit(len, part) for part in partitions])
+    return [
+        client.submit(itemgetter(index), part)
+        for part, count in zip(partitions, lengths)
+        for index in range(count)
+    ]

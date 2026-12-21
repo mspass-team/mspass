@@ -6,9 +6,9 @@ import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, fftconvolve, sosfiltfilt
-from scipy.signal.windows import tukey
 
 from .rf_array_decon import _real_array
+from .rf_array_wavelet import _demean_and_taper
 
 
 __all__ = [
@@ -73,10 +73,6 @@ def _edges(values, shape):
     return edges
 
 
-def _taper(rows):
-    return (rows - rows.mean(axis=1, keepdims=True)) * tukey(rows.shape[1], alpha=0.1)
-
-
 def _features(observed, wavelets, noise, dt, zero, lag0, comparison_times):
     observed = _real_array(observed, "observed")
     noise = _real_array(noise, "noise")
@@ -107,9 +103,9 @@ def _features(observed, wavelets, noise, dt, zero, lag0, comparison_times):
     nfft = next_fast_len(2 * m + k)
     # The common per-row scale cancels from the RF and prior gain.
     scale = np.maximum(np.abs(wavelets).max(axis=1), np.abs(noise).max(axis=1))
-    wave = rfft(_taper(wavelets / scale[:, None]), n=nfft)
+    wave = rfft(_demean_and_taper(wavelets / scale[:, None]), n=nfft)
     wave *= np.exp(2j * np.pi * rfftfreq(nfft) * zero)
-    noise_fft = rfft(_taper(noise / scale[:, None]), n=nfft)
+    noise_fft = rfft(_demean_and_taper(noise / scale[:, None]), n=nfft)
     power = np.abs(wave) ** 2
     peak = power.max(axis=1, keepdims=True)
     if np.any(peak == 0):
@@ -121,7 +117,7 @@ def _features(observed, wavelets, noise, dt, zero, lag0, comparison_times):
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         transfer = wave.conj() / denominator
         gain = stabilizer / denominator
-        observed_fft = rfft(_taper(observed / scale[:, None]), n=nfft)
+        observed_fft = rfft(_demean_and_taper(observed / scale[:, None]), n=nfft)
         individual = irfft(transfer * observed_fft, n=nfft)[:, :m].copy()
         noise_rf = irfft(transfer * noise_fft, n=nfft)[:, :m]
     if not np.isfinite(individual).all() or not np.isfinite(noise_rf).all():
@@ -313,7 +309,7 @@ def predict_array_waveforms(
         mass, reliability, _quality(quality_weights, n), edges
     )
     scale = np.abs(held_wavelets).max(axis=1, keepdims=True)
-    source = _taper(held_wavelets / scale)
+    source = _demean_and_taper(held_wavelets / scale)
     if np.any(~source.any(axis=1)):
         raise ValueError("each tapered held source must be nonzero")
     predictions = {}
