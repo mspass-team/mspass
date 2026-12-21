@@ -813,6 +813,46 @@ def station_subset(event, index):
     )
 
 
+def with_reference(event, kernel):
+    """Replace a prepared event's forward model on its original RF metric.
+
+    Prepare the candidate with :func:`prepare_kernel` on the same observation
+    grid and in the same parameter order. Observed spectra, receiver metadata,
+    noise weights, and reference deconvolution are shared with the original
+    event. Delays and the incident transfer or FIR taps start from their
+    neutral values. Use :func:`profiled_cost` with zero coefficients to
+    score the candidate reference. This also works on Dask event futures
+    with ``client.map(with_reference, events, candidate_kernels)``.
+    """
+    if not isinstance(kernel, PreparedKernel):
+        raise TypeError("kernel must be a PreparedKernel")
+    previous = event.kernel
+    for name in ("ids", "dt", "t0", "nt", "nfft"):
+        if getattr(kernel, name) != getattr(previous, name):
+            raise ValueError(f"reference must preserve {name}")
+    for name in ("arrivals", "bins", "rotation", "taper", "phase", "source_lags"):
+        if not np.array_equal(getattr(kernel, name), getattr(previous, name)):
+            raise ValueError(f"reference must preserve {name}")
+    if (
+        kernel.early.shape != previous.early.shape
+        or kernel.late.shape != previous.late.shape
+    ):
+        raise ValueError("reference must preserve the structural basis dimension")
+    if (kernel.source_operator is None) != (previous.source_operator is None):
+        raise ValueError("reference must preserve the incident source model")
+    return replace(
+        event,
+        kernel=replace(kernel, decon=previous.decon),
+        delays=np.zeros_like(event.delays),
+        transfer=np.ones_like(event.transfer),
+        source_taps=(
+            None
+            if kernel.source_lags is None
+            else (kernel.source_lags == 0).astype(float)
+        ),
+    )
+
+
 def _profile_steps(nsteps):
     if (
         not isinstance(nsteps, Integral)

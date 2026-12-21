@@ -30,6 +30,7 @@ from mspasspy.algorithms.rf_coherent import (
     select_damping_from_sectors,
     station_subset,
     update,
+    with_reference,
 )
 
 
@@ -522,6 +523,40 @@ def test_fir_profiles_zero_padded_clock_mismatch_without_structure():
 def test_fir_invalid_source_lags(source_lags):
     with pytest.raises(ValueError, match="source_lags"):
         prepare(*synthetic(), nfft=192, source_lags=source_lags)
+
+
+def test_with_reference_preserves_observation_metric_and_resets_nuisance():
+    ensemble, reference, derivatives, ids, p, arrivals = synthetic()
+    kwargs = dict(dt=0.8, nfft=192, source_lags=(-4, 0, 4))
+    old = prepare_kernel(reference, derivatives, ids, p, arrivals, **kwargs)
+    changed = reference + np.einsum("m,msct->sct", TRUTH, derivatives)
+    new = prepare_kernel(changed, 1.1 * derivatives, ids, p, arrivals, **kwargs)
+    event = observe(old, ensemble)
+    event = replace(
+        event,
+        delays=event.delays + 0.25,
+        transfer=2 * event.transfer,
+        source_taps=np.array([0.1, 0.8, 0.1]),
+    )
+    updated = with_reference(event, new)
+    for name in ("observed", "weight", "metadata", "decon"):
+        assert getattr(updated, name) is getattr(event, name)
+    assert updated.early is new.early and updated.late is new.late
+    assert updated.kernel.source_operator is new.source_operator
+    np.testing.assert_array_equal(updated.delays, 0.0)
+    np.testing.assert_array_equal(updated.transfer, 1.0)
+    np.testing.assert_array_equal(updated.source_taps, [0.0, 1.0, 0.0])
+    assert event.kernel is old and np.all(event.delays == 0.25)
+    assert profiled_cost(updated, np.zeros_like(TRUTH), joint=False) < 1.0e-27
+    for name, value in (
+        ("ids", ids[::-1]),
+        ("arrivals", arrivals + 0.1),
+        ("source_lags", np.array([-2, 0, 2])),
+        ("early", new.early[..., :-1]),
+    ):
+        message = "structural basis dimension" if name == "early" else name
+        with pytest.raises(ValueError, match=message):
+            with_reference(event, replace(new, **{name: value}))
 
 
 def test_directional_illumination():
