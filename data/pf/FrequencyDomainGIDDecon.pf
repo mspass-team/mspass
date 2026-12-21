@@ -1,3 +1,5 @@
+# The outer GID RF output uses a 0.125 Hz Ricker.
+# Nested leaves retain their inverse-operator settings.
 # Parameter file for FrequencyDomainGIDDecon.
 
 deconvolution_operator_type &Arr{
@@ -58,7 +60,7 @@ deconvolution_operator_type &Arr{
 
         shaping_wavelet_dt 0.05
         shaping_wavelet_type ricker
-        shaping_wavelet_frequency 1.0
+        shaping_wavelet_frequency 0.125
     }
     least_square &Arr{
         target_sample_interval 0.05

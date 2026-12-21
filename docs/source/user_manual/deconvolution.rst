@@ -369,6 +369,18 @@ default.  No-argument GID construction uses the matching long-window/Ricker
 profile and records ``gid_workflow=experimental_sensitivity``.  GID products
 remain useful sensitivity comparisons; they are not the primary MTZ default.
 
+The shipped time- and frequency-domain GID templates default to a
+0.125 Hz Ricker for RF output. The nested inverse operators retain their
+shaping settings. The short analysis and noise windows remain available
+for native single-record use. Explicit shaping settings in a user
+parameter file take precedence. Native ``sparse_output()`` returns raw
+lag coefficients. Selecting ``lag_weight_penalty_function="shaping_wavelet"``
+also uses the configured wavelet in the lag penalty. The event API defaults
+to the matched
+−30 to +120 s windows with the processing and input requirements
+described below. It can apply the full StationXML response and the
+free-surface transformation before conditioning those windows.
+
 Two opt-in presets for ``FrequencyDomainGID`` use measured settings for
 USArray mantle transition zone imaging. Supply response-corrected 20 Hz
 three-component data with P-relative time and valid samples over the analysis

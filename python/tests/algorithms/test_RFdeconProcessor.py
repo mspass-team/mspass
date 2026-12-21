@@ -498,6 +498,26 @@ def test_RFdeconProcessor_default_gid_uses_labeled_mtz_sensitivity_profile(alg):
     assert processor.dwin.end == pytest.approx(120.0)
     assert processor.md["shaping_wavelet_frequency"] == pytest.approx(0.125)
 
+    # The legacy short-record PF route uses the same physical output wavelet.
+    with _test_pfpath():
+        for mode in ("ns_gid", "group_sparse", "cnr"):
+            native = RFdeconProcessor(
+                alg=alg, pf="RFdeconProcessor.pf", deconvolution_type=mode
+            )
+            pulse = native.processor.output_shaping_wavelet()
+            samples = np.asarray(pulse.data)
+            freq = np.fft.rfftfreq(len(samples), pulse.dt)
+            assert freq[np.argmax(abs(np.fft.rfft(samples)))] == pytest.approx(
+                0.125, abs=freq[1]
+            )
+            assert np.max(abs(samples[np.r_[:8, -8:0]])) < 1e-7 * np.max(abs(samples))
+        custom = RFdeconProcessor(
+            alg=alg,
+            pf="RFdeconProcessor.pf",
+            gid_parameters={"shaping_wavelet_frequency": 0.25},
+        )
+    assert custom.md["shaping_wavelet_frequency"] == pytest.approx(0.25)
+
 
 def test_RFdeconProcessor_internal_presets_do_not_require_pfpath_or_repo_cwd(
     tmp_path, monkeypatch
@@ -1385,7 +1405,7 @@ def test_RFdecon_gid_qc_namespaces_leaf_metadata(tmp_path):
     assert rf.live
     qc = rf["RFdecon_properties"]
     assert qc["shaping_wavelet_type"] == "ricker"
-    assert qc["shaping_wavelet_frequency"] == pytest.approx(1.0)
+    assert qc["shaping_wavelet_frequency"] == pytest.approx(0.125)
     assert qc["gid_leaf_shaping_wavelet_type"] == "butterworth"
     assert qc["gid_leaf_damping_factor"] == pytest.approx(1.0)
     assert "damping_factor" not in qc
