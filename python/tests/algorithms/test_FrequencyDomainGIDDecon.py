@@ -304,23 +304,24 @@ def test_FrequencyDomainGIDDecon_group_sparse_boundary_support(tmp_path):
 @pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
 def test_FrequencyDomainGIDDecon_long_source_with_newly_observed_tail(tmp_path, mode):
     """A longer analysis window distinguishes a source replica from a conversion."""
-    dt, start, output_end = 0.05, -40.0, 70.0
-    short_end, conversion_lag, echo_delay = 42.0, 34.0, 21.0
+    dt, start, output_end = 0.05, -40.0, 24.0
+    short_end, conversion_lag, echo_delay = 15.0, 12.0, 7.0
     coefficient, echo_scale = -0.7, 0.45
 
-    def pulse(time):
-        return np.exp(-0.5 * (time / 0.05) ** 2)
+    def wavelet(time):
+        def pulse(x):
+            return np.exp(-0.5 * (x / dt) ** 2)
+
+        return pulse(time) + echo_scale * pulse(time - echo_delay)
 
     t = start + dt * np.arange(round((output_end - start) / dt) + 1)
-    source_t0, source_end = -5.0, 25.0
+    source_t0, source_end = -5.0, 10.0
     source_time = source_t0 + dt * np.arange(round((source_end - source_t0) / dt) + 1)
     source = TimeSeries(source_time.size)
     source.set_t0(source_t0)
     source.set_dt(dt)
     source.set_live()
-    source.data = DoubleVector(
-        pulse(source_time) + echo_scale * pulse(source_time - echo_delay)
-    )
+    source.data = DoubleVector(wavelet(source_time))
 
     complete = Seismogram(t.size)
     complete.set_t0(start)
@@ -329,11 +330,8 @@ def test_FrequencyDomainGIDDecon_long_source_with_newly_observed_tail(tmp_path, 
     samples = np.asarray(complete.data)
     pre = t < -7.0
     samples[:, pre] = np.random.default_rng(833).normal(0.0, 2e-4, (3, pre.sum()))
-    samples[2, ~pre] = pulse(t[~pre]) + echo_scale * pulse(t[~pre] - echo_delay)
-    samples[1, ~pre] = coefficient * (
-        pulse(t[~pre] - conversion_lag)
-        + echo_scale * pulse(t[~pre] - conversion_lag - echo_delay)
-    )
+    samples[2, ~pre] = wavelet(t[~pre])
+    samples[1, ~pre] = coefficient * wavelet(t[~pre] - conversion_lag)
     withheld = Seismogram(complete)
     np.asarray(withheld.data)[1, t > short_end] = 0.0
 
@@ -353,9 +351,6 @@ def test_FrequencyDomainGIDDecon_long_source_with_newly_observed_tail(tmp_path, 
         base = base.replace("group_sparse_lambda 0.0", "group_sparse_lambda 0.001")
         base = base.replace(
             "group_sparse_tolerance 1.0e-4", "group_sparse_tolerance 1.0e-8"
-        )
-        base = base.replace(
-            "group_sparse_max_iterations 200", "group_sparse_max_iterations 800"
         )
     late_coefficients = {}
     for name, datum, end in (

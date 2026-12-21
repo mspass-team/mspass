@@ -25,16 +25,22 @@ def _estimate(event, **kwargs):
     return wavelet.estimate_array_wavelet_consensus(raw, noise, DT, t0, folds, **kwargs)
 
 
-def test_opt_in_keys_and_training_only_prediction():
+@pytest.fixture(scope="module")
+def prediction():
+    return _estimate(_event(), prediction_window=WINDOW)
+
+
+def test_opt_in_keys_and_training_only_prediction(prediction):
     raw, noise, t0, folds = event = _event()
     default = _estimate(event)
-    actual = _estimate(event, prediction_window=WINDOW)
     keys = {"prediction_scale", "prediction_count"}
     assert keys.isdisjoint(default)
-    assert actual.keys() == default.keys() | keys
+    assert prediction.keys() == default.keys() | keys
     for name in default:
-        np.testing.assert_array_equal(actual[name], default[name])
-    assert np.any((0 < actual["prediction_scale"]) & (actual["prediction_scale"] < 1))
+        np.testing.assert_array_equal(prediction[name], default[name])
+    assert np.any(
+        (0 < prediction["prediction_scale"]) & (prediction["prediction_scale"] < 1)
+    )
 
     held = folds == 2
     time = t0[:, None] + DT * np.arange(raw.shape[1])
@@ -43,15 +49,14 @@ def test_opt_in_keys_and_training_only_prediction():
     modified[changed] = 0.4 - 20 * raw[changed]
     altered = _estimate((modified, noise, t0, folds), prediction_window=WINDOW)
     for key in keys:
-        np.testing.assert_array_equal(actual[key][held], altered[key][held])
+        np.testing.assert_array_equal(prediction[key][held], altered[key][held])
     assert np.any(
-        actual["prediction_scale"][~held] != altered["prediction_scale"][~held]
+        prediction["prediction_scale"][~held] != altered["prediction_scale"][~held]
     )
 
 
-def test_calibration_preserved_by_row_and_fold_permutation():
-    raw, noise, t0, folds = event = _event()
-    before = _estimate(event, prediction_window=WINDOW)
+def test_calibration_preserved_by_row_and_fold_permutation(prediction):
+    raw, noise, t0, folds = _event()
     order = np.random.default_rng(18).permutation(len(folds))
     # Preserve exact labels where float would merge adjacent integers.
     names = np.array([2**64 - 1, 2**63 + 1, 2**63, 27, 0], dtype=np.uint64)
@@ -61,10 +66,10 @@ def test_calibration_preserved_by_row_and_fold_permutation():
     )
     inverse = np.argsort(order)
     np.testing.assert_allclose(
-        after["prediction_scale"][inverse], before["prediction_scale"], rtol=2e-10
+        after["prediction_scale"][inverse], prediction["prediction_scale"], rtol=2e-10
     )
     np.testing.assert_array_equal(
-        after["prediction_count"][inverse], before["prediction_count"]
+        after["prediction_count"][inverse], prediction["prediction_count"]
     )
 
 

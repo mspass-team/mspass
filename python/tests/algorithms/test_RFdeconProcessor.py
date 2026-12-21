@@ -554,12 +554,16 @@ def test_frequency_domain_mtz_presets_on_native_data(
     values[2] += np.exp(-0.5 * clock**2)
     values[1] += 0.15 * np.exp(-0.5 * (clock - 43.0) ** 2)
 
-    direct = RFdecon(Seismogram(datum), alg="FrequencyDomainGID", preset=preset)
-    restored = RFdecon(Seismogram(datum), engine=pickle.loads(pickle.dumps(processor)))
-    assert direct.live and restored.live
-    assert direct.npts == 4001
-    np.testing.assert_array_equal(direct.data, restored.data)
-    qc = direct["RFdecon_properties"]
+    restored = pickle.loads(pickle.dumps(processor))
+    assert restored.md["rf_preset"] == preset
+    # Exercise both public preset entry points without repeating the long solve.
+    if mode == "ns_gid":
+        result = RFdecon(datum, alg="FrequencyDomainGID", preset=preset)
+    else:
+        result = RFdecon(datum, engine=restored)
+    assert result.live and result.npts == 4001
+    assert np.isfinite(result.data).all()
+    qc = result["RFdecon_properties"]
     assert qc["rf_preset"] == preset
     assert qc["gid_wavelet_samples"] == wavelet_samples
     if mode == "ns_gid":
@@ -2166,11 +2170,8 @@ def _fractional_decon(wrapper, data, engine, wavelet=None):
 
 
 @pytest.mark.parametrize("algorithm,pf,wrapper", _FRACTIONAL_WRAPPERS)
-@pytest.mark.parametrize("offset", [-0.017, 0.017])
-def test_aligned_fractional_external_wavelet_matches_native(
-    algorithm, pf, wrapper, offset
-):
-    datum, source = _fractional_fixture(offset)
+def test_aligned_fractional_external_wavelet_matches_native(algorithm, pf, wrapper):
+    datum, source = _fractional_fixture(-0.017 if wrapper is RFdecon else 0.017)
     with _test_pfpath():
         wrapped, _ = _fractional_build(algorithm, pf, wrapper)
         native = make_gid_engine(alg=algorithm, pf=pf)
@@ -2244,11 +2245,11 @@ def test_rejected_fractional_external_wavelet_does_not_change_engine(
             assert rejected.dead()
             assert any(match in e.message for e in rejected.elog.get_error_log())
             assert native.external_wavelet_is_loaded()
-            again = _fractional_decon(wrapper, datum, engine)
-            assert again.live
-            np.testing.assert_array_equal(
-                np.asarray(again.data), np.asarray(original.data)
-            )
+        # Each rejection kept the native source loaded. One final replay
+        # checks that the source values and effective engine state survived.
+        again = _fractional_decon(wrapper, datum, engine)
+        assert again.live
+        np.testing.assert_array_equal(again.data, original.data)
 
 
 @pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])

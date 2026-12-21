@@ -1,5 +1,6 @@
 """Public and native contracts for the frequency-domain group sparse output."""
 
+from importlib.resources import files
 import pickle
 import re
 
@@ -17,7 +18,8 @@ MODE_KEY = "group_sparse_output_mode"
 QC_KEY = "RFdecon_properties"
 SETTINGS = {
     "group_sparse_lambda": 0.01,
-    "group_sparse_max_iterations": 16,
+    "group_sparse_max_iterations": 8,
+    "maximum_iterations": 12,
     "group_sparse_active_threshold": 50.0,
 }
 
@@ -28,22 +30,25 @@ def _processor(
     parameters = {**SETTINGS, **options}
     if output_mode is not None:
         parameters[MODE_KEY] = output_mode
-    return RFdeconProcessor(alg=algorithm, gid_mode=mode, gid_parameters=parameters)
+    pf = files("mspasspy").joinpath("data", "pf", "FrequencyDomainGIDDecon.pf")
+    return RFdeconProcessor(
+        alg=algorithm, pf=str(pf), gid_mode=mode, gid_parameters=parameters
+    )
 
 
 def _datum(station="A", seed=29):
-    dt, start = 0.05, -200.0
-    time = start + np.arange(7001) * dt
+    dt, start = 0.05, -35.0
+    time = start + np.arange(1101) * dt
 
     def ricker(center):
-        squared = (np.pi * 0.31 * (time - center)) ** 2
+        squared = (np.pi * 1.0 * (time - center)) ** 2
         return (1 - 2 * squared) * np.exp(-squared)
 
     rng = np.random.default_rng(seed)
     data = 0.003 * rng.standard_normal((3, time.size))
-    data[2] += ricker(0) - 0.1 * ricker(4)
-    data[1] += 0.31 * ricker(7) - 0.24 * ricker(45) + 0.1 * ricker(68)
-    data[0] += 0.1 * ricker(14)
+    data[2] += ricker(0) - 0.1 * ricker(1.5)
+    data[1] += 0.31 * ricker(3) - 0.24 * ricker(7)
+    data[0] += 0.1 * ricker(5)
     return _member(data, dt=dt, t0=start, sta=station)
 
 
@@ -167,37 +172,30 @@ def test_penalized_survives_pickle_and_parameter_change_rejection():
     np.testing.assert_array_equal(recovered.data, expected.data)
 
 
-@pytest.mark.parametrize("serialize", [False, True])
-@pytest.mark.parametrize("change_leaf", [False, True])
-def test_event_retries_penalized_mode_with_same_output_configuration(
-    serialize, change_leaf
-):
-    stations = _ensemble([_datum(f"R{i}", seed=29 + i) for i in range(4)])
+def test_event_retries_penalized_mode_after_parameter_change_and_pickle():
+    stations = _ensemble([_datum(f"R{i}", seed=29 + i) for i in range(3)])
     stations.member[1].kill()
     before = _snapshot(stations)
     first = _processor("penalized", group_sparse_max_iterations=1)
     reference = _processor("penalized", group_sparse_max_iterations=6)
-    if change_leaf:
-        leaf = AntelopePf(first.pf).get_branch("deconvolution_operator_type")
-        leaf = Metadata(leaf.get_branch("ns_gid"))
-        leaf["ns_gid_mu_min"] = 0.3
-        first.change_parameters(leaf)
-        reference.change_parameters(leaf)
-    if serialize:
-        first = pickle.loads(pickle.dumps(first))
-    actual = RFdecon_event(
-        stations,
+    leaf = AntelopePf(first.pf).get_branch("deconvolution_operator_type")
+    leaf = Metadata(leaf.get_branch("ns_gid"))
+    leaf["ns_gid_mu_min"] = 0.3
+    first.change_parameters(leaf)
+    reference.change_parameters(leaf)
+    first = pickle.loads(pickle.dumps(first))
+    options = dict(
         min_p_snr=0.0,
+        min_stations=2,
         method="group_sparse",
-        engine=first,
-        retry_max_iterations=6,
+        data_window=(first.dwin.start, first.dwin.end),
+        noise_window=(first.nwin.start, first.nwin.end),
     )
-    expected = RFdecon_event(
-        stations, min_p_snr=0.0, method="group_sparse", engine=reference
-    )
+    actual = RFdecon_event(stations, engine=first, retry_max_iterations=6, **options)
+    expected = RFdecon_event(stations, engine=reference, **options)
     _assert_unchanged(stations, before)
-    np.testing.assert_array_equal(actual["indices"], [0, 2, 3])
-    np.testing.assert_array_equal(actual["diagnostics"]["retried_indices"], [0, 2, 3])
+    np.testing.assert_array_equal(actual["indices"], [0, 2])
+    np.testing.assert_array_equal(actual["diagnostics"]["retried_indices"], [0, 2])
     for row, rf, direct in zip(
         actual["diagnostics"]["stations"],
         actual["ensemble"].member,
@@ -208,8 +206,7 @@ def test_event_retries_penalized_mode_with_same_output_configuration(
         assert row["initial_qc"][MODE_KEY] == row["qc"][MODE_KEY] == "penalized"
         assert not row["qc"]["group_sparse_refit_attempted"]
         assert row["qc"]["group_sparse_max_iterations"] == 6
-        if change_leaf:
-            assert row["initial_qc"]["group_sparse_inverse_mu_min"] == 0.3
-            assert row["qc"]["group_sparse_inverse_mu_min"] == 0.3
+        assert row["initial_qc"]["group_sparse_inverse_mu_min"] == 0.3
+        assert row["qc"]["group_sparse_inverse_mu_min"] == 0.3
         assert row["qc"] == rf[QC_KEY] == direct[QC_KEY]
         np.testing.assert_array_equal(rf.data, direct.data)

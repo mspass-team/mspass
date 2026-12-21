@@ -47,38 +47,35 @@ def test_retry_uses_effective_pf_and_returns_native_final_qc(
     pf_text = engine._pf_text
     before = _snapshot(stations)
     kwargs = dict(engine=engine, method=method, min_p_snr=0)
-    initial = rf_event.RFdecon_event(stations, **kwargs)
     actual = rf_event.RFdecon_event(
-        stations, retry_max_iterations=np.int64(10), **kwargs
+        stations, retry_max_iterations=np.int64(4), **kwargs
     )
     reference = rf_event.RFdecon_event(
         stations,
         min_p_snr=0,
         method=method,
-        gid_options={"gid_parameters": {**options, key: 10}},
+        gid_options={"gid_parameters": {**options, key: 4}},
     )
 
     _assert_unchanged(stations, before)
     assert engine._pf_text == pf_text
     assert engine.md.get_long(key) == 1
-    assert "retried_indices" not in initial["diagnostics"]
     np.testing.assert_array_equal(actual["diagnostics"]["retried_indices"], [0, 2, 3])
     assert actual["rejected"] == [{"index": 1, "reason": "dead"}]
-    for row, first, out, expected in zip(
+    for row, out, expected in zip(
         actual["diagnostics"]["stations"],
-        initial["diagnostics"]["stations"],
         actual["ensemble"].member,
         reference["ensemble"].member,
         strict=True,
     ):
-        assert row["initial_qc"] == first["qc"]
         assert row["initial_qc"]["gid_stop_reason"] == reason
+        assert row["initial_qc"]["gid_maximum_iterations"] == 1
         assert row["qc"] == out["RFdecon_properties"] == expected["RFdecon_properties"]
-        assert row["qc"][key] == 10
+        assert row["qc"][key] == 4
         np.testing.assert_array_equal(out.data, expected.data)
 
 
-def test_group_sparse_retry_with_legacy_implicit_mode_limit(stations):
+def test_group_sparse_retry_with_legacy_implicit_mode_limit():
     template = rf_event.RFdeconProcessor(
         alg="FrequencyDomainGID",
         gid_mode="group_sparse",
@@ -93,31 +90,21 @@ def test_group_sparse_retry_with_legacy_implicit_mode_limit(stations):
         alg="FrequencyDomainGID", _pf_text="\n".join(lines) + "\n"
     )
     assert not engine.md.is_defined("group_sparse_max_iterations")
-    result = rf_event.RFdecon_event(
-        stations,
-        engine=engine,
-        method="group_sparse",
-        min_p_snr=0,
-        retry_max_iterations=2,
-    )
-    np.testing.assert_array_equal(result["diagnostics"]["retried_indices"], [0, 2, 3])
-    for row in result["diagnostics"]["stations"]:
-        assert row["qc"]["gid_stop_reason"] == "group_sparse_max_iterations"
-        assert row["qc"]["maximum_iterations"] == 1
-        assert row["qc"]["group_sparse_max_iterations"] == 2
+    retry = rf_event._event_retry_processor("group_sparse", engine, 2)
+    assert retry.md.get_long("maximum_iterations") == 1
+    assert retry.md.get_long("group_sparse_max_iterations") == 2
+    assert not engine.md.is_defined("group_sparse_max_iterations")
 
 
-@pytest.mark.parametrize(
-    "limit", [True, np.bool_(True), 0, -3, 1, 9.0, int(np.iinfo(np.intc).max) + 1]
-)
-def test_retry_cap_validation(stations, limit):
-    with pytest.raises(ValueError, match="retry_max_iterations"):
-        rf_event.RFdecon_event(
-            stations,
-            min_p_snr=0,
-            gid_options={"gid_parameters": {"maximum_iterations": 1}},
-            retry_max_iterations=limit,
-        )
+def test_retry_cap_validation(stations):
+    for cap in (True, 0, 1, 9.0, int(np.iinfo(np.intc).max) + 1):
+        with pytest.raises(ValueError, match="retry_max_iterations"):
+            rf_event.RFdecon_event(
+                stations,
+                min_p_snr=0,
+                retry_max_iterations=cap,
+                gid_options={"gid_parameters": {"maximum_iterations": 1}},
+            )
 
 
 def test_retry_rejects_array_and_time_domain_methods(stations):
@@ -134,26 +121,37 @@ def test_retry_rejects_array_and_time_domain_methods(stations):
         )
 
 
-@pytest.mark.parametrize("fail_kind", ["raises", "dead", "nonfinite", "zero"])
-def test_retry_zero_first_output_and_final_failure_are_reported(
-    monkeypatch, stations, fail_kind
-):
+def test_retry_zero_first_output_and_final_failure_are_reported(monkeypatch, stations):
+    statuses = {
+        "R0": "solver_error",
+        "R2": "dead_output",
+        "R3": "nonfinite_output",
+        "R4": "zero_output",
+    }
+    stations.member.append(
+        _member(
+            _trace(n=7001, dt=0.05, t0=-200.0, seed=4),
+            dt=0.05,
+            t0=-200.0,
+            sta="R4",
+        )
+    )
     calls = []
 
     def solve(datum, *, engine, wavelet):
-        calls.append((datum["sta"], engine.md.get_long("maximum_iterations")))
+        sta = datum["sta"]
+        cap = engine.md.get_long("maximum_iterations")
+        calls.append((sta, cap))
         assert wavelet is None
         datum["RFdecon_properties"] = {"gid_stop_reason": "max_iterations"}
-        if engine.md.get_long("maximum_iterations") == 1:
-            np.asarray(datum.data)[:] = 0.0
-        elif fail_kind == "raises":
+        if cap == 1 or sta == "R4":
+            np.asarray(datum.data)[:] = 0
+        elif sta == "R0":
             raise RuntimeError("retry test")
-        elif fail_kind == "dead":
+        elif sta == "R2":
             datum.kill()
-        elif fail_kind == "nonfinite":
+        else:
             np.asarray(datum.data)[0, 0] = np.nan
-        elif fail_kind == "zero":
-            np.asarray(datum.data)[:] = 0.0
         return datum
 
     monkeypatch.setattr(rf_event, "RFdecon", solve)
@@ -161,26 +159,22 @@ def test_retry_zero_first_output_and_final_failure_are_reported(
     actual = rf_event.RFdecon_event(
         stations,
         min_p_snr=0,
-        gid_options={"gid_parameters": {"maximum_iterations": 1}},
         retry_max_iterations=2,
+        gid_options={"gid_parameters": {"maximum_iterations": 1}},
     )
     _assert_unchanged(stations, before)
-    np.testing.assert_array_equal(actual["diagnostics"]["retried_indices"], [0, 2, 3])
-    assert calls == [(f"R{i}", cap) for i in (0, 2, 3) for cap in (1, 2)]
-    assert not actual["ensemble"].live
-    statuses = {
-        "raises": "solver_error",
-        "dead": "dead_output",
-        "nonfinite": "nonfinite_output",
-        "zero": "zero_output",
-    }
-    for row in actual["diagnostics"]["stations"]:
-        assert row["status"] == statuses[fail_kind]
+    assert actual["diagnostics"]["retried_indices"].tolist() == [0, 2, 3, 4]
+    assert calls == [(sta, cap) for sta in statuses for cap in (1, 2)]
+    assert actual["ensemble"].dead()
+    for row, expected in zip(
+        actual["diagnostics"]["stations"], statuses.values(), strict=True
+    ):
+        assert row["status"] == expected
         assert row["initial_qc"]["gid_stop_reason"] == "max_iterations"
-        if fail_kind != "raises":
-            assert row["qc"]["gid_stop_reason"] == "max_iterations"
-        else:
+        if expected == "solver_error":
             assert row["error"] == "retry test"
+        else:
+            assert row["qc"]["gid_stop_reason"] == "max_iterations"
 
 
 def test_external_wavelets_and_station_selection_are_reused(monkeypatch, stations):

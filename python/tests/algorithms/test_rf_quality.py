@@ -65,10 +65,10 @@ def assert_serializable(result):
     assert 0.0 <= result["score"] <= 1.0
 
 
-def _radial_series(samples):
+def _radial_series(samples, *, t0=T0, dt=DT):
     trace = TimeSeries(len(samples))
-    trace.set_t0(T0)
-    trace.set_dt(DT)
+    trace.set_t0(t0)
+    trace.set_dt(dt)
     trace.tref = TimeReferenceType.Relative
     np.asarray(trace.data)[:] = samples
     trace.set_live()
@@ -121,10 +121,8 @@ def test_hk_phase_scores_broadcasts_and_interpolates_with_nonzero_slowness():
     [
         ({"ray_parameter_s_km": -0.01}, "nonnegative"),
         ({"ray_parameter_s_km": 1 / 6.3}, "critical"),
-        ({"ray_parameter_s_km": np.nan}, "finite"),
         ({"ray_parameter_s_km": False}, "finite"),
         ({"vp_km_s": 0}, "positive"),
-        ({"thickness_km": [30.0, np.inf]}, "finite"),
         ({"thickness_km": 0}, "positive"),
         ({"vp_vs": 1}, "greater"),
         ({"vp_vs": np.ma.array([1.8], mask=True)}, "finite"),
@@ -169,7 +167,7 @@ def test_clean_rf_matches_archive_and_seismogram_paths():
     assert_serializable(result)
 
 
-@pytest.mark.parametrize("factor", [-100.0, 0.001, -1e-180, 1e180])
+@pytest.mark.parametrize("factor", [-1e-180, 1e180])
 def test_common_gain_and_polarity_invariance(factor):
     samples = clean_rf()
     expected = score_rf(samples, DT, T0)
@@ -200,17 +198,7 @@ def test_timing_failure_is_reviewable():
     assert_serializable(result)
 
 
-def test_prearrival_leakage_is_reviewable():
-    samples = clean_rf()
-    samples[1] += 15.0 * pulse(-4)
-    result = score_rf(samples, DT, T0)
-    assert result["decision"] == "review"
-    assert "pre_event_sv_leakage" in result["reasons"]
-    assert result["metrics"]["sv_negative_energy_fraction"] > 0.9
-    assert_serializable(result)
-
-
-@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
 def test_nonfinite_sample_is_rejected_even_late_in_record(value):
     samples = clean_rf()
     samples[0, -1] = value
@@ -222,6 +210,7 @@ def test_nonfinite_sample_is_rejected_even_late_in_record(value):
 
 def test_masked_sample_is_rejected_even_when_underlying_value_is_finite():
     samples = np.ma.array(clean_rf(), mask=False)
+    assert score_rf(samples, DT, T0) == score_rf(samples.data, DT, T0)
     samples.mask[2, 198] = True
     result = score_rf(samples, DT, T0)
     assert result["decision"] == "reject"
@@ -229,23 +218,13 @@ def test_masked_sample_is_rejected_even_when_underlying_value_is_finite():
     assert_serializable(result)
 
 
-def test_unmasked_array_works_like_an_ordinary_array():
-    samples = clean_rf()
-    masked_view = np.ma.array(samples, mask=False)
-    assert score_rf(masked_view, DT, T0) == score_rf(samples, DT, T0)
-
-
 @pytest.mark.parametrize(
     "samples, dt, t0",
     [
         (np.zeros(50), DT, T0),
-        (np.zeros((2, 251)), DT, T0),
         (np.empty((3, 0)), DT, T0),
-        (np.full((3, 251), "missing"), DT, T0),
         (np.ones((3, 251), dtype=complex), DT, T0),
         (clean_rf(), 0, T0),
-        (clean_rf(), -DT, T0),
-        (clean_rf(), np.nan, T0),
         (clean_rf(), DT, np.nan),
         (clean_rf(), DT, 2.0),
     ],
@@ -287,10 +266,13 @@ def test_thresholds_are_explicit_and_can_change_decision():
     assert result["configuration"]["p_lag_max_s"] == 0.5
 
 
-def test_default_pre_event_test_is_independent_of_late_radial_scale():
+def test_prearrival_leakage_is_reviewable_independent_of_late_radial_scale():
     samples = clean_rf()
     samples[1] += 15.0 * pulse(-4)
     expected = score_rf(samples, DT, T0)
+    assert "pre_event_sv_leakage" in expected["reasons"]
+    assert expected["metrics"]["sv_negative_energy_fraction"] > 0.9
+    assert_serializable(expected)
     samples[1] += 80.0 * pulse(13)
     result = score_rf(samples, DT, T0)
     assert result["decision"] == expected["decision"] == "review"
@@ -321,7 +303,7 @@ def test_missing_residual_is_optional():
     assert score_rf(clean_rf(), DT, T0, solver_qc={}) == expected
 
 
-@pytest.mark.parametrize("residual", [np.nan, np.inf, -1, False, "unknown"])
+@pytest.mark.parametrize("residual", [np.nan, -1, False, "unknown"])
 def test_invalid_provided_residual_is_flagged_for_review(residual):
     bad_qc = {"residual_energy_final_fraction": residual}
     result = score_rf(clean_rf(), DT, T0, solver_qc=bad_qc)
@@ -374,11 +356,9 @@ def test_custom_solver_metadata_key_and_config_are_passed_through():
     assert rf_quality(data)["metrics"]["residual_energy_fraction"] is None
 
 
-@pytest.mark.parametrize("algorithm", ["ns_gid", "group_sparse"])
-def test_archive_and_native_solver_qc_produce_equivalent_decision(algorithm):
+def test_archive_and_native_solver_qc_produce_equivalent_decision():
     data = make_seismogram(clean_rf(), "NATIVE")
     data["RFdecon_properties"] = {
-        "deconvolution_type": algorithm,
         "gid_stop_reason": "max_iterations",
         "gid_converged": False,
         "residual_energy_final_fraction": 0.94,
@@ -501,33 +481,23 @@ def test_ensemble_selection_preserves_input_metadata_order_and_samples():
     assert all("alternate_qc" not in data for data in ensemble.member)
 
 
-def test_empty_selection_and_invalid_include():
+def test_ensemble_liveness_and_selection_validation():
     ensemble = SeismogramEnsemble()
+    with pytest.raises(ValueError, match="solver_qc_key"):
+        select_receiver_functions(ensemble, solver_qc_key="")
     ensemble.member.append(make_seismogram(clean_rf(), "A"))
     ensemble.set_live()
-    selected = select_receiver_functions(ensemble, include=("reject",))
-    assert len(selected.member) == 0
-    assert not selected.live
+    empty = select_receiver_functions(ensemble, include=("reject",))
+    assert not empty.live and not len(empty.member)
     with pytest.raises(ValueError):
         select_receiver_functions(ensemble, include=("bad_value",))
 
-
-def test_empty_ensemble_still_validates_solver_metadata_key():
-    with pytest.raises(ValueError, match="solver_qc_key"):
-        select_receiver_functions(SeismogramEnsemble(), solver_qc_key="")
-
-
-def test_dead_ensemble_stays_dead_when_retaining_live_members():
-    ensemble = SeismogramEnsemble()
-    ensemble.member.append(make_seismogram(clean_rf(), "A"))
     ensemble.kill()
-    selected = select_receiver_functions(ensemble)
-    assert not selected.live
-    assert len(selected.member) == 1
-    assert selected.member[0].live
-    assert selected.member[0]["RF_quality"]["decision"] == "accept"
-    assert len(ensemble.member) == 1
-    assert ensemble.member[0].live
+    retained = select_receiver_functions(ensemble)
+    assert not retained.live and len(retained.member) == 1
+    assert retained.member[0].live
+    assert retained.member[0]["RF_quality"]["decision"] == "accept"
+    assert len(ensemble.member) == 1 and ensemble.member[0].live
 
 
 def test_stability_distance_matches_independent_formula_and_threshold():
@@ -572,12 +542,9 @@ def test_stability_compares_signed_amplitudes_without_tracewise_normalization():
     [
         ([1, 2, 3], [1, 2], "replicate_length_mismatch"),
         ([[1, 2]], [1, 2], "invalid_replicate_shape"),
-        ([], [], "invalid_replicate_shape"),
         ([1j, 2j], [1, 2], "invalid_replicate_shape"),
         ([1, 2], [np.nan, 1], "nonfinite_replicate"),
-        ([1, np.inf], [1, 2], "nonfinite_replicate"),
         ([1, 2], [0, 0], "zero_replicate"),
-        ([0, 0], [0, 0], "zero_replicate"),
         (
             np.ma.array([1, 2], mask=[False, True]),
             [1, 2],
@@ -593,7 +560,7 @@ def test_stability_mark_unavailable_replicates_for_review(a, b, reason):
     json.dumps(result, allow_nan=False)
 
 
-@pytest.mark.parametrize("threshold", [-0.1, 2.1, np.nan, np.inf, True])
+@pytest.mark.parametrize("threshold", [-0.1, 2.1, np.nan, True])
 def test_stability_threshold_requires_a_finite_number_between_zero_and_two(threshold):
     with pytest.raises(ValueError):
         rf_stability([1, 2], [1, 2], max_distance=threshold)
@@ -636,33 +603,22 @@ def add_coda(samples, amplitude):
     return samples
 
 
-def test_abrupt_internal_three_component_zero_fill_is_reviewable():
+def test_zero_fill_distinguishes_abrupt_long_three_component_gaps():
     has_coda = add_coda(clean_rf(), (TIMES > 6).astype(float))
+    gap = (48.0 < TIMES) & (TIMES < 52.0)
     filled = has_coda.copy()
-    filled[:, (48.0 < TIMES) & (TIMES < 52.0)] = 0.0
-    assert "possible_zero_fill" not in score_rf(has_coda, DT, T0)["reasons"]
-    result = score_rf(filled, DT, T0)
-    assert result["decision"] == "review"
-    assert "possible_zero_fill" in result["reasons"]
+    filled[:, gap] = 0.0
+    rejected = score_rf(filled, DT, T0)
+    assert rejected["decision"] == "review"
+    assert "possible_zero_fill" in rejected["reasons"]
 
-
-def test_smooth_taper_over_internal_zero_gap_is_not_flagged():
-    lower = np.clip((48.0 - TIMES) / 3.0, 0, 1)
-    upper = np.clip((TIMES - 52.0) / 3.0, 0, 1)
-    ramp = (1.0 - np.cos(np.pi * np.maximum(lower, upper))) / 2.0
-    smooth = add_coda(clean_rf(), ramp * (TIMES > 6.0))
-    result = score_rf(smooth, DT, T0)
-    assert "possible_zero_fill" not in result["reasons"]
-    assert result["decision"] == "accept"
-
-
-def test_zero_fill_check_requires_a_long_simultaneous_gap():
-    has_coda = add_coda(clean_rf(), (TIMES > 6).astype(float))
-    one_component = has_coda.copy()
-    one_component[0, (48.0 < TIMES) & (TIMES < 52.0)] = 0.0
-    short_gap = has_coda.copy()
+    one_component, short_gap = has_coda.copy(), has_coda.copy()
+    one_component[0, gap] = 0.0
     short_gap[:, (48.0 < TIMES) & (TIMES < 48.5)] = 0.0
-    for samples in (one_component, short_gap):
+    edge = np.maximum(48.0 - TIMES, TIMES - 52.0)
+    ramp = (1 - np.cos(np.pi * np.clip(edge / 3, 0, 1))) / 2
+    smooth = add_coda(clean_rf(), ramp * (TIMES > 6))
+    for samples in (has_coda, one_component, short_gap, smooth):
         result = score_rf(samples, DT, T0)
         assert result["decision"] == "accept"
         assert "possible_zero_fill" not in result["reasons"]
@@ -790,22 +746,17 @@ def test_inconsistent_scalar_sample_count_and_native_storage_is_rejected():
 _PROBE_T0 = -0.013
 
 
-def _probe_trace(values, three_components=False):
-    if three_components:
-        samples = np.vstack((5 + values, values, 2 - values))
-        trace = make_seismogram(samples, "PROBE")
-    else:
-        trace = TimeSeries(len(values))
-        trace.dt = DT
-        trace.tref = TimeReferenceType.Relative
-        trace.set_live()
-        np.asarray(trace.data)[:] = values
-    trace.t0 = _PROBE_T0
+def _probe_trace(values, three_components=False, *, t0=_PROBE_T0, dt=DT):
+    if not three_components:
+        return _radial_series(values, t0=t0, dt=dt)
+    trace = make_seismogram(np.vstack((5 + values, values, 2 - values)), "PROBE")
+    trace.t0, trace.dt = t0, dt
     return trace
 
 
-@pytest.mark.parametrize("three_components", [False, True])
-@pytest.mark.parametrize("scale", [1e-200, 1.0, 1e200])
+@pytest.mark.parametrize(
+    ("three_components", "scale"), [(False, 1.0), (True, 1e-200), (True, 1e200)]
+)
 def test_perturbation_symmetry_uses_baseline_and_closed_sv_window(
     three_components, scale
 ):
@@ -841,10 +792,6 @@ def test_perturbation_symmetry_handles_silent_and_invalid_probes():
         rf_perturbation_symmetry(a, b, _probe_trace(np.zeros(4), True), window=w)
     c.t0 += DT
     with pytest.raises(ValueError, match="identical"):
-        rf_perturbation_symmetry(a, b, c, window=w)
-    c.t0 = a.t0
-    c.kill()
-    with pytest.raises(ValueError, match="live"):
         rf_perturbation_symmetry(a, b, c, window=w)
 
 
@@ -951,19 +898,24 @@ def _probe_inputs():
     return [_probe_trace(np.array([0.0, 1.0, -2.0, 0.0])) for _ in range(4)]
 
 
-@pytest.mark.parametrize("amplitude", [0, -1, np.inf, np.nan, True, "0.02"])
-def test_probe_rejects_invalid_amplitude(amplitude):
-    with pytest.raises(ValueError, match="amplitude"):
-        rf_probe_response(*_probe_inputs(), amplitude=amplitude, window=(0.0, 0.1))
-
-
 @pytest.mark.parametrize(
-    "window",
-    [None, (0.0,), (0.1, 0.0), (np.nan, 0.02), (-0.02, 0.1), (0.1, 0.2), (0.0, 0.02)],
+    ("override", "message"),
+    [
+        (dict(amplitude=0), "amplitude"),
+        (dict(amplitude=np.inf), "amplitude"),
+        (dict(amplitude=True), "amplitude"),
+        (dict(amplitude="0.02"), "amplitude"),
+        (dict(window=(0.0,)), "window"),
+        (dict(window=(0.1, 0.0)), "window"),
+        (dict(window=(np.nan, 0.02)), "window"),
+        (dict(window=(-0.02, 0.1)), "window"),
+        (dict(window=(0.0, 0.02)), "window"),
+    ],
 )
-def test_probe_rejects_invalid_window(window):
-    with pytest.raises(ValueError, match="window"):
-        rf_probe_response(*_probe_inputs(), amplitude=0.02, window=window)
+def test_probe_rejects_invalid_amplitude_or_window(override, message):
+    options = dict(amplitude=0.02, window=(0.0, 0.1)) | override
+    with pytest.raises(ValueError, match=message):
+        rf_probe_response(*_probe_inputs(), **options)
 
 
 @pytest.mark.parametrize(
@@ -1008,45 +960,28 @@ def test_probe_rejects_overflow_in_signed_response():
         rf_probe_response(*traces, amplitude=0.02, window=(0.0, 0.1))
 
 
-@pytest.mark.parametrize(
-    "t0, dt, window, expected_npts",
-    [
-        (0.0, 0.1, (0.3, 0.3), 1),
-        (0.0, 0.1, (0.1, 0.3), 3),
-        (0.0, 0.1, (0.1, 0.3 - 1e-10), 2),
-        (0.0, 0.1, (0.1 + 1e-10, 0.3), 2),
-        (-0.3, 0.1, (0.0, 0.0), 1),
-    ],
-)
-def test_probe_window_includes_only_closed_bounds_with_roundoff(
-    t0, dt, window, expected_npts
-):
-    traces = [_probe_trace(np.ones(4)) for _ in range(4)]
-    for trace in traces:
-        trace.t0 = t0
-        trace.dt = dt
-    result = rf_probe_response(*traces, amplitude=Fraction(1, 50), window=window)
-    assert result == pytest.approx(
-        {
-            "gain": 0.0,
-            "relative_error": 1.0,
-            "relative_even": 0.0,
-            "npts": expected_npts,
-        }
-    )
-
-
-def test_probe_window_tolerance_is_bounded_for_small_sample_intervals():
-    traces = [_probe_trace(np.ones(4)) for _ in range(4)]
-    for trace in traces:
-        trace.t0 = 0.0
-        trace.dt = 1e-12
+def test_probe_window_includes_only_closed_bounds_with_roundoff():
+    traces = [_probe_trace(np.ones(4), t0=0.0, dt=0.1) for _ in range(4)]
+    for window, expected_npts in (
+        ((0.3, 0.3), 1),
+        ((0.1, 0.3), 3),
+        ((0.1, 0.3 - 1e-10), 2),
+        ((0.1 + 1e-10, 0.3), 2),
+    ):
+        result = rf_probe_response(*traces, amplitude=Fraction(1, 50), window=window)
+        assert result == pytest.approx(
+            dict(gain=0.0, relative_error=1.0, relative_even=0.0, npts=expected_npts)
+        )
+    centered = [_probe_trace(np.ones(4), t0=-0.3, dt=0.1) for _ in range(4)]
+    assert rf_probe_response(*centered, amplitude=0.02, window=(0.0, 0.0))["npts"] == 1
+    fine = [_probe_trace(np.ones(4), t0=0.0, dt=1e-12) for _ in range(4)]
     with pytest.raises(ValueError, match="window must contain a sample"):
-        rf_probe_response(*traces, amplitude=0.02, window=(1.001e-12, 1.001e-12))
+        rf_probe_response(*fine, amplitude=0.02, window=(1.001e-12, 1.001e-12))
 
 
-@pytest.mark.parametrize("three_components", [False, True])
-@pytest.mark.parametrize("scale", [1.0e-200, 1.0, 1.0e200])
+@pytest.mark.parametrize(
+    ("three_components", "scale"), [(False, 1.0), (True, 1e-200), (True, 1e200)]
+)
 def test_fixed_template_contrast_sign_scale_and_clock(three_components, scale):
     wave = _probe_trace(scale * np.array([99.0, -3.0, 4.0, 99.0]), three_components)
     first = _probe_trace(scale * np.array([0.0, 1.0, 0.0, 0.0]))

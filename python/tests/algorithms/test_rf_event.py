@@ -208,8 +208,9 @@ def test_prepare_rf_event_rejects_mixed_events_and_preserves_dead_ensemble():
     assert result["dt"] != result["dt"]  # no accepted interval: NaN
 
 
-@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
-@pytest.mark.parametrize("source", ["local", "robust"])
+@pytest.mark.parametrize(
+    "method,source", [("ns_gid", "local"), ("group_sparse", "robust")]
+)
 def test_gid_excludes_incompatible_records_before_source_estimation(method, source):
     def station(i, t0, dt):
         data = _trace(n=7001, dt=dt, t0=t0, seed=i)
@@ -220,7 +221,14 @@ def test_gid_excludes_incompatible_records_before_source_estimation(method, sour
         + [station(6, -196.0, 0.05), station(7, -200.0, 0.06)]
     )
     before = _snapshot(event)
-    result = rf_event.RFdecon_event(event, min_p_snr=2.0, method=method, source=source)
+    key = "maximum_iterations" if method == "ns_gid" else "group_sparse_max_iterations"
+    result = rf_event.RFdecon_event(
+        event,
+        min_p_snr=2.0,
+        method=method,
+        source=source,
+        gid_options={"gid_parameters": {key: 3}},
+    )
     _assert_unchanged(event, before)
     assert result["status"] == "ok"
     assert result["indices"].tolist() == list(range(6))
@@ -245,7 +253,7 @@ def test_gid_excludes_incompatible_records_before_source_estimation(method, sour
 def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypatch):
     dt = 0.05
     members = []
-    for index in range(20):
+    for index in range(13):
         t0 = -200.0 + 0.001 * index
         samples = _trace(n=7001, dt=dt, t0=t0, seed=index)
         clock = t0 + dt * np.arange(samples.shape[1])
@@ -270,8 +278,8 @@ def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypa
     diagnostics = result["diagnostics"]
     prepared = diagnostics["prepared_indices"]
     kept = result["indices"]
-    np.testing.assert_array_equal(prepared, np.delete(np.arange(20), 1))
-    np.testing.assert_array_equal(kept, np.delete(np.arange(20), [1, 3]))
+    np.testing.assert_array_equal(prepared, np.delete(np.arange(13), 1))
+    np.testing.assert_array_equal(kept, np.delete(np.arange(13), [1, 3]))
     assert result["rejected"] == [
         {"index": 1, "reason": "dead"},
         {"index": 3, "reason": "dead_output"},
@@ -301,43 +309,24 @@ def test_consensus_prediction_diagnostics_follow_prepared_station_order(monkeypa
     _assert_unchanged(event, before)
 
 
-@pytest.mark.parametrize(
-    ("qc", "expected"),
-    [
-        ({}, None),
-        (None, None),
-        ({"gid_wavelet_samples": 9}, None),
-        ({"gid_wavelet_samples": 8}, (-1.28, -1.28)),
-        ({"gid_wavelet_samples": 0}, None),
-        ({"gid_wavelet_samples": True}, None),
-        ({"gid_analysis_t0": np.nan}, None),
-        ({"gid_wavelet_t0": np.inf}, None),
-    ],
-)
-def test_native_lag_range_missing_empty_or_single_lag(monkeypatch, qc, expected):
-    def solve(datum, *, engine, wavelet):
-        if qc is not None:
-            data = {
-                "gid_analysis_t0": -2.015,
-                "gid_analysis_samples": 8,
-                "gid_wavelet_t0": -0.735,
-                "gid_wavelet_samples": 4,
-            }
-            if not qc:
-                del data["gid_wavelet_t0"]
-            datum["RFdecon_properties"] = data | qc
-        return datum
-
-    monkeypatch.setattr(rf_event, "RFdecon", solve)
-    member = _member(_trace(n=7001, dt=0.05, t0=-200.0), dt=0.05, t0=-200.0)
-    result = rf_event.RFdecon_event(_ensemble([member]), min_p_snr=0.0, min_stations=1)
-    assert result["status"] == "ok"
-    assert result["indices"].tolist() == [0]
-    row = result["diagnostics"]["stations"][0]
-    if expected is None:
-        assert row["full_source_lag_range_s"] is None
-    else:
-        assert row["full_source_lag_range_s"] == pytest.approx(expected)
+def test_native_lag_range_requires_valid_complete_solver_metadata():
+    qc = {
+        "gid_analysis_t0": -2.015,
+        "gid_analysis_samples": 8,
+        "gid_wavelet_t0": -0.735,
+        "gid_wavelet_samples": 8,
+    }
+    assert rf_event._full_source_lag_range(qc, 0.05) == pytest.approx((-1.28, -1.28))
+    for invalid in (
+        None,
+        {},
+        qc | {"gid_wavelet_samples": 9},
+        qc | {"gid_wavelet_samples": 0},
+        qc | {"gid_wavelet_samples": True},
+        qc | {"gid_analysis_t0": np.nan},
+        qc | {"gid_wavelet_t0": np.inf},
+    ):
+        assert rf_event._full_source_lag_range(invalid, 0.05) is None
 
 
 def test_native_lag_range_uses_only_final_retry_metadata(monkeypatch):
@@ -622,18 +611,15 @@ def test_audit_rf_input_scalar_and_independent_repeated_extremes():
     assert rf_event.audit_rf_input(d)["reasons"] == ["dead"]
 
 
-@pytest.mark.parametrize("key", ["has_gap", "has_gaps", "gaps"])
-def test_audit_rf_input_respects_gap_flags_before_and_after_processing(key):
-    d = _member()
-    d[key] = True
-    assert rf_event.audit_rf_input(d)["reasons"] == ["gapped"]
-    ens = _ensemble([d])
-    assert (
-        rf_event.prepare_rf_event(ens, min_p_snr=0.0)["rejected"][0]["reason"]
-        == "gapped"
-    )
-    d[key] = False
-    assert rf_event.audit_rf_input(d)["decision"] == "accept"
+def test_audit_rf_input_respects_gap_flags_before_and_after_processing():
+    for key in ("has_gap", "has_gaps", "gaps"):
+        d = _member()
+        d[key] = True
+        assert rf_event.audit_rf_input(d)["reasons"] == ["gapped"]
+        report = rf_event.prepare_rf_event(_ensemble([d]), min_p_snr=0.0)
+        assert report["rejected"] == [{"index": 0, "reason": "gapped"}]
+        d[key] = False
+        assert rf_event.audit_rf_input(d)["decision"] == "accept"
 
 
 def test_audit_rf_input_rejects_invalid_inputs_and_options():

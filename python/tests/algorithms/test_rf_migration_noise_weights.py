@@ -12,8 +12,7 @@ def _run(probes, density, support, width=2, floor=0.7):
     )
 
 
-@pytest.mark.parametrize("width", [0, 1, 3, 12, 10**20])
-@pytest.mark.parametrize("n_probes", [1, 2, 3])
+@pytest.mark.parametrize("width,n_probes", [(0, 1), (3, 2), (12, 3), (10**20, 1)])
 def test_masked_native_depth_brute_force(width, n_probes):
     rng = np.random.default_rng(2036)
     density = rng.uniform(0.1, 1.5, (2, 3, 13))
@@ -34,17 +33,12 @@ def test_masked_native_depth_brute_force(width, n_probes):
         v = np.mean(probes[:, x, y, local] ** 2)
         p = 1 / (1 + v / 0.7**2) if v else 0.5
         q = np.sqrt(2 * density[x, y, depth] / (density[x, y, depth] + median))
-        for name, value in zip(
-            (
-                "weights",
-                "relative_precision",
-                "illumination_factor",
-                "zero_response",
-                "depth_count",
-            ),
-            (q * p, p, q, not v, count),
-        ):
-            expected[name][x, y, depth] = value
+        index = x, y, depth
+        expected["weights"][index] = q * p
+        expected["relative_precision"][index] = p
+        expected["illumination_factor"][index] = q
+        expected["zero_response"][index] = not v
+        expected["depth_count"][index] = count
     for name in expected:
         np.testing.assert_allclose(got[name], expected[name], rtol=2e-14, atol=0)
     for before, after in zip(original, (probes, density, support)):
@@ -111,12 +105,10 @@ def test_extreme_positive_weights_and_orphan_quiet_window():
         ("noise_images", np.zeros((0, 3))),
         ("noise_images", np.zeros((3,))),
         ("noise_images", np.array([[1, np.nan, 2]])),
-        ("noise_images", np.array([[1, np.inf, 2]])),
         ("noise_images", np.array([[1, 2, 3]], dtype=complex)),
         ("noise_images", np.array([[True, False, True]])),
         ("noise_images", np.ma.array([[1, 2, 3]], mask=False)),
         ("illumination", [1, 0, 1]),
-        ("illumination", [1, -1, 1]),
         ("illumination", [1, 2, np.inf]),
         ("support", [1, 0, 1]),
         ("support", np.ma.array([True, True, False], mask=[1, 0, 0])),

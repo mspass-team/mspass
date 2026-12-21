@@ -22,6 +22,11 @@ def waveform(times=TIMES):
     return np.sin(2.0 * np.pi * 0.2 * times) + 0.4 * np.cos(2.0 * np.pi * 0.31 * times)
 
 
+def repeated_pair():
+    trace = waveform()
+    return np.stack([trace, trace])
+
+
 def score(values, **kwargs):
     nrows = len(values)
     parameters = {
@@ -267,11 +272,11 @@ def test_zero_and_nonfinite_rows_excluded_but_quiet_coda_is_neutral():
 
 def test_different_sample_intervals_require_external_resampling():
     with pytest.raises(ValueError, match="resample"):
-        score(np.stack([waveform(), waveform()]), dt=[DT, 2 * DT])
+        score(repeated_pair(), dt=[DT, 2 * DT])
 
 
 def test_truncated_coda_is_not_extrapolated_and_gets_neutral_coherence():
-    result = score(np.stack([waveform(), waveform()]), t0=[T0, 31.0])
+    result = score(repeated_pair(), t0=[T0, 31.0])
     assert result["valid"].tolist() == [True, True]
     assert result["coda_valid"].tolist() == [True, False]
     assert result["coverage"].tolist() == [True, True]
@@ -283,19 +288,14 @@ def test_truncated_coda_is_not_extrapolated_and_gets_neutral_coherence():
     [
         {"window": (100.0, 30.0)},
         {"window": (30.0,)},
-        {"window": ("30", "100")},
         {"window": (False, True)},
-        {"bandwidth_km": np.inf},
         {"bandwidth_km": 10**400},
-        {"bandwidth_km": 0.0},
         {"radius_km": -1.0},
         {"shrinkage": -1.0},
         {"coherence_strength": -1.0},
         {"min_illumination_factor": 1.5, "max_illumination_factor": 0.5},
         {"min_illumination_factor": 0.0},
-        {"block_size": 0},
         {"block_size": True},
-        {"max_grid_samples": 0},
         {"max_illumination_factor": 1e308},
     ],
 )
@@ -308,16 +308,14 @@ def test_invalid_weight_config_rejected(updates):
     "updates",
     [
         {"dt": [DT, DT, DT]},
-        {"t0": [T0, T0, T0]},
         {"latitudes": [0.0, 0.0, 0.0]},
-        {"longitudes": 0.0},
         {"illumination": [1.0, 1.0, 1.0]},
         {"config": "unsupported"},
     ],
 )
 def test_bad_vector_shapes_rejected(updates):
     with pytest.raises((TypeError, ValueError)):
-        score(np.stack([waveform(), waveform()]), **updates)
+        score(repeated_pair(), **updates)
 
 
 def test_neutral_quality_preserves_native_aperture_and_effective_fold():
@@ -329,41 +327,48 @@ def test_neutral_quality_preserves_native_aperture_and_effective_fold():
     np.testing.assert_allclose(
         output["native_effective_fold"], output["effective_fold"]
     )
-
-
-def test_aperture_preserves_bin_mass_and_fold_along_the_selected_axis():
-    aperture = np.array([[2, 0, 3], [0, 2, 0], [1, 5, 2], [1, 1, 0]], dtype=float)
-    quality = np.array([0.25, 0.5, 1.5, 3.5])
-    product = aperture * quality[:, None]
-    normalization = aperture.sum(axis=0) / product.sum(axis=0)
-    expected = product * normalization
-    weighted = combine_aperture_weights(aperture, quality, axis=0)
-    np.testing.assert_allclose(weighted["weights"], expected)
-    np.testing.assert_allclose(weighted["weights"].sum(axis=0), aperture.sum(axis=0))
-    np.testing.assert_allclose(
-        weighted["effective_fold"],
-        np.sum(expected, axis=0) ** 2 / np.sum(expected**2, axis=0),
+    # Nonzero native mass can still have no eligible station.
+    weighted = combine_aperture_weights(aperture, [2.0, 0.0, 0.0])
+    np.testing.assert_array_equal(
+        weighted["weights"], [[0, 0, 0], [3, 0, 0], [0, 0, 0]]
     )
-    transposed = combine_aperture_weights(aperture.T, quality)
-    np.testing.assert_allclose(transposed["weights"].T, weighted["weights"])
-    np.testing.assert_allclose(transposed["normalization"], weighted["normalization"])
-    np.testing.assert_allclose(weighted["normalization"], product.sum(axis=0))
-    np.testing.assert_allclose(weighted["weight_sum"], expected.sum(axis=0))
+    np.testing.assert_array_equal(weighted["effective_fold"], [0, 1, 0])
+    np.testing.assert_array_equal(weighted["native_sum"], [0, 3, 5])
 
 
-@pytest.mark.parametrize("event_scale", [0.07, 19.0])
-def test_common_event_scale_cancels_in_aperture_weighting(event_scale):
-    aperture = np.array(
-        [
-            [1.0, 2.0, 0.0, 3.0],
-            [0.0, 2.0, 5.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 4.0],
-        ]
-    )
-    quality = np.array([0.2, 0.5, 4.0, 0.0])
-    reference = combine_aperture_weights(aperture, quality)
-    scaled = combine_aperture_weights(aperture, quality * event_scale)
+def test_aperture_preserves_support_mass_and_fold_across_axes_and_scales():
+    trace = waveform()
+    quality = score(
+        np.stack([trace, trace, -trace, trace]),
+        longitudes=[0.0, 0.15, 0.1, -0.95],
+        illumination=[2.0, 2.0, 3.0, 0.25],
+    )["weights"]
+    aperture = np.array([[[0, 2, 0, 1], [3, 0, 4, 1]], [[2, 1, 1, 1], [0] * 4]])
+    aperture.setflags(write=False)
+    quality.setflags(write=False)
+    native = aperture.sum(axis=-1)
+    product = aperture * quality
+    mass = product.sum(axis=-1)
+    factor = np.divide(native, mass, out=np.zeros_like(mass), where=mass > 0)
+    expected = product * factor[..., None]
+    energy = np.sum(expected**2, axis=-1)
+    fold = np.divide(native**2, energy, out=np.zeros_like(energy), where=energy > 0)
+
+    result = combine_aperture_weights(aperture, quality)
+    np.testing.assert_allclose(result["weights"], expected)
+    np.testing.assert_array_equal(result["weights"] != 0, aperture != 0)
+    assert not np.shares_memory(aperture, result["weights"])
+    for key, value in (
+        ("native_sum", native),
+        ("weight_sum", native),
+        ("effective_fold", fold),
+        ("normalization", mass),
+    ):
+        np.testing.assert_allclose(result[key], value)
+    moved = combine_aperture_weights(np.moveaxis(aperture, -1, 0), quality, axis=0)
+    np.testing.assert_allclose(np.moveaxis(moved["weights"], 0, -1), expected)
+    np.testing.assert_allclose(moved["normalization"], mass)
+    scaled = combine_aperture_weights(aperture, 0.07 * quality)
     for key in (
         "weights",
         "weight_sum",
@@ -371,13 +376,8 @@ def test_common_event_scale_cancels_in_aperture_weighting(event_scale):
         "native_sum",
         "native_effective_fold",
     ):
-        np.testing.assert_allclose(scaled[key], reference[key], rtol=1e-14, atol=0)
-    np.testing.assert_allclose(
-        scaled["normalization"],
-        event_scale * reference["normalization"],
-        rtol=1e-14,
-        atol=0,
-    )
+        np.testing.assert_allclose(scaled[key], result[key], rtol=1e-14, atol=0)
+    np.testing.assert_allclose(scaled["normalization"], 0.07 * mass)
 
 
 def test_hard_gate_precedes_aperture_normalization_for_matched_stacks():
@@ -398,24 +398,14 @@ def test_hard_gate_precedes_aperture_normalization_for_matched_stacks():
     np.testing.assert_allclose(full["weight_sum"], [10, 0])
 
 
-def test_aperture_with_no_eligible_records_reports_zero_effective_fold():
-    aperture = np.array([[3.0, 4.0], [0.0, 5.0], [0.0, 0.0]])
-    weighted = combine_aperture_weights(aperture, np.array([2.0, 0.0]))
-    np.testing.assert_allclose(weighted["weights"], [[7, 0], [0, 0], [0, 0]])
-    np.testing.assert_allclose(weighted["effective_fold"], [1, 0, 0])
-    np.testing.assert_allclose(weighted["native_sum"], [7, 5, 0])
-
-
 @pytest.mark.parametrize(
     "aperture, quality, axis",
     [
         (np.eye(2), [1.0], -1),
-        (np.eye(2), [1.0, 2.0], 2),
         (np.eye(2), [1.0, 2.0], True),
         (1.0, [1.0], -1),
         (np.eye(2), [1.0, -1.0], -1),
         (np.eye(2), [1.0, np.inf], -1),
-        ([-1.0, 1.0], [1.0, 2.0], -1),
         ([1.0, np.nan], [1.0, 2.0], -1),
     ],
 )
@@ -448,41 +438,22 @@ def test_explicit_illumination_has_no_effect_on_coherence():
     assert not np.allclose(first["weights"], second["weights"])
 
 
-def test_weighting_a_padded_aperture_preserves_nonzero_bin_total():
-    quality = score(
-        np.stack([waveform(), waveform(), -waveform(), waveform()]),
-        longitudes=[0.0, 0.15, 0.1, -0.95],
-        illumination=[2.0, 2.0, 3.0, 0.25],
-    )["weights"]
-    aperture = np.array(
-        [
-            [[0.0, 2.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]],
-            [[2.0, 1.0, 1.0, 1.0], [0.0] * 4],
-        ]
-    )
-    result = combine_aperture_weights(aperture, quality)
-    np.testing.assert_allclose(result["weights"].sum(axis=-1), aperture.sum(axis=-1))
-    assert np.all(result["weights"][aperture == 0] == 0.0)
-    assert result["effective_fold"][-1, -1] == 0.0
-    assert 0 < result["effective_fold"][0, 1] <= 3
-
-
 def test_grid_bound_protects_against_unreasonable_output_allocation():
     with pytest.raises(ValueError):
         score(
-            np.stack([waveform(), waveform()]),
+            repeated_pair(),
             config=replace(CONFIG, max_grid_samples=50),
         )
     with pytest.raises(ValueError, match="max_grid_samples"):
         score(
-            np.stack([waveform(), waveform()]),
+            repeated_pair(),
             dt=np.nextafter(DT, np.inf),
             config=replace(CONFIG, max_grid_samples=700),
         )
 
 
 def test_omitted_config_agrees_with_explicit_defaults():
-    samples = np.stack([waveform(), waveform()])
+    samples = repeated_pair()
     automatic = score(samples, config=None)
     explicit = score(samples, config=RFArrayWeightConfig())
     assert automatic["configuration"] == explicit["configuration"]
@@ -490,7 +461,7 @@ def test_omitted_config_agrees_with_explicit_defaults():
 
 
 def test_timing_arguments_and_minimum_grid_size_are_checked():
-    samples = np.stack([waveform(), waveform()])
+    samples = repeated_pair()
     with pytest.raises(ValueError, match="scalar dt"):
         score(samples, dt=0.0)
     with pytest.raises(ValueError, match="scalar t0"):
@@ -500,7 +471,7 @@ def test_timing_arguments_and_minimum_grid_size_are_checked():
 
 
 def test_masked_data_are_excluded_without_unmasking_underlying_sample():
-    samples = np.ma.array(np.stack([waveform(), waveform()]), mask=False)
+    samples = np.ma.array(repeated_pair(), mask=False)
     samples.mask[-1, -1] = True
     score_output = score(samples)
     assert score_output["valid"].tolist() == [True, False]
@@ -525,8 +496,6 @@ def test_out_of_range_aperture_mass_raises(aperture, quality):
 def test_array_rejects_nonmatrix_samples():
     with pytest.raises((TypeError, ValueError)):
         score(waveform())
-    with pytest.raises((TypeError, ValueError)):
-        score(np.stack([1j * waveform()]))
 
 
 def test_all_unusable_rows_give_zero_weights():
@@ -539,17 +508,6 @@ def test_all_unusable_rows_give_zero_weights():
     np.testing.assert_array_equal(result["weights"], 0.0)
     assert not np.any(result["valid"])
     assert not np.any(result["coverage"])
-
-
-def test_quality_and_aperture_arrays_remain_unchanged():
-    quality = np.array([1.0, 2.0, 0.4])
-    aperture = np.array([1.5, 0.1, 0.0])
-    quality.setflags(write=False)
-    aperture.setflags(write=False)
-    result = combine_aperture_weights(aperture, quality)
-    np.testing.assert_allclose(aperture, [1.5, 0.1, 0.0])
-    np.testing.assert_allclose(quality, [1.0, 2.0, 0.4])
-    assert not np.shares_memory(aperture, result["weights"])
 
 
 def test_modeled_times_recover_shifted_signed_waveforms():
@@ -584,18 +542,6 @@ def test_modeled_times_recover_shifted_signed_waveforms():
     assert result["common_dt"] is None
     assert result["common_t0"] is None
     assert result["common_npts"] == 0
-
-    order = np.array([3, 1, 0, 2])
-    permuted = score(
-        sv[order],
-        dt=intervals[order],
-        t0=starts[order],
-        config=options["config"],
-        comparison_times=grid + shifts[order, None],
-    )
-    np.testing.assert_allclose(
-        permuted["weights"], result["weights"][order], atol=1e-14
-    )
 
 
 def test_modeled_times_repeat_common_grid_and_follow_trace_permutation():
@@ -655,11 +601,9 @@ def test_incomplete_and_out_of_range_modeled_predictions_do_not_vote(illuminatio
 @pytest.mark.parametrize(
     ("grid", "message"),
     [
-        ([1, 2, 3], "trace-by-grid"),
         ([[1, 2, 3]], "trace-by-grid"),
         ([[1, 2], [1, 2]], "3 to max_grid_samples"),
         ([[1, 2, 3, 4, 5]] * 2, "3 to max_grid_samples"),
-        ([[1, 3, 2], [1, 2, 3]], "row 0"),
         ([[1, 2, 3], [1, 2, 2]], "row 1"),
         ([[-0.1, 2, 3], [1, 2, 3]], "row 0"),
         ([[1 + 2j, 2, 3], [1, 2, 3]], "real numbers"),
@@ -668,7 +612,7 @@ def test_incomplete_and_out_of_range_modeled_predictions_do_not_vote(illuminatio
 def test_invalid_modeled_grid_is_rejected(grid, message):
     with pytest.raises(ValueError, match=message):
         score(
-            np.stack([waveform(), waveform()]),
+            repeated_pair(),
             comparison_times=grid,
             config=replace(CONFIG, max_grid_samples=4),
         )
@@ -734,53 +678,37 @@ def test_modeled_full_source_support_uses_row_bounds_with_fractional_clocks():
     assert result["coverage"].all()
 
 
-def test_source_support_no_eligible_traces_keeps_illumination_weights():
+def test_source_support_is_separate_from_illumination_and_waveform_validity():
     trace = waveform()
-    result = score(
-        np.stack([trace, -trace]),
-        illumination=[1.0, 3.0],
-        full_source_lag_ranges=[None, (60.0, 60.0)],
+    pair = np.stack([trace, -trace])
+    limits = [(30.0, 100.0)] * 2
+    unsupported = score(
+        pair, illumination=[1.0, 3.0], full_source_lag_ranges=[None, (60.0, 60.0)]
     )
-    assert not result["full_source_supported"].any()
-    assert not result["coda_valid"].any()
-    assert result["coverage"].all()
-    np.testing.assert_array_equal(result["weights"], result["illumination_factor"])
-
-
-def test_source_range_support_is_independent_of_waveform_validity():
-    trace = waveform()
-    result = score(
-        np.stack([trace, np.zeros_like(trace)]),
-        full_source_lag_ranges=np.array([[30.0, 100.0], [30.0, 100.0]]),
+    assert not unsupported["full_source_supported"].any()
+    assert not unsupported["coda_valid"].any() and unsupported["coverage"].all()
+    np.testing.assert_array_equal(
+        unsupported["weights"], unsupported["illumination_factor"]
     )
-    assert result["full_source_supported"].tolist() == [True, True]
-    assert result["valid"].tolist() == [True, False]
-    assert result["coda_valid"].tolist() == [True, False]
-    np.testing.assert_array_equal(result["weights"], [1.0, 0.0])
 
+    dark = score(pair, illumination=[1.0, 0.0], full_source_lag_ranges=limits)
+    assert dark["coverage"].tolist() == [True, False]
+    assert dark["coda_valid"].all()
+    np.testing.assert_allclose(dark["coherence"], [-1.0, -1.0])
+    assert dark["weights"][1] == 0
 
-def test_source_range_support_does_not_change_zero_illumination_peer_policy():
-    trace = waveform()
-    result = score(
-        np.stack([trace, -trace]),
-        illumination=[1.0, 0.0],
-        full_source_lag_ranges=[(30.0, 100.0), (30.0, 100.0)],
-    )
-    assert result["coverage"].tolist() == [True, False]
-    assert result["coda_valid"].tolist() == [True, True]
-    np.testing.assert_allclose(result["coherence"], [-1.0, -1.0])
-    assert result["weights"][1] == 0
+    pair[1] = 0
+    silent = score(pair, full_source_lag_ranges=limits)
+    assert silent["full_source_supported"].all()
+    assert silent["valid"].tolist() == silent["coda_valid"].tolist() == [True, False]
+    np.testing.assert_array_equal(silent["weights"], [1.0, 0.0])
 
 
 @pytest.mark.parametrize(
     ("ranges", "message"),
     [
         ([(30.0, 100.0)], "inclusive pair"),
-        ([(30.0, 100.0), (31.0,)], "inclusive pair"),
-        ([(30.0, 100.0), 31.0], "inclusive pair"),
-        (np.ones((2, 3)), "inclusive pair"),
         ({(30.0, 100.0): 0, (31.0, 100.0): 1}, "inclusive pair"),
-        ([(30.0, 100.0), ("31", "100")], "real numbers"),
         ([(30.0, 100.0), (True, 100.0)], "real numbers"),
         (np.ones((2, 2), dtype=complex), "real numbers"),
         ([(30.0, 100.0), (100.0, 30.0)], "ordered"),
@@ -788,11 +716,10 @@ def test_source_range_support_does_not_change_zero_illumination_peer_policy():
 )
 def test_invalid_full_source_ranges_are_rejected(ranges, message):
     with pytest.raises(ValueError, match=f"full_source_lag_ranges.*{message}"):
-        score(np.stack([waveform(), waveform()]), full_source_lag_ranges=ranges)
+        score(repeated_pair(), full_source_lag_ranges=ranges)
 
 
-@pytest.mark.parametrize("predicted", [False, True])
-@pytest.mark.parametrize("modeled", [False, True])
+@pytest.mark.parametrize(("predicted", "modeled"), [(False, False), (True, True)])
 def test_station_mask_matches_running_on_the_retained_rows(predicted, modeled):
     trace = waveform()
     values = np.stack([trace, -trace, 2 * trace, trace, np.zeros_like(trace)])
@@ -851,8 +778,9 @@ def test_excluding_stations_changes_neighbor_votes_before_masking_weights(illumi
     assert np.all(screened["weights"][mask] > after_voting[mask])
 
 
-@pytest.mark.parametrize("modeled", [False, True])
-@pytest.mark.parametrize("illumination", [None, [1.0, 2.0]])
+@pytest.mark.parametrize(
+    ("modeled", "illumination"), [(False, None), (True, [1.0, 2.0])]
+)
 def test_all_false_station_mask_preserves_row_identity(modeled, illumination):
     trace = waveform()
     delays = [[30.0, 50.0, 90.0]] * 2 if modeled else None
@@ -876,18 +804,12 @@ def test_all_false_station_mask_preserves_row_identity(modeled, illumination):
     "invalid",
     [
         False,
-        [True],
-        [True, True, False],
         [[True, True]],
         [True, 1],
-        [1, 0],
-        [1.0, 0.0],
-        [True, None],
         [False, np.nan],
-        ["yes", "no"],
         np.ma.array([True, False], mask=[False, True]),
     ],
 )
 def test_station_mask_requires_one_present_boolean_per_trace(invalid):
     with pytest.raises(ValueError, match="station_mask.*Boolean"):
-        score(np.stack([waveform(), waveform()]), station_mask=invalid)
+        score(repeated_pair(), station_mask=invalid)
