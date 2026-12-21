@@ -342,45 +342,28 @@ def _find_pf_branch_line_range(lines, branch_name, context):
     )
 
 
-def _replace_pf_scalar_in_branch(
-    text, branch_name, key, value, context, *, allow_missing=False
-):
+def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
     lines = text.splitlines()
     start, end = _find_pf_branch_line_range(lines, branch_name, context)
-    token = r"[^\s#&]\S*" if allow_missing else r"\S+"
-    key_pattern = re.compile(
-        r"^(\s*)" + re.escape(key) + r"\s+" + token + r"(\s*(#.*)?)$"
-    )
-    declaration = re.compile(r"^\s*" + re.escape(key) + r"(?:\s|$)")
+    key_pattern = re.compile(r"^(\s*)" + re.escape(key) + r"\s+\S+(\s*(#.*)?)$")
     matches = []
-    declarations = 0
-    nested_declaration = False
     depth = 1
     for i in range(start + 1, end):
         match = key_pattern.match(lines[i])
         if depth == 1 and match:
             matches.append((i, match))
-        if allow_missing and declaration.match(lines[i]):
-            if depth == 1:
-                declarations += 1
-            else:
-                nested_declaration = True
         depth += lines[i].count("{")
         depth -= lines[i].count("}")
-    if allow_missing and declarations == 0 and not nested_declaration:
-        opener_indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
-        lines.insert(start + 1, f"{opener_indent}    {key} {_format_pf_value(value)}")
-    elif len(matches) == 1 and (not allow_missing or declarations == 1):
-        line_index, match = matches[0]
-        indent = match.group(1)
-        suffix = match.group(2) or ""
-        lines[line_index] = f"{indent}{key} {_format_pf_value(value)}{suffix}"
-    else:
+    if len(matches) != 1:
         raise MsPASSError(
             f"{context}: expected one scalar key {key!r} in {branch_name!r}, "
             f"found {len(matches)}",
             ErrorSeverity.Fatal,
         )
+    line_index, match = matches[0]
+    indent = match.group(1)
+    suffix = match.group(2) or ""
+    lines[line_index] = f"{indent}{key} {_format_pf_value(value)}{suffix}"
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
 
@@ -477,8 +460,7 @@ def make_gid_pf_text(
     branch_name = _gid_branch_name(canonical_alg)
     context = f"make_gid_pf_text({canonical_alg})"
     for key, value in overrides.items():
-        noise_estimator_override = key == "ns_gid_noise_estimator"
-        if noise_estimator_override:
+        if key == "ns_gid_noise_estimator":
             if canonical_alg != "FrequencyDomainGID":
                 raise MsPASSError(
                     f"{context}: ns_gid_noise_estimator requires FrequencyDomainGID",
@@ -489,14 +471,28 @@ def make_gid_pf_text(
                     f"{context}: ns_gid_noise_estimator must be periodogram or wavelet_welch",
                     ErrorSeverity.Fatal,
                 )
-        text = _replace_pf_scalar_in_branch(
-            text,
-            branch_name,
-            key,
-            value,
-            context,
-            allow_missing=noise_estimator_override,
-        )
+            lines = text.splitlines(keepends=True)
+            start, end = _find_pf_branch_line_range(lines, branch_name, context)
+            declaration = re.compile(r"^\s*ns_gid_noise_estimator(?:\s|$)")
+            declared = [
+                line for line in lines[start + 1 : end] if declaration.match(line)
+            ]
+            if not declared:
+                indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+                lines.insert(end, f"{indent}    ns_gid_noise_estimator periodogram\n")
+                text = "".join(lines)
+            elif any(
+                not re.fullmatch(
+                    r"[ 	]*ns_gid_noise_estimator[ 	]+[^\s#&]\S*([ 	]*(#.*)?)",
+                    line.rstrip("\r\n"),
+                )
+                for line in declared
+            ):
+                raise MsPASSError(
+                    f"{context}: expected one scalar key {key!r} in {branch_name!r}",
+                    ErrorSeverity.Fatal,
+                )
+        text = _replace_pf_scalar_in_branch(text, branch_name, key, value, context)
     return text
 
 
