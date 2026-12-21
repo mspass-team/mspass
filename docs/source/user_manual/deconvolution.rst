@@ -3665,6 +3665,59 @@ does not establish reliable depth resolution. Treat the geological
 interpretation as experimental until these controls pass for the survey.
 
 
+Event spikes with frequency attributes
+--------------------------------------
+
+Use this experimental estimator on one live ``SeismogramEnsemble``
+per earthquake. Supply response-corrected SH, SV and L with station
+P-relative times. The solver cuts SV and L from −30 to +120 s,
+removes a linear trend and tapers 5% at each end. Avoid repeated
+tapering. Each step selects a common lag using noise-normalized energy
+in four bands spanning 0.06–0.22 Hz. Signed amplitudes shrink toward a
+separate common value for each station. A per-station ``moveout`` in
+seconds can align a selected arrival. A single shift cannot represent
+depth-dependent moveout across a large array.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_spikes import RFdecon_spikes, spike_band_rf
+   from mspasspy.algorithms.rf_spike_power import spike_power, fit_spike_power
+
+   def solve_event(event):
+       fit = RFdecon_spikes(event, return_spectra=True)
+       if fit["status"] != "ok":
+           return fit["status"], None, None, None
+       # Supply independently modeled times and coordinates on each member.
+       members = [event.member[int(i)] for i in fit["indices"]]
+       times = [tr["ps_lag_s"] for tr in members]
+       xy = [(tr["pierce_east_km"], tr["pierce_north_km"]) for tr in members]
+       stats = spike_power(fit, times, xy, [0, 100, 200, 400, 800, 1600])
+       return fit["status"], fit["ensemble"], spike_band_rf(fit, 1), stats
+
+   # One event per item from a database-backed Dask bag.
+   results = events.map(solve_event)
+
+Keep waveform consumers on workers. Pool the small power summaries
+on common frequency and distance grids before fitting. Supply an
+independent pre-P noise transfer as ``noise`` to subtract single-station
+and station-pair noise power. A matched flat model can calibrate
+propagation with ``fit_spike_power(summary, flat_reference=reference)``.
+Width is measured in seconds. Path scattering, clock errors, finite
+aperture and source removal can all produce a spatial turnover.
+Verify it on disjoint directions and compare station permutations
+before interpreting it as structure.
+
+To retain individual arrivals, pass ``prior=raw_rf`` with an unshaped
+``TimeSeriesEnsemble`` of GID coefficients in the same unique
+``record_id`` order. The pursuit fits the residual after applying
+the station resolution spectrum to the prior. All outputs include the
+prior exactly once. A band export renders fitted amplitudes with
+the common 0.125 Hz Ricker by default for matched-resolution migration.
+Use the observed transfer from ``return_spectra=True`` for spectral
+measurements. Compare against unchanged GID before accepting
+corrections. Without a prior, common support can suppress weak
+conversions seen by few stations.
+
 Implementation and compatibility notes
 --------------------------------------
 

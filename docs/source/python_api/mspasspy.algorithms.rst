@@ -103,6 +103,18 @@ rf_coherent
 .. automodule:: mspasspy.algorithms.rf_coherent
    :members: prepare_kernel, observe, prepare, pre_event_weights, noise_weights, station_subset, prepare_bag, fit_serial, fit_dask, with_reference, profiled_cost, receiver_functions, reference_information, illumination, select_damping, fit_directional, predict_path, select_damping_from_sectors, reduce_direction
 
+rf_spikes
+---------
+
+.. automodule:: mspasspy.algorithms.rf_spikes
+   :members: RFdecon_spikes, spike_band_rf
+
+rf_spike_power
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_spike_power
+   :members: spike_power, fit_spike_power
+
 rf_preprocess
 -------------
 
