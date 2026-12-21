@@ -21,6 +21,7 @@ from mspasspy.algorithms.rf_coherent import (
     prepare_bag,
     prepare_kernel,
     pre_event_weights,
+    predict_path,
     profiled_cost,
     receiver_functions,
     reduce_direction,
@@ -757,3 +758,53 @@ def test_fit_directional_against_dense_shared_and_path_fit():
     for bad_precision in [0, -1, np.nan, np.ones(npath), np.zeros((nsectors, npath))]:
         with pytest.raises(ValueError, match="path precision"):
             fit_directional(H, b, c, nshared=nshared, path_precision=bad_precision)
+
+
+def test_predict_path_matches_dense_leave_one_peer_out():
+    rng = np.random.default_rng(22)
+    designs = [rng.normal(size=(count, 2)) for count in (7, 11, 9)]
+    data = [
+        a @ h + rng.normal(size=len(a))
+        for a, h in zip(designs, [[1.5, 1.0], [0.9, -0.7], [0.2, 0.5]])
+    ]
+    H = np.stack([a.T @ a for a in designs])
+    b = np.stack([a.T @ y for a, y in zip(designs, data)])
+    c = np.array([y @ y for y in data])
+    ridge = 0.1
+
+    def dense(train):
+        design = np.vstack([designs[j] for j in train])
+        target = np.concatenate([data[j] for j in train])
+        s = ridge * np.mean(np.sum(design**2, axis=0))
+        return np.linalg.lstsq(
+            np.vstack((design, np.eye(2) * np.sqrt(s))),
+            np.r_[target, 0.0, 0.0],
+            rcond=None,
+        )[0]
+
+    cross, predicted = [], []
+    for j, (a, y) in enumerate(zip(designs, data)):
+        z = dense([i for i in range(len(designs)) if i != j])
+        cross.append((a @ z) @ y / c[j])
+        predicted.append(np.sum((a @ z) ** 2) / c[j])
+    scale = np.clip(np.sum(cross) / np.sum(predicted), 0, 1)
+    assert 0 < scale < 1
+    result = predict_path(H, b, c, ridge=ridge)
+    np.testing.assert_allclose(result["fold_cross"], cross)
+    np.testing.assert_allclose(result["fold_energy"], predicted)
+    assert result["scale"] == pytest.approx(scale)
+    np.testing.assert_allclose(result["path"], dense(range(len(H))) * scale)
+
+
+def test_predict_path_declines_unsupported_or_opposite_peers():
+    H = np.stack([np.eye(2), np.eye(2)])
+    b = np.array([[1.0, -0.5], [-0.5, 1.0]])
+    c = np.array([2.0, 2.0])
+    for normals, rhs, energy in [(H[:1], b[:1], c[:1]), (H, b, c), (H, b * 0, c)]:
+        result = predict_path(normals, rhs, energy)
+        assert result["scale"] == 0
+        np.testing.assert_array_equal(result["path"], [0, 0])
+    with pytest.raises(ValueError, match="null energy"):
+        predict_path(H, b, [0, 2])
+    with pytest.raises(ValueError, match="ridge"):
+        predict_path(H, b, c, ridge=0)

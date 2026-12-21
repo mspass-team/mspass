@@ -1030,12 +1030,12 @@ def _symmetric_normal(normal):
     return normal
 
 
-def _sector_equations(information, rhs, energy):
+def _sector_equations(information, rhs, energy, *, minimum=2):
     normal = _real_array(information, "sector information")
     rhs = _real_array(rhs, "sector right-hand sides")
     energy = _real_array(energy, "sector energy")
-    if normal.ndim != 3 or len(normal) < 2 or not normal.shape[-1]:
-        raise ValueError("need at least two nonempty sector normal matrices")
+    if normal.ndim != 3 or len(normal) < minimum or not normal.shape[-1]:
+        raise ValueError(f"need at least {minimum} nonempty sector normal matrices")
     n, p, q = normal.shape
     if p != q or rhs.shape != (n, p) or energy.shape != (n,):
         raise ValueError("sector normal, right-hand side, and energy shapes disagree")
@@ -1221,6 +1221,54 @@ def fit_directional(
     if not (np.isfinite(model).all() and np.isfinite(paths).all()):
         raise ValueError("nonfinite directional fit")
     return dict(model=model, paths=paths, selection=selection, penalty=penalty)
+
+
+def predict_path(path_information, path_rhs, residual_energy, *, ridge=0.1):
+    """Predict a path correction from peer events in the same direction.
+
+    Supply each peer's reduced path equations conditional on the same frozen
+    receiver model. Train that receiver model outside the direction and exclude
+    the target event from the peer arrays. Fit a pooled ridge path model, with
+    ridge scaled by the mean pooled normal diagonal. Pool leave-one-peer-out
+    cross terms and predicted energies, each divided by the peer's residual
+    energy, to calibrate a multiplier between zero and one. A single peer or
+    zero predicted energy gives a zero correction.
+
+    Return the shrunken `path`, its `scale`, and the normalized held-out cross
+    terms and predicted energies in peer order.
+    """
+    ridge = _positive(ridge, "ridge")
+    normal, rhs, energy = _sector_equations(
+        path_information, path_rhs, residual_energy, minimum=1
+    )
+    peers = list(zip(normal, rhs, energy, strict=True))
+    cross = np.zeros(len(peers))
+    predicted = np.zeros(len(peers))
+    zero = np.zeros(rhs.shape[1])
+
+    def fit_path(training):
+        H, b, _ = _sum_batch(training)
+        strength = np.diag(H).mean()
+        if strength == 0:
+            return zero
+        penalty = np.full(len(b), ridge * strength)
+        path, _, _ = model_step((H, b, 0.0), zero, penalty)
+        return path
+
+    for j, (H, b, c) in enumerate(peers):
+        if len(peers) == 1:
+            break
+        held = fit_path(peers[:j] + peers[j + 1 :])
+        cross[j] = held @ b / c
+        predicted[j] = held @ H @ held / c
+    numerator, denominator = cross.sum(), predicted.sum()
+    if not np.isfinite([numerator, denominator]).all():
+        raise ValueError("nonfinite path prediction")
+    scale = float(np.clip(numerator / denominator, 0, 1)) if denominator > 0 else 0.0
+    path = fit_path(peers) * scale if scale else zero
+    if not np.isfinite(path).all():
+        raise ValueError("nonfinite path prediction")
+    return dict(path=path, scale=scale, fold_cross=cross, fold_energy=predicted)
 
 
 def select_damping(

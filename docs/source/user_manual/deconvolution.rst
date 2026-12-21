@@ -3512,6 +3512,26 @@ The ordinary event selector above has no separate path design.
 Use ``reduce_direction`` and ``select_damping_from_sectors`` directly
 for other path subspaces or custom linearized forward operators.
 
+Predicting the path contribution for a new event requires a separate
+check. First fit the receiver model on *other* sectors. For each peer
+earthquake in the same sector as the new event, subtract the prediction
+of the frozen receiver model from its whitened data. Form one normal
+equation per peer with the path design alone and this residual. Omit
+the new earthquake throughout, including when estimating the shrinkage.
+
+.. code-block:: python
+
+   prediction = rf.predict_path(peer_normals, peer_rhs, peer_energies)
+   predicted_path = path_design @ prediction["path"]
+
+The function fits a path response to the peers and tests its repeatability
+by holding out each peer in turn. An unreliable correction shrinks toward
+zero. A single peer yields zero correction. With no peers, skip the
+correction entirely. The ridge parameter here is dimensionless and
+scales the mean training diagonal in each fit. This step tests prediction
+across earthquakes within a sector, separately from selection of receiver
+damping across sectors.
+
 A narrow range of slownesses can make a converted phase and a path
 arrival nearly indistinguishable. Check common structure against a
 fit without path columns, vary the path precision, and test known
