@@ -145,6 +145,14 @@ rf_ps
 .. automodule:: mspasspy.algorithms.rf_ps
    :members: PsRayTable
 
+rf_bandwidth
+------------
+
+.. automodule:: mspasspy.algorithms.rf_bandwidth
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 rf_fresnel_event
 ----------------
 

@@ -24,6 +24,11 @@ from mspasspy.algorithms.rf_array_wavelet import (
     estimate_array_wavelet_consensus,
     estimate_array_wavelets,
 )
+from mspasspy.algorithms.rf_bandwidth import (
+    _band_report,
+    _effective_band_config,
+    estimate_rf_effective_band,
+)
 from mspasspy.algorithms.rf_incident import predict_prepared_incident
 from mspasspy.algorithms.rf_p_detection import PDetectionConfig, _p_detection
 from mspasspy.algorithms.rf_quality import _finite_real
@@ -393,6 +398,7 @@ def prepare_rf_event(
     gap_key="gaps",
     detrend=None,
     bandpass=None,
+    effective_band=None,
     window_detrend=None,
     taper_fraction=None,
     preprocessing=None,
@@ -408,6 +414,17 @@ def prepare_rf_event(
     traces. If supplied, bandpass=(low_hz, high_hz) applies a third-order
     Butterworth bandpass forward and backward after detrending. Both
     steps precede screening and cropping and are disabled by default.
+    As an alternative to bandpass, effective_band is an optional mapping
+    that selects a frozen pre-inverse filter per trace. In the measured
+    mode, configure limits_hz, signal_window, min_power_snr and optionally
+    min_bandwidth_hz. See estimate_rf_effective_band for the spectral test.
+    The P window for spectral estimation must lie within the wavelet
+    window and be disjoint from the noise. In fixed mode, limits_hz sets
+    externally vetted cutoffs. The selected filter is applied equally to
+    T, SV and L on the full input clock. Its output feeds all data, source
+    and noise crops. Screening P SNR is evaluated on the input to this
+    adaptive step. RF_effective_band metadata and the indexed
+    effective_band result record support or a rejection reason.
     The default standalone preparation uses matched P−30 to P+120 s data
     and source windows, an equal-duration noise window from P−195 to
     P−45 s, linear detrending within the data window, and a 5% cosine
@@ -508,6 +525,9 @@ def prepare_rf_event(
         bandpass = _window(bandpass, "bandpass")
         if bandpass[0] <= 0:
             raise ValueError("bandpass frequencies must be positive")
+    band_config = _effective_band_config(effective_band)
+    if bandpass is not None and band_config is not None:
+        raise ValueError("supply either bandpass or effective_band")
     _key(event_key, "event_key")
     if arrival_key is not None:
         _key(arrival_key, "arrival_key")
@@ -539,6 +559,24 @@ def prepare_rf_event(
         raise ValueError(
             "p_detection requires a noise window ending before the P window"
         )
+
+    spectral_window = None
+    if band_config is not None and band_config.mode == "measured":
+        spectral_window = _window(
+            band_config.signal_window, "effective_band signal_window"
+        )
+        if (
+            not wavelet_window[0]
+            <= spectral_window[0]
+            <= 0
+            <= spectral_window[1]
+            <= wavelet_window[1]
+        ):
+            raise ValueError(
+                "effective_band signal_window must contain P and lie within wavelet_window"
+            )
+        if noise_window[1] >= spectral_window[0]:
+            raise ValueError("effective_band signal_window must follow noise_window")
 
     member_check = None
     if engine is not None:
@@ -579,6 +617,7 @@ def prepare_rf_event(
     duplicates = Counter(stations.values())
     candidates = []
     detection_report = {}
+    band_reports = {}
     for i, ident in stations.items():
         datum = ensemble.member[i]
         if duplicates[ident] > 1:
@@ -668,13 +707,48 @@ def prepare_rf_event(
             ):
                 rejected[i] = f"p_detection_{decision}"
                 continue
-        if bandpass is not None:
+        solver_band = bandpass
+        snr_samples = None
+        if band_config is not None:
+            snr_samples = array
+            report = _band_report(band_config, interval)
+            if spectral_window is not None and "status" not in report:
+                pulse = _samples(spectral_window, start, interval, datum.npts)
+                if pulse is None:
+                    report["status"] = "invalid_signal_grid"
+                elif pulse.start < noise.stop:
+                    report["status"] = "overlapping_noise_and_signal"
+                else:
+                    report = estimate_rf_effective_band(
+                        array[l_axis, pulse],
+                        array[l_axis, noise],
+                        interval,
+                        limits_hz=band_config.limits_hz,
+                        min_power_snr=band_config.min_power_snr,
+                        min_bandwidth_hz=band_config.min_bandwidth_hz,
+                    )
+                    report.update(
+                        signal_window=[
+                            start + pulse.start * interval,
+                            start + (pulse.stop - 1) * interval,
+                        ],
+                        noise_window=[
+                            start + noise.start * interval,
+                            start + (noise.stop - 1) * interval,
+                        ],
+                    )
+            band_reports[i] = report
+            if report["status"] != "ok":
+                rejected[i] = f"effective_band_{report['status']}"
+                continue
+            solver_band = report["low_hz"], report["high_hz"]
+        if solver_band is not None:
             rate = 1.0 / interval
-            if not np.isfinite(rate) or bandpass[1] >= 0.5 * rate:
+            if not np.isfinite(rate) or solver_band[1] >= 0.5 * rate:
                 rejected[i] = "unsupported_bandpass"
                 continue
             try:
-                sos = butter(3, bandpass, btype="bandpass", output="sos", fs=rate)
+                sos = butter(3, solver_band, btype="bandpass", output="sos", fs=rate)
                 conditioned = sosfiltfilt(sos, array, axis=-1)
             except ValueError:
                 rejected[i] = "unsupported_bandpass"
@@ -690,11 +764,12 @@ def prepare_rf_event(
             if np.all(array[l_axis, wave] == array[l_axis, wave.start]):
                 rejected[i] = "flat_l_wavelet"
                 continue
-        noise_log = _log_rms(array[l_axis, noise])
+        screening = array if snr_samples is None else snr_samples
+        noise_log = _log_rms(screening[l_axis, noise])
         if not np.isfinite(noise_log):
             rejected[i] = "zero_l_noise"
             continue
-        signal_log = _log_rms(array[l_axis, pick])
+        signal_log = _log_rms(screening[l_axis, pick])
         difference = signal_log - noise_log
         snr = float(np.exp(min(difference, np.log(np.finfo(float).max))))
         if min_p_snr is not None and (
@@ -752,6 +827,8 @@ def prepare_rf_event(
             copy[event_key] = ensemble_event
         if p_detection is not None:
             copy["RF_p_detection"] = detection_report[i]
+        if i in band_reports:
+            copy["RF_effective_band"] = band_reports[i]
         array = np.asarray(copy.data)
         accepted.member.append(copy)
         indices.append(i)
@@ -784,6 +861,7 @@ def prepare_rf_event(
         ],
         "indices": np.asarray(indices, dtype=int),
         "p_detection": detection_report,
+        **({"effective_band": band_reports} if band_config is not None else {}),
         "sv": matrix(sv),
         "wavelets": matrix(wavelets),
         "noise": matrix(noise),
@@ -1222,6 +1300,7 @@ def RFdecon_event(
     min_stations=3,
     detrend=None,
     bandpass=None,
+    effective_band=None,
     gap_key="gaps",
     preprocessing=None,
     inventory=None,
@@ -1287,6 +1366,14 @@ def RFdecon_event(
     in the input order. The returned RF and its QC come from the final
     solve, which can still hit the cap. The default performs no retry.
 
+    With ``effective_band``, a local-source NS-GID or group sparse solve
+    uses one fixed passband for each trace through all inverse iterations,
+    including any retry. The chosen band conditions L, the three-component
+    data and the noise before the native deconvolution. The RF shaping
+    wavelet is controlled separately through the GID parameters.
+    ``RF_effective_band`` on each RF records the cutoffs. See
+    ``diagnostics["effective_band"]`` for reports indexed by input row.
+
     Each successful native GID station diagnostic includes
     ``full_source_lag_range_s``, an inclusive (first, last) pair of
     P-relative delays in seconds. These are the shifts for which the
@@ -1311,6 +1398,8 @@ def RFdecon_event(
     if source not in ("local", "robust", "consensus", "incident"):
         raise ValueError("source must be local, robust, consensus, or incident")
     gid = method != "array"
+    if effective_band is not None and (not gid or source != "local"):
+        raise ValueError("effective_band requires local-source NS-GID or group sparse")
     gid_options = {} if gid_options is None else dict(gid_options)
     array_options = {} if array_options is None else dict(array_options)
     wavelet_options = {} if wavelet_options is None else dict(wavelet_options)
@@ -1420,6 +1509,7 @@ def RFdecon_event(
         min_stations=min_stations,
         detrend=detrend,
         bandpass=bandpass,
+        effective_band=effective_band,
         window_detrend="linear" if matched and detrend is None else None,
         taper_fraction=0.05 if matched else 0.0,
         gap_key=gap_key,
@@ -1446,6 +1536,8 @@ def RFdecon_event(
         snr=prepared["snr"].copy(),
         p_detection=prepared["p_detection"],
     )
+    if effective_band is not None:
+        diagnostics["effective_band"] = prepared.get("effective_band", {})
     if inventory is not None:
         diagnostics["response_correction"] = {
             i: member["RF_preprocessing"]
@@ -1585,6 +1677,8 @@ def RFdecon_event(
                     for key, val in incident[row["index"]].items()
                     if val is not None
                 }
+            if effective_band is not None:
+                rf["RF_effective_band"] = prepared["effective_band"][row["index"]]
             output.member.append(rf)
             kept.append(row["index"])
     else:

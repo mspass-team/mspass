@@ -2268,6 +2268,53 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Effective passband for local-source GID
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use the optional ``effective_band`` mapping with local-source NS-GID or
+group sparse. MsPASS selects a contiguous passband for each trace from
+the longitudinal P and pre-P noise power spectra. Set the search limits in
+Hz and choose a P-centered window that resolves the frequencies of
+interest. Use the same window and threshold when comparing algorithms.
+A prolonged window can include receiver or path coda, so review its
+contents before using it as evidence about the source pulse.
+
+.. code-block:: python
+
+   def deconvolve_with_measured_band(event):
+       return RFdecon_event(
+           event, method="group_sparse", source="local", min_p_snr=3.0,
+           effective_band=dict(
+               limits_hz=(0.04, 0.30),
+               signal_window=(-8.0, 24.0),
+               min_power_snr=3.0,
+           ),
+       )
+
+   results = events.map(deconvolve_with_measured_band)
+
+The default spectral window is −4 to +20 s. It must fit inside the source
+window. The noise interval must end before it and provide at least one
+equal-length segment. The power test uses adjacent bins on the unpadded
+Fourier grid. The original window duration limits low-frequency
+resolution. The optional ``min_bandwidth_hz`` sets an additional minimum
+width. A high power ratio by itself provides no evidence for a conversion
+in SV.
+
+The initial P screening remains on the unfiltered input to this step.
+The selected zero-phase Butterworth filter is applied to the three
+components before extracting data, wavelet and noise windows. Its
+``low_hz`` and ``high_hz`` are filter corners with transition regions.
+The output shaping wavelet is a separate choice. For a controlled
+benchmark, ``effective_band={"mode": "fixed", "limits_hz": (low, high)}``
+records an externally supplied band without spectral measurement.
+A fixed ``bandpass`` and ``effective_band`` are mutually exclusive.
+
+Use ``result["diagnostics"]["effective_band"]`` to review input-indexed
+reports, including rejected traces and actual spectral windows. Each
+accepted RF carries its own report in ``RF_effective_band``. Keep this
+metadata with the RF for frequency-dependent downstream selection.
+
 Cross-fitted incident waves and three-dimensional moveout
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

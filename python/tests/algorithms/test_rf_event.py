@@ -708,3 +708,44 @@ def test_event_default_matches_conditioned_native_window(method):
     expected[:, -150:] *= ramp[::-1]
     np.testing.assert_array_equal(conditioned[:, 3400:6401], expected)
     np.testing.assert_array_equal(conditioned[:, :3400], samples[:, :3400])
+
+
+def test_effective_band_rejects_unresolved_source_spectrum():
+    from mspasspy.algorithms.rf_bandwidth import estimate_rf_effective_band
+
+    dt = 0.25
+    samples = 41
+    rng = np.random.default_rng(259)
+    noise = rng.normal(size=250)
+    out = estimate_rf_effective_band(
+        noise[:samples], noise, dt, limits_hz=(0.025, 0.14)
+    )
+    assert out["status"] == "insufficient_spectral_resolution"
+    assert out["frequency_resolution_hz"] == pytest.approx(1.0 / (dt * samples))
+    assert "low_hz" not in out
+
+
+@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
+def test_effective_band_reaches_native_solver_at_measured_passband(method):
+    dt, start = 0.05, -201.0
+    samples = _trace(n=6601, dt=dt, t0=start)
+    event = _ensemble([_member(samples, dt=dt, t0=start)])
+    before = _snapshot(event)
+    options = dict(min_p_snr=0.0, min_stations=1, method=method)
+    result = rf_event.RFdecon_event(event, effective_band={}, **options)
+    assert result["status"] == "ok"
+    rf = result["ensemble"].member[0]
+    band = rf["RF_effective_band"]
+    assert band == result["diagnostics"]["effective_band"][0]
+    assert band["mode"] == "measured"
+    assert 0.025 <= band["low_hz"] < band["high_hz"] <= 0.35
+    cutoffs = band["low_hz"], band["high_hz"]
+    for rule in (
+        dict(bandpass=cutoffs),
+        dict(effective_band={"mode": "fixed", "limits_hz": cutoffs}),
+    ):
+        explicit = rf_event.RFdecon_event(event, **rule, **options)
+        assert explicit["status"] == "ok"
+        assert explicit["ensemble"].member[0].t0 == rf.t0
+        np.testing.assert_array_equal(explicit["ensemble"].member[0].data, rf.data)
+    _assert_unchanged(event, before)
