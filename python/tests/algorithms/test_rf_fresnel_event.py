@@ -120,3 +120,81 @@ def test_fresnel_native_synthetic():
         assert r.shape == (9, 3) and np.isfinite(r).all()
         np.testing.assert_allclose(r[:, 1], -0.3, atol=0.005)
         np.testing.assert_array_equal(r[:, [0, 2]], 0.0)
+
+
+def test_penalty_weights_preserve_mean_and_neutral_gaps():
+    native = np.arange(-5.0, 21.0)
+    scale = rf_fresnel_event._native_penalty_grid(
+        np.array([0.0, 1.0, 3.0, np.nan, 17.0, 20.0]),
+        np.array([0.0, 1.0, 0.5, 0.0, 0.1, 0.0]),
+        np.array([True, True, True, False, True, True]),
+        native,
+        0.5,
+    )
+    assert scale.mean() == pytest.approx(1.0)
+    assert scale[native == 1] < 1.0 and scale[native == 20] > 1.0
+    np.testing.assert_array_equal(
+        scale[(native < 0.0) | ((native > 3.0) & (native < 17.0))], 1.0
+    )
+
+
+def test_native_sparse_spatial_control_uses_identical_native_dictionary():
+    from mspasspy.algorithms.rf_event import RFdecon_event
+
+    events, tables = zip(_event("e0", invalid_index=1), _event("e1"), _event("e2"))
+    # Include quiet Ps lags as well as the common signal to exercise the
+    # mean-preserving redistribution across the native time samples.
+    for table in tables:
+        rays = table.rays
+        for key in ("dt", "lat", "lon", "valid"):
+            rays[key] = np.pad(rays[key], ((0, 0), (1, 2)), mode="edge")
+        rays["lag"] = np.tile([10.0, 24.0, 25.0, 26.0, 40.0, 55.0], (3, 1))
+        rays["depth"] = [200.0, 390.0, 400.0, 410.0, 560.0, 720.0]
+    rng = np.random.default_rng(987)
+    for event in events:
+        for trace in event.member:
+            data = np.asarray(trace.data)
+            data[1] += rng.normal(0, 0.05, trace.npts)
+    options = dict(min_p_snr=1.0, min_stations=1)
+    native = RFdecon_event(events[0], method="group_sparse", **options)
+    fit = rf_fresnel_event.RFdecon_group_sparse_events(events, tables, **options)
+    unity = rf_fresnel_event.RFdecon_group_sparse_events(
+        events, tables, spatial_options={"min_events": 3}, **options
+    )
+    assert len(fit["indices"]) == 9  # The partially covered ray retains its local RF.
+    np.testing.assert_array_equal(fit["indices"], unity["indices"])
+    for actual, standard in zip(
+        fit["local_ensembles"][0].member, native["ensemble"].member, strict=True
+    ):
+        np.testing.assert_array_equal(
+            np.asarray(actual.data), np.asarray(standard.data)
+        )
+    for standard, no_coherence in zip(
+        fit["local_ensembles"], unity["ensembles"], strict=True
+    ):
+        for original, result in zip(standard.member, no_coherence.member, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(original.data), np.asarray(result.data)
+            )
+            assert result["RF_spatial_group_sparse"]["status"] == "unity"
+    adjusted = [r for r in fit["diagnostics"]["stations"] if "min_scale" in r]
+    assert adjusted and all(r["min_scale"] < 1 < r["max_scale"] for r in adjusted)
+    assert all(r["status"] == "ok" for r in adjusted)
+
+    assert any(
+        not np.array_equal(np.asarray(a.data), np.asarray(b.data))
+        for joint, local in zip(fit["ensembles"], fit["local_ensembles"], strict=True)
+        for a, b in zip(joint.member, local.member, strict=True)
+    )
+
+
+def test_native_sparse_spatial_indices_after_quality_control():
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    events[0].kill()
+    events[1].member[0].kill()
+    result = rf_fresnel_event.RFdecon_group_sparse_events(
+        events, tables, min_stations=1, min_p_snr=3.0
+    )
+    assert result["ensembles"][0].dead()
+    assert result["indices"].tolist() == [[1, 1], [1, 2], [2, 0], [2, 1], [2, 2]]
+    assert all(row["status"] == "unity" for row in result["diagnostics"]["stations"])

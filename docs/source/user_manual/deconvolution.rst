@@ -2481,6 +2481,58 @@ The local control uses the same input traces and trial grid with no
 cross-event support. The shaping frequency in Hz controls the rendered
 RF. It does not set the frequencies used to detect spikes.
 
+Spatial regularization on the native lag grid
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``RFdecon_group_sparse_events`` with the same event ensembles and
+``PsRayTable`` objects to keep the FrequencyDomainGID group-sparse
+dictionary. The standard RFdecon_event options control QC, local source
+and noise windows, regularization and shaping. Both output lists
+contain three-component RFs on matching input stations and clocks.
+
+Bandpass copies of SV, L and pre-P SV noise estimate signed matched
+projections at trial Ps times. Other earthquakes contribute through
+frequency-dependent Fresnel footprints around the conversion points.
+A compatible local sign and a minimum fold of other earthquakes are
+required to lower the penalty at the corresponding native sample.
+The relative penalty is centered on supported lag samples so their mean
+remains one. Gaps and lags without ray or donor support retain unity.
+The bandpass copies enter only this penalty calculation. The native
+objective uses the original waveforms and the same convolution
+dictionary, lambda selection and output shaping as the local control.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
+
+   def solve_native_tile(batch):
+       events, tables = zip(*batch)
+       return RFdecon_group_sparse_events(
+           events,
+           tables,
+           min_p_snr=3.0,
+           spatial_options={
+               "bands": ((0.064, 0.085), (0.085, 0.12)),
+               "min_events": 2,
+               "coherence_strength": 0.5,
+           },
+       )
+
+   results = batches.map(solve_native_tile)
+
+Use independent direction folds to test repeatability. Each task
+conditions local evidence only on the other events supplied to that
+task. Trial depths should span the available lag range without targeting
+specific reflectors. Trace metadata ``RF_spatial_group_sparse`` records
+the scale range, native status and any fallback to the local waveform.
+The usual native ``RFdecon_properties`` includes the convergence diagnostics.
+``result["indices"]`` maps the two outputs back to their original event and
+member order, and ``result["rejected"]`` names any records lost during the
+unweighted solve. Geometry mismatches can be tested by permuting only the
+conversion-point coordinates within each event while leaving lag predictions
+and actual receiver locations fixed.
+
+
 For validation, separate earthquake families and incident directions
 **before** constructing batches. Never share evidence or select settings
 using the withheld data. Compare with independently deconvolved traces

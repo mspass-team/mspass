@@ -1,13 +1,28 @@
 """Run Fresnel-scale receiver-function inversion on a tile of MsPASS events."""
 
-import numpy as np
+from collections import defaultdict
+from numbers import Integral
 
-from mspasspy.algorithms.rf_event import _identity, prepare_rf_event
-from mspasspy.algorithms.rf_fresnel import fresnel_deconvolve
+import numpy as np
+from scipy.signal import butter
+
+from mspasspy.algorithms.rf_event import (
+    RFdecon_event,
+    _identity,
+    _native_event_rows,
+    prepare_rf_event,
+)
+from mspasspy.algorithms.rf_fresnel import (
+    _filtered,
+    _matched,
+    _other_event_scores,
+    fresnel_deconvolve,
+    fresnel_radius,
+)
 from mspasspy.algorithms.rf_ps import PsRayTable
 from mspasspy.algorithms.rf_spikes import _ricker, _ricker_scale
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
-from mspasspy.ccore.seismic import TimeSeriesEnsemble
+from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeSeriesEnsemble
 from mspasspy.ccore.utility import Metadata, MsPASSError
 
 
@@ -237,3 +252,281 @@ def RFdecon_fresnel_events(
     result["status"] = "ok"
     result["diagnostics"].update(fit=fit, times=times, latitude=lat, longitude=lon)
     return result
+
+
+def _native_ray(table, member):
+    """Allow partial ray coverage while rejecting an ambiguous depth-to-lag map."""
+    try:
+        row = table._rows[table._identity(member)]
+    except (KeyError, ValueError, MsPASSError):
+        return None
+    rays = table.rays
+    lag = np.asarray(rays["lag"][row], dtype=float) + rays["dt"][row]
+    lat = np.asarray(rays["lat"][row], dtype=float)
+    lon = np.asarray(rays["lon"][row], dtype=float)
+    valid = (
+        np.asarray(rays["valid"][row], dtype=bool)
+        & np.isfinite(lag)
+        & np.isfinite(lat)
+        & np.isfinite(lon)
+        & (abs(lat) <= 90.0)
+    )
+    if not valid.any() or np.any(np.diff(lag[valid]) <= 0):
+        return None
+    return tuple(np.where(valid, x, np.nan) for x in (lag, lat, lon))
+
+
+def _native_penalty_grid(lag, agreement, available, native_clock, strength):
+    """Map localized evidence to the native lag clock and preserve its mean cost."""
+    scale = np.ones(native_clock.shape)
+    covered = np.zeros(native_clock.shape, dtype=bool)
+    evidence = np.zeros(native_clock.shape)
+    # Interpolation is confined to contiguous runs with independent support.
+    if np.any(available):
+        samples = np.flatnonzero(available)
+        for run in np.split(samples, np.flatnonzero(np.diff(samples) != 1) + 1):
+            selected = (native_clock >= lag[run[0]]) & (native_clock <= lag[run[-1]])
+            evidence[selected] = np.interp(
+                native_clock[selected], lag[run], agreement[run]
+            )
+            covered |= selected
+    if covered.any():
+        scale[covered] -= strength * (evidence[covered] - evidence[covered].mean())
+    return scale
+
+
+def _native_penalties(
+    rows,
+    depth,
+    dt,
+    total,
+    *,
+    bands=((0.025, 0.06), (0.06, 0.12), (0.12, 0.22)),
+    coherence_strength=0.5,
+    shear_speed_km_s=5.0,
+    min_events=2,
+    threshold=3.0,
+    band_support=None,
+):
+    edges = np.asarray(bands, dtype=float)
+    if (
+        edges.ndim != 2
+        or edges.shape[1] != 2
+        or not len(edges)
+        or not np.isfinite(edges).all()
+        or np.any(edges[:, 0] <= 0)
+        or np.any(edges[:, 1] <= edges[:, 0])
+        or np.any(edges[1:, 0] < edges[:-1, 1])
+    ):
+        raise ValueError(
+            "bands must contain positive ordered, nonoverlapping edge pairs"
+        )
+    if (
+        not np.isfinite([coherence_strength, shear_speed_km_s, threshold]).all()
+        or not 0.0 <= coherence_strength < 1.0
+        or threshold <= 0.0
+        or shear_speed_km_s <= 0.0
+        or not isinstance(min_events, Integral)
+        or min_events < 1
+    ):
+        raise ValueError("invalid spatial regularization settings")
+    if band_support is not None:
+        band_support = np.asarray(band_support)
+        if band_support.shape != (total, len(edges)) or band_support.dtype != bool:
+            raise ValueError(
+                "band_support must be Boolean with one row per input trace"
+            )
+    if (
+        not rows
+        or not coherence_strength
+        or len({row[0] for row in rows}) <= min_events
+    ):
+        return []
+    if np.any(edges[:, 1] >= 0.5 / dt):
+        raise ValueError(
+            "coherence passbands must be below the trace Nyquist frequency"
+        )
+    filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
+    spectra = []
+    for _, _, flat_index, ray, prep, i, _, report in rows:
+        y, l, noise = (
+            _filtered(prep[k][i : i + 1], filters)[0]
+            for k in ("sv", "wavelets", "sv_noise")
+        )
+        match, _ = _matched(
+            y, l, noise, ray[0], dt, prep["t0"][i], prep["wavelet_t0"][i]
+        )
+        score = match(y)
+        if band_support is not None:
+            score[~band_support[flat_index]] = np.nan
+        if report is not None:
+            score[
+                (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
+            ] = np.nan
+        spectra.append(score)
+    evidence = np.asarray(spectra)
+    lags, lat, lon = np.asarray([row[3] for row in rows]).transpose(1, 0, 2)
+    freq = np.sqrt(edges.prod(axis=1))
+    radius = fresnel_radius(depth[None, None, :], freq[None, :, None], shear_speed_km_s)
+    radius = np.broadcast_to(radius, evidence.shape)
+    other, counts = _other_event_scores(
+        evidence,
+        lat,
+        lon,
+        depth,
+        np.asarray([row[0] for row in rows]),
+        radius,
+        np.ones(len(rows)),
+    )
+    supported = (counts >= min_events) & np.isfinite(evidence) & np.isfinite(other)
+    # Discount where other events support the sign of the local projection.
+    # Center the discount on the native clock so a global lambda change
+    # cannot explain the comparison.
+    agreement = np.clip((np.sign(evidence) * other - threshold) / threshold, 0, 1)
+    agreement *= np.clip(abs(evidence) - 1.0, 0, 1)
+    agreement = np.divide(
+        np.where(supported, agreement, 0.0).sum(axis=1),
+        np.maximum(supported.sum(axis=1), 1),
+    )
+    return [
+        _native_penalty_grid(
+            lag, agree, support.any(axis=0), row[6], coherence_strength
+        )
+        for lag, agree, support, row in zip(
+            lags, agreement, supported, rows, strict=True
+        )
+    ]
+
+
+def RFdecon_group_sparse_events(
+    ensembles, ray_tables, *, spatial_options=None, **event_options
+):
+    """Apply optional cross-event regularization to native group-sparse RFs.
+
+    Supply one native SeismogramEnsemble and one station-keyed PsRayTable
+    per event. Task boundaries can follow independent Dask tiles or
+    validation folds. Each event uses the RFdecon_event preprocessing
+    options passed as keyword arguments. Its own L wavelet, all three
+    components and the original native time-lag dictionary enter both fits.
+
+    Use spatial_options to configure nonoverlapping frequency bands in Hz,
+    minimum other-event fold (min_events), signed evidence cutoff (threshold),
+    shear_speed_km_s and maximum relative perturbation (coherence_strength).
+    Set coherence_strength=0 for the local control. An optional Boolean
+    band_support matrix follows the flattened original input order, before
+    quality control. Effective passband reports, when present, also limit
+    the evidence to supported bands.
+
+    Outputs include local_ensembles and ensembles on identical input indices
+    (event position, original member index). Unavailable rays and unsupported
+    lags use unity weights. The weighted fit shares the local global lambda
+    rule and mean relative penalty. A failed weighted solve falls back to
+    its local trace and is labeled in RF_spatial_group_sparse and diagnostics.
+    """
+    events, tables = list(ensembles), list(ray_tables)
+    if (
+        not events
+        or len(events) != len(tables)
+        or not all(isinstance(t, PsRayTable) for t in tables)
+    ):
+        raise ValueError("supply one PsRayTable per event ensemble")
+    depth = _depth_grid(tables[0])
+    if depth[-1] >= 6371.0 or any(
+        not np.array_equal(_depth_grid(t), depth) for t in tables[1:]
+    ):
+        raise ValueError("all rays must share increasing depths below 6371 km")
+    event_key = event_options.get("event_key", "source_id")
+    local, joint, contexts, rows, mapped, rejected = [], [], [], [], [], []
+    clocks, owners = set(), {}
+    offset = 0
+    for e, (event, table) in enumerate(zip(events, tables, strict=True)):
+        ctx = {}
+        baseline = RFdecon_event(
+            event,
+            method="group_sparse",
+            source="local",
+            _native_context=ctx,
+            **event_options,
+        )
+        contexts.append(ctx)
+        local.append(baseline["ensemble"])
+        joint.append(
+            SeismogramEnsemble(Metadata(baseline["ensemble"]), len(baseline["indices"]))
+        )
+        rejected.extend(dict(event_index=e, **r) for r in baseline["rejected"])
+        prep = ctx["prepared"]
+        valid = set(baseline["indices"])
+        for i, j in enumerate(prep["indices"]):
+            if j not in valid:
+                continue
+            j = int(j)
+            mapped.append((e, j))
+            member = prep["ensemble"].member[i]
+            owner = _identity(member, event_key)
+            if owners.setdefault(owner, e) != e:
+                raise ValueError("each event identity must occur in one input ensemble")
+            ray = _native_ray(table, member)
+            if ray is not None:
+                clocks.add(prep["dt"])
+                report = prep.get("effective_band", {}).get(j)
+                rows.append(
+                    (e, j, offset + j, ray, prep, i, ctx["lag_times"][j], report)
+                )
+        offset += len(event.member)
+    if len(clocks) > 1:
+        raise ValueError("spatial coherence requires one common sample interval")
+    scales = _native_penalties(
+        rows, depth, next(iter(clocks), 1.0), offset, **dict(spatial_options or {})
+    )
+    by_event = defaultdict(dict)
+    for scale, row in zip(scales, rows):
+        if np.any(scale != 1.0):
+            by_event[row[0]][row[1]] = scale
+    records = []
+    for e, ctx in enumerate(contexts):
+        prep, weights = ctx["prepared"], by_event[e]
+        station_ids = ctx["lag_times"]
+        weighted = {}
+        if weights:
+            use = [i for i, j in enumerate(prep["indices"]) if j in weights]
+            weighted = {
+                row["index"]: (rf, row)
+                for rf, row in _native_event_rows(
+                    [prep["ensemble"].member[i] for i in use],
+                    prep["indices"][use],
+                    None,
+                    None,
+                    prep["dt"],
+                    ctx["processor"],
+                    ctx["retry_processor"],
+                    "group_sparse_max_iterations",
+                    lag_scales=weights,
+                )
+            }
+        for index, baseline in zip(station_ids, local[e].member, strict=True):
+            rf, row = weighted.get(index, (None, {"status": "unity"}))
+            report = dict(event_index=e, index=index, status=row["status"])
+            if index in weights:
+                measure = weights[index]
+                report.update(
+                    min_scale=float(measure.min()), max_scale=float(measure.max())
+                )
+            if rf is None:
+                rf = Seismogram(baseline)
+                if index in weights:
+                    report["fallback_local"] = True
+            if baseline.is_defined("RF_effective_band"):
+                rf["RF_effective_band"] = baseline["RF_effective_band"]
+            rf["RF_spatial_group_sparse"] = report
+            records.append({**row, **report})
+            joint[e].member.append(rf)
+        if station_ids:
+            joint[e].set_live()
+    return dict(
+        status="ok" if mapped else "no_live_rf",
+        ensembles=joint,
+        local_ensembles=local,
+        indices=np.asarray(mapped, dtype=int).reshape(-1, 2),
+        rejected=rejected,
+        diagnostics=dict(stations=records),
+    )

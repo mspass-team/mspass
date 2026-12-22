@@ -1217,11 +1217,12 @@ def _full_source_lag_range(qc, dt):
     return (start, end) if isfinite(start) and isfinite(end) else None
 
 
-def _native_event_solve(member, processor, external, row):
+def _native_event_solve(member, processor, external, row, scales=None):
     processor.clear_external_wavelet()
     processor.clear_external_noise()
     try:
-        rf = RFdecon(Seismogram(member), engine=processor, wavelet=external)
+        options = {} if scales is None else {"_group_sparse_lag_scales": scales}
+        rf = RFdecon(Seismogram(member), engine=processor, wavelet=external, **options)
     except (MsPASSError, RuntimeError) as err:
         return None, dict(row, status="solver_error", error=str(err))
     key = "RFdecon_properties"
@@ -1242,7 +1243,17 @@ def _native_event_solve(member, processor, external, row):
 
 
 def _native_event_rows(
-    members, indices, wavelets, starts, dt, processor, retry_processor, retry_reason
+    members,
+    indices,
+    wavelets,
+    starts,
+    dt,
+    processor,
+    retry_processor,
+    retry_reason,
+    *,
+    lag_times=None,
+    lag_scales=None,
 ):
     try:
         for i, member in enumerate(members):
@@ -1254,19 +1265,33 @@ def _native_event_rows(
                 )
             )
             row = {"index": int(indices[i])}
-            rf, row = _native_event_solve(member, processor, external, row)
+            scales = None if lag_scales is None else lag_scales.get(row["index"])
+            used_processor = processor
+            rf, row = _native_event_solve(member, processor, external, row, scales)
             if (
                 retry_processor is not None
                 and row["status"] in ("ok", "zero_output")
                 and row.get("qc", {}).get("gid_stop_reason") == retry_reason
             ):
+                used_processor = retry_processor
                 rf, row = _native_event_solve(
                     member,
                     retry_processor,
                     external,
                     {"index": row["index"], "initial_qc": row["qc"]},
+                    scales,
                 )
             if rf is not None:
+                if lag_times is not None:
+                    clock = np.asarray(
+                        used_processor.processor.group_sparse_lag_times()
+                    )
+                    qc = row.get("qc", {})
+                    first = qc.get("group_sparse_valid_lag_start_samples", 0)
+                    last = qc.get("group_sparse_valid_lag_end_samples", len(clock) - 1)
+                    clock[:first] = np.nan
+                    clock[last + 1 :] = np.nan
+                    lag_times[row["index"]] = clock
                 row["full_source_lag_range_s"] = _full_source_lag_range(
                     row.get("qc"), rf.dt
                 )
@@ -1309,6 +1334,7 @@ def RFdecon_event(
     retry_max_iterations=None,
     array_options=None,
     wavelet_options=None,
+    _native_context=None,
 ):
     """Prepare and deconvolve one event without modifying its input members.
 
@@ -1397,6 +1423,8 @@ def RFdecon_event(
         raise ValueError("method must be ns_gid, group_sparse, or array")
     if source not in ("local", "robust", "consensus", "incident"):
         raise ValueError("source must be local, robust, consensus, or incident")
+    if _native_context is not None and (method != "group_sparse" or source != "local"):
+        raise ValueError("native spatial context requires local group_sparse")
     gid = method != "array"
     if effective_band is not None and (not gid or source != "local"):
         raise ValueError("effective_band requires local-source NS-GID or group sparse")
@@ -1455,6 +1483,8 @@ def RFdecon_event(
     ):
         gid_options["preset"] = _MATCHED_PRESETS[method]
     processor = _event_engine(method, engine, gid_options) if gid else None
+    if _native_context is not None and processor.algorithm != "FrequencyDomainGID":
+        raise ValueError("spatial regularization requires a FrequencyDomainGID engine")
     if inventory is not None:
         if tuple(components) != (0, 1, 2):
             raise ValueError("instrument response correction emits SH, SV, L in order")
@@ -1515,6 +1545,13 @@ def RFdecon_event(
         gap_key=gap_key,
         engine=processor,
     )
+    if _native_context is not None:
+        _native_context.update(
+            prepared=prepared,
+            processor=processor,
+            retry_processor=retry_processor,
+            lag_times={},
+        )
     members = prepared["ensemble"].member
     indices = prepared["indices"]
     rejects = list(prepared["rejected"])
@@ -1664,6 +1701,7 @@ def RFdecon_event(
                 if method == "group_sparse"
                 else "max_iterations"
             ),
+            lag_times=None if _native_context is None else _native_context["lag_times"],
         ):
             if "initial_qc" in row:
                 retried.append(row["index"])

@@ -1216,14 +1216,15 @@ class RFdeconProcessor:
         self.processor.process()
         return self.processor.getresult()
 
-    def apply_3c(self, d):
+    def apply_3c(self, d, *, group_sparse_lag_scales=None):
         """
         Compute a three-component generalized iterative deconvolution result.
 
         The GID engines operate on a full `Seismogram` because the iteration
         picks vector spikes from all three components at once.  This method is
         intentionally separate from `apply`, which remains the scalar
-        component-wise interface for conventional RF methods.
+        component-wise interface for conventional RF methods. Optional
+        group_sparse_lag_scales apply to this FrequencyDomainGID solve only.
         """
         if not self.__is_3c_engine:
             raise RuntimeError("apply_3c is only valid for GID algorithms")
@@ -1244,7 +1245,12 @@ class RFdeconProcessor:
                 ErrorSeverity.Invalid,
             )
         self._sync_gid_external_state_to_engine()
-        self.processor.process()
+        if group_sparse_lag_scales is None:
+            self.processor.process()
+        else:
+            if self.algorithm != "FrequencyDomainGID":
+                raise ValueError("lag scales require FrequencyDomainGID")
+            self.processor.process_group_sparse_with_lag_scales(group_sparse_lag_scales)
         return Seismogram(self.processor.getresult())
 
     def actual_output(self):
@@ -1563,6 +1569,7 @@ def RFdecon(
     wcomp=2,
     ncomp=2,
     QCdocument_key="RFdecon_properties",
+    _group_sparse_lag_scales=None,
     object_history=False,
     alg_name="RFdecon",
     alg_id=None,
@@ -1794,6 +1801,8 @@ def RFdecon(
             gid_parameters=gid_parameters,
         )
 
+    if _group_sparse_lag_scales is not None and not processor.is_3c_engine:
+        raise ValueError("native group-sparse lag scales require a 3-C GID engine")
     if processor.is_3c_engine:
         try:
             validate_gid_rf_lag_domain(d, "RFdecon")
@@ -1840,7 +1849,13 @@ def RFdecon(
                         "noisedata",
                     )
                     processor.loadnoise(nts, dtype="TimeSeries")
-            result = processor.apply_3c(d)
+            result = (
+                processor.apply_3c(d)
+                if _group_sparse_lag_scales is None
+                else processor.apply_3c(
+                    d, group_sparse_lag_scales=_group_sparse_lag_scales
+                )
+            )
             subdoc = processor.QCMetrics()
             subdoc["algorithm"] = processor.algorithm
             result[QCdocument_key] = subdoc
