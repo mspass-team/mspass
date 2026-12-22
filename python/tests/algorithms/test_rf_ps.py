@@ -37,6 +37,7 @@ def test_ps_moveout_keeps_station_identity_after_filtering():
         [410.0, 660.0],
     )
     worker = pickle.loads(pickle.dumps(table))
+    np.testing.assert_array_equal(worker.rays["depth"], [410.0, 660.0])
     expected = table.rays["lag"] + table.rays["dt"]
     assert not np.allclose(expected[0], expected[2])
     for i in (2, 0):

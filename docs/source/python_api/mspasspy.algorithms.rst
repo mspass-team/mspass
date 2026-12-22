@@ -145,6 +145,18 @@ rf_ps
 .. automodule:: mspasspy.algorithms.rf_ps
    :members: PsRayTable
 
+rf_fresnel_event
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_fresnel_event
+   :members: RFdecon_fresnel_events, shape_spikes
+
+rf_fresnel
+----------
+
+.. automodule:: mspasspy.algorithms.rf_fresnel
+   :members: fresnel_deconvolve
+
 rf_p_detection
 --------------
 

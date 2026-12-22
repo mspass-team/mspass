@@ -93,4 +93,5 @@ class PsRayTable:
             depths_km,
             **options,
         )
+        paths["depth"] = np.array(depths_km, dtype=float, copy=True)
         return cls(ensemble, paths, keys=keys)

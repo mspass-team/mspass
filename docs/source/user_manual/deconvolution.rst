@@ -2347,6 +2347,71 @@ For large surveys, cache model readers on workers and reuse precomputed
 ray tables. Compare disjoint source families and directions before
 interpreting improved image coherence as evidence of relief.
 
+Selecting spikes across earthquakes with local L wavelets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``RFdecon_fresnel_events`` when different earthquakes illuminate the
+same volume. Each receiver keeps its own longitudinal wavelet. The
+experimental solver pools evidence for a conversion across nearby Ps
+piercing points at each trial depth. A low-frequency band samples a
+wider neighborhood than a high-frequency band. The RF amplitude is
+estimated from that receiver's SV data. No station stack replaces L.
+
+The default bands are 0.025–0.06, 0.06–0.12 and 0.12–0.22 Hz. The
+circular footprint uses half a cycle of extra receiver-leg travel time
+at each geometric band center. With wavelength ``w`` and propagation
+length ``L`` in km its radius is ``sqrt(L*w + w*w/4)``. By default the
+code approximates length by depth and uses 5 km/s for S velocity.
+Pass ``solver_options`` to supply other bands, a shear speed or a
+station-by-depth array of receiver-leg lengths (``path_length_km``).
+This approximation omits finite-frequency scattering and focusing.
+
+At each depth up to four nearby stations per other earthquake contribute
+to an event average. The target earthquake is excluded from this step.
+The resulting signed scores stay fixed while the solver iteratively
+updates each local residual and refits its selected amplitudes. By
+default at least three other earthquakes must contribute to support
+a weak pick. Strong local picks can survive without neighbors. Check
+``result["diagnostics"]["fit"]["event_counts"]`` for actual support.
+If fewer than four earthquakes reach a tile, the joint result reduces
+to the local control with the default settings.
+
+Prepare one calibrated SH/SV/L ``SeismogramEnsemble`` per earthquake
+using the database workflow below. For each event, compute a
+``PsRayTable`` as above on the same increasing trial depths. Precomputed
+tables must also include ``rays["depth"]`` in km. Select a common interval
+supported by the data and the ray model. Searching only short intervals
+around expected discontinuities would bias the result.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_fresnel_events
+
+   def solve_tile(batch):
+       # Each item is a native event paired with its own ray table.
+       events, tables = zip(*batch)
+       result = RFdecon_fresnel_events(events, tables, shaping_frequency=0.125)
+       return result["ensembles"], result["local_ensembles"]
+
+   # Each Dask Bag element contains one spatial tile in one validation fold.
+   paired_results = batches.map(solve_tile)
+
+Keep each batch small enough to fit on a worker. Include a spatial halo
+for the widest Fresnel zone and write only the core receivers of a tile.
+The local control uses the same input traces and trial grid with no
+cross-event support. The shaping frequency in Hz controls the rendered
+RF. It does not set the frequencies used to detect spikes.
+
+For validation, separate earthquake families and incident directions
+**before** constructing batches. Never share evidence or select settings
+using the withheld data. Compare with independently deconvolved traces
+from the other partition, including single-station NS-GID and group
+sparse estimates. A common propagation correction can raise map
+correlation even when the depth disagreement is unchanged. Check both
+metrics, station permutations, and synthetic flat-interface controls.
+Restrict interpretation to the trial interval. The output omits arrivals
+outside it, including direct P when the search starts at mantle depths.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
