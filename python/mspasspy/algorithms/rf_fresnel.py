@@ -4,6 +4,8 @@ import numpy as np
 from scipy import fft, signal
 from scipy.spatial import cKDTree
 
+from mspasspy.algorithms._rf_spatial_sparse import spatial_sparse_row
+
 
 def fresnel_radius(depth_km, frequency_hz, shear_speed_km_s=5.0):
     """Half-cycle Fresnel radius for plane-wave incidence and a receiver leg.
@@ -91,7 +93,7 @@ def _matched(row, wavelet, noise, lags, dt, data_t0, wavelet_t0):
     def scores(residual):
         return np.where(usable, correlate(residual), np.nan)
 
-    return scores
+    return scores, scale
 
 
 def _other_event_scores(evidence, lat, lon, depths, events, radius, weights):
@@ -260,6 +262,12 @@ def fresnel_deconvolve(
     weights=None,
     polarity=None,
     path_length_km=None,
+    band_support=None,
+    solver="pursuit",
+    coherence_strength=0.5,
+    sparse_lambda=2.0,
+    sparse_iterations=1500,
+    sparse_tolerance=1e-5,
 ):
     """Estimate signed station-specific reflectivity on a common trial-depth grid.
 
@@ -276,6 +284,9 @@ def fresnel_deconvolve(
     ``bands`` are increasing positive edge pairs in Hz. Use bands supported
     by the input data before selecting or shaping any reflectivity.
     Each band applies its Fresnel radius at the geometric center frequency.
+    An optional boolean band_support array (trace, band) selects measured
+    or otherwise vetted usable bands. Unsupported bands are excluded from
+    both the donor evidence and the inversion.
     For pooling only, optional ``polarity`` values are +1 or -1 at each
     valid ray, and optional nonnegative ``weights`` scale individual traces.
     ``path_length_km`` substitutes the receiving-leg length for depth in the
@@ -295,6 +306,20 @@ def fresnel_deconvolve(
     other-event scores. Strong local-only candidates compete using their
     own absolute scores. Other-event evidence is fixed throughout the
     local orthogonal matching pursuit.
+
+    With solver="group_sparse", fit separate signed band coefficients
+    with a common sparse-group support penalty. Significant cross-event
+    evidence discounts the within-band sparsity cost for the supported
+    sign only. The discount is bounded by coherence_strength in [0, 1]
+    and requires local matched-filter evidence. sparse_lambda scales
+    the penalties in pre-P matched-filter noise units. sparse_iterations
+    limits the proximal iterations. sparse_tolerance bounds the full
+    normalized stationarity residual, sparse_kkt_residual. The
+    pursuit's local_threshold and max_spikes do not constrain the
+    sparse-group solution. Additional diagnostics include band_reflectivity,
+    local_band_reflectivity, iteration counts and convergence flags.
+    Broadband RF coefficients are sensitivity-weighted signed means
+    across the fitted frequency bands.
 
     Split independent event families or incidence sectors before calling
     this function. Spatial evidence is computed only from supplied rows.
@@ -365,6 +390,17 @@ def fresnel_deconvolve(
         or local_threshold < 2
     ):
         raise ValueError("invalid event count, spike limit, or score thresholds")
+    if solver not in {"pursuit", "group_sparse"}:
+        raise ValueError("solver must be pursuit or group_sparse")
+    if solver == "group_sparse" and (
+        not np.all(np.isfinite([coherence_strength, sparse_lambda, sparse_tolerance]))
+        or not 0 <= coherence_strength <= 1
+        or sparse_lambda <= 0
+        or not 0 < sparse_tolerance < 1
+        or not isinstance(sparse_iterations, (int, np.integer))
+        or sparse_iterations < 1
+    ):
+        raise ValueError("invalid sparse-group coefficients or stopping criteria")
     w = np.ones(n) if weights is None else np.asarray(weights, dtype=float)
     if w.shape != (n,) or not (np.isfinite(w) & (w >= 0)).all():
         raise ValueError("weights must be finite and nonnegative per trace")
@@ -382,6 +418,13 @@ def fresnel_deconvolve(
     radii = fresnel_radius(
         lengths[:, None, :], frequency[None, :, None], shear_speed_km_s
     )
+    support = np.ones((n, len(edges)), dtype=bool)
+    if band_support is not None:
+        support = np.asarray(band_support)
+        if support.shape != (n, len(edges)) or support.dtype != bool:
+            raise ValueError("band_support must be a boolean trace-by-band array")
+        if solver != "group_sparse":
+            raise ValueError("band_support requires the group_sparse solver")
     filters = [
         signal.butter(2, band, "bandpass", fs=1.0 / dt, output="sos") for band in edges
     ]
@@ -395,9 +438,12 @@ def fresnel_deconvolve(
                 yield i, yd[j], wl[j], nn[j]
 
     local_scores = np.empty((n, len(edges), len(depths)))
+    matched_noise_scale = np.empty((n, len(edges)))
     for i, y, wave, band_noise in filtered_blocks():
-        correlate = _matched(y, wave, band_noise, times[i], dt, t0[i], w0[i])
-        local_scores[i] = correlate(y)
+        correlate, matched_noise_scale[i] = _matched(
+            y, wave, band_noise, times[i], dt, t0[i], w0[i]
+        )
+        local_scores[i] = np.where(support[i, :, None], correlate(y), np.nan)
     scores, counts = _other_event_scores(
         local_scores * sense[:, None, :], lat, lon, depths, events, radii, w
     )
@@ -407,21 +453,67 @@ def fresnel_deconvolve(
     optim_local = np.zeros_like(times)
     optim_joint = np.zeros_like(times)
     residual = data.copy()
+    extra = {}
+    if solver == "group_sparse":
+        extra.update(
+            band_reflectivity=np.zeros_like(local_scores),
+            local_band_reflectivity=np.zeros_like(local_scores),
+            sparse_iterations=np.zeros((n, 2), dtype=int),
+            sparse_converged=np.ones((n, 2), dtype=bool),
+            sparse_kkt_residual=np.zeros((n, 2)),
+            bands=edges.copy(),
+        )
     for i, y, wave, band_noise in filtered_blocks():
         if not np.isfinite(local_scores[i]).any():
             continue
-        score = _matched(y, wave, band_noise, times[i], dt, t0[i], w0[i])
-        band_noise = np.maximum(
-            np.std(band_noise, axis=1), np.maximum(np.std(y, axis=1), 1e-150) * 1e-8
-        )
-        args = (y, wave, times[i], dt, t0[i], w0[i], score)
-        ctx = (threshold, local_threshold, min(max_spikes, len(depths)), band_noise)
-        optim_local[i] = _pursuit(*args, disabled, *ctx)
-        optim_joint[i] = (
-            _pursuit(*args, retained[i], *ctx)
-            if np.any(abs(retained[i]) >= threshold)
-            else optim_local[i]
-        )
+        if solver == "group_sparse":
+            band_joint, band_local, iterations, converged, sensitivity, kkt = (
+                spatial_sparse_row(
+                    y,
+                    wave,
+                    matched_noise_scale[i],
+                    times[i],
+                    dt,
+                    t0[i],
+                    w0[i],
+                    local_scores[i],
+                    retained[i],
+                    threshold,
+                    sparse_lambda,
+                    coherence_strength,
+                    sparse_iterations,
+                    sparse_tolerance,
+                )
+            )
+            extra["band_reflectivity"][i] = band_joint
+            extra["local_band_reflectivity"][i] = band_local
+            extra["sparse_iterations"][i] = iterations
+            extra["sparse_converged"][i] = converged
+            extra["sparse_kkt_residual"][i] = kkt
+            norm = sensitivity.sum(axis=0)
+            for bands_i, amplitude in (
+                (band_joint, optim_joint),
+                (band_local, optim_local),
+            ):
+                np.divide(
+                    (bands_i * sensitivity).sum(axis=0),
+                    norm,
+                    out=amplitude[i],
+                    where=norm > 0,
+                )
+        else:
+            score, _ = _matched(y, wave, band_noise, times[i], dt, t0[i], w0[i])
+            band_noise = np.maximum(
+                np.std(band_noise, axis=1), np.maximum(np.std(y, axis=1), 1e-150) * 1e-8
+            )
+            args = (y, wave, times[i], dt, t0[i], w0[i], score)
+            ctx = (threshold, local_threshold, min(max_spikes, len(depths)), band_noise)
+            optim_local[i] = _pursuit(*args, disabled, *ctx)
+            optim_joint[i] = (
+                _pursuit(*args, retained[i], *ctx)
+                if np.any(abs(retained[i]) >= threshold)
+                else optim_local[i]
+            )
         for k in np.flatnonzero(optim_joint[i]):
             sample = t0[i] + dt * np.arange(data.shape[1]) - times[i, k] - w0[i]
             support_clock = dt * np.arange(-1, wavelets.shape[1] + 1)
@@ -435,4 +527,5 @@ def fresnel_deconvolve(
         scores=scores,
         local_scores=local_scores,
         event_counts=counts,
+        **extra,
     )

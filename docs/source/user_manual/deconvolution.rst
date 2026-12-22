@@ -2423,6 +2423,38 @@ a weak pick. Strong local picks can survive without neighbors. Check
 If fewer than four earthquakes reach a tile, the joint result reduces
 to the local control with the default settings.
 
+To put spatial coherence directly into the objective, set
+``solver_options={"solver": "group_sparse"}``. Each frequency band fits
+the signed coefficients of local L wavelet convolutions to the bandpassed
+SV observations. The data terms are scaled by the pre-P matched-filter
+root mean square. A group penalty across frequency bands favors a common set of
+depths while allowing amplitudes to vary by band. A separate sparse
+penalty within each band can be lowered for the sign supported by both
+the receiver and other events. The maximum fractional discount is
+``coherence_strength``. The donor stack must exceed ``threshold`` with
+at least ``min_events`` contributing events in that band's footprint.
+``sparse_lambda`` scales the within-band and group penalties together.
+These settings are experimental and depend on the available independent
+illuminations and temporal bandwidth.
+
+Set ``band_support`` to a boolean matrix of records by bands to constrain
+the objective and donor evidence to externally vetted passbands.
+Record order follows the original event ensembles before screening.
+A band with no valid ray contributes no coefficient. An event with
+no other eligible events uses the local objective. The fit returns
+signed ``band_reflectivity`` and ``local_band_reflectivity`` arrays.
+The RF time series combines these coefficients with weights proportional
+to the band-specific local squared wavelet norm after noise scaling.
+Check ``sparse_converged``, ``sparse_iterations`` and
+``sparse_kkt_residual`` in diagnostics before comparing images. Their
+columns identify the joint and local fits. These values are also stored
+in the corresponding RF trace's ``RF_fresnel`` metadata. The default
+limit is 1500 proximal iterations. The stationarity residual checks
+all trial depths and is normalized by the larger of the absolute peak
+data correlation and the largest group penalty. For a controlled
+comparison, inspect flags in each arm on the same event and station
+support.
+
 Prepare one calibrated SH/SV/L ``SeismogramEnsemble`` per earthquake
 using the database workflow below. For each event, compute a
 ``PsRayTable`` as above on the same increasing trial depths. Precomputed

@@ -78,3 +78,58 @@ def test_fresnel_footprint_wider_at_low_frequency():
     v, f, length = 5.0, 0.125, 600.0
     radius = fresnel_radius(length, f, v)
     assert (np.hypot(length, radius) - length) / v == pytest.approx(0.5 / f)
+
+
+def test_sparse_group_signed_spatial_regularization_and_unsupported_bands():
+    args = _fixture()
+    args["latitude"][9] = 44.0
+    n = len(args["event_ids"])
+    band_support = np.ones((n, 3), dtype=bool)
+    band_support[7, 0] = False
+    band_support[8, :] = False
+    opts = dict(solver="group_sparse", band_support=band_support)
+    baseline = fresnel_deconvolve(**args, **opts, coherence_strength=0.0)
+    result = fresnel_deconvolve(**args, **opts)
+    np.testing.assert_array_equal(
+        baseline["reflectivity"], result["local_reflectivity"]
+    )
+    assert np.all(result["sparse_converged"])
+    assert result["reflectivity"][2, 2] > baseline["reflectivity"][2, 2] > 0
+    assert not np.any(result["band_reflectivity"][7, 0])
+    assert not np.any(result["band_reflectivity"][8])
+    assert not np.any(result["event_counts"][9, -1])
+    assert result["event_counts"][9, 0, 2] > 0
+    args["data"][2] *= -1
+    opposite = fresnel_deconvolve(**args, **opts)
+    np.testing.assert_array_equal(
+        opposite["band_reflectivity"][2], opposite["local_band_reflectivity"][2]
+    )
+    args["event_ids"].fill(0)
+    isolated = fresnel_deconvolve(**args, **opts)
+    np.testing.assert_array_equal(
+        isolated["band_reflectivity"], isolated["local_band_reflectivity"]
+    )
+
+
+def test_sparse_group_matches_closed_form_proximal_solution():
+    from mspasspy.algorithms._rf_spatial_sparse import _solve
+
+    rng = np.random.default_rng(33)
+    b, n = 3, 12
+    score = rng.normal(size=(b, n))
+    positive = rng.uniform(0.1, 0.5, (b, n))
+    negative = rng.uniform(0.1, 0.5, (b, n))
+    group = rng.uniform(0.1, 0.5, n)
+    soft = np.maximum(score - positive, 0) + np.minimum(score + negative, 0)
+    expected = soft * np.maximum(0, 1 - group / np.linalg.norm(soft, axis=0))
+    coeff, _, converged, residual = _solve(
+        np.repeat(np.eye(n)[None], b, axis=0),
+        score,
+        positive,
+        negative,
+        group,
+        100,
+        1e-10,
+    )
+    assert converged and residual <= 1e-10
+    np.testing.assert_allclose(coeff, expected, rtol=0, atol=1e-10)

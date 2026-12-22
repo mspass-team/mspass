@@ -63,13 +63,20 @@ def test_adapter_joins_station_geometry_and_preserves_p_clock(monkeypatch):
         )
         np.testing.assert_array_equal(event_ids, [0, 0, 1, 1, 1, 2, 2, 2])
         np.testing.assert_array_equal(opts["weights"], [1, 3, 4, 5, 6, 7, 8, 9])
+        np.testing.assert_array_equal(
+            opts["band_support"], bands[[0, 2, 3, 4, 5, 6, 7, 8]]
+        )
         r = np.zeros_like(times)
         r[:, 1] = -0.3
         return dict(reflectivity=r, local_reflectivity=np.zeros_like(r))
 
+    bands = np.ones((9, 3), dtype=bool)
+    bands[[1, 3, 6], [1, 2, 0]] = False
     monkeypatch.setattr(rf_fresnel_event, "fresnel_deconvolve", solve)
     rf = rf_fresnel_event.RFdecon_fresnel_events(
-        events, tables, solver_options={"weights": np.arange(1, 10)}
+        events,
+        tables,
+        solver_options={"weights": np.arange(1, 10), "band_support": bands},
     )
     assert rf["rejected"] == [
         {"event_index": 0, "index": 1, "reason": "unsupported_ps_ray"}

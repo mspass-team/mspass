@@ -183,7 +183,7 @@ def RFdecon_fresnel_events(
     if not np.isfinite(shaping_frequency) or not 0 < shaping_frequency < 0.5 / dt:
         raise ValueError("shaping_frequency must be positive and below Nyquist")
     members, data, wavelets, noise, t0, wavelet_t0, times, lat, lon, select = zip(*rows)
-    for key in ("weights", "polarity", "path_length_km"):
+    for key in ("weights", "polarity", "path_length_km", "band_support"):
         if key in opts and opts[key] is not None and np.ndim(opts[key]) > 0:
             value = np.asarray(opts[key])
             if value.shape[0] != full_count:
@@ -215,13 +215,22 @@ def RFdecon_fresnel_events(
             np.asarray(rf.data)[:] = shape_spikes(
                 fit[key][k], times[k], dt, t0[k], len(data[k]), shaping_frequency
             )
-            rf["RF_fresnel"] = dict(
+            info = dict(
                 event_index=event_index,
                 index=original,
                 method=key,
+                solver=opts.get("solver", "pursuit"),
                 shaping_frequency=float(shaping_frequency),
                 spike_count=int(np.count_nonzero(fit[key][k])),
             )
+            if info["solver"] == "group_sparse":
+                column = int(key == "local_reflectivity")
+                info["sparse_iterations"] = int(fit["sparse_iterations"][k, column])
+                info["sparse_converged"] = bool(fit["sparse_converged"][k, column])
+                info["sparse_kkt_residual"] = float(
+                    fit["sparse_kkt_residual"][k, column]
+                )
+            rf["RF_fresnel"] = info
             rf.set_live()
             pool[event_index].member.append(rf)
             pool[event_index].set_live()
