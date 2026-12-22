@@ -24,6 +24,7 @@ from mspasspy.algorithms.rf_array_wavelet import (
     estimate_array_wavelet_consensus,
     estimate_array_wavelets,
 )
+from mspasspy.algorithms.rf_incident import predict_prepared_incident
 from mspasspy.algorithms.rf_p_detection import PDetectionConfig, _p_detection
 from mspasspy.algorithms.rf_quality import _finite_real
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
@@ -1169,7 +1170,7 @@ def _native_event_rows(
         for i, member in enumerate(members):
             external = (
                 None
-                if wavelets is None
+                if wavelets is None or wavelets[i] is None
                 else _as_gid_timeseries(
                     wavelets[i], dt, starts[i], "wavelet", tref=member.tref
                 )
@@ -1260,6 +1261,24 @@ def RFdecon_event(
     preparation noise window is for screening, independent of the native
     noise window. This function clears any external wavelet or noise on a supplied engine.
 
+    With source="incident", predict the longitudinal direct P and early coda
+    at each station from other station folds. For each member, supply an east
+    and north location in km via wavelet_options["coordinates_key"], default
+    "rf_xy_km". An optional travel_time_key supplies an external predicted
+    P arrival relative to the member's picked P in seconds. Both keys also
+    accept callables. The resulting RF lag is relative to the estimated
+    incident arrival. Set include_coda=False for a short-source control or
+    calibrate_gain=False to predict amplitude without the held direct pulse.
+    By default gain calibration requires at least 0.5 absolute demeaned
+    direct-P cosine and fitted P-to-noise RMS ratio of 1.0. Override them
+    with min_direct_correlation and min_direct_snr in wavelet_options.
+    By default a member without adequate training aperture is rejected.
+    Set wavelet_options["unsupported"]="local" to use its own L instead.
+    The remaining options configure predict_incident_wavefield. Metadata
+    RF_incident and diagnostics["wavelet"] describe support and residual
+    timing. One event is independent of other events and can be mapped as a
+    single Dask task. Detection and preprocessing options are unchanged.
+
     Set retry_max_iterations to a larger native iteration cap to retry an
     explicitly capped FrequencyDomainGID NS-GID or group sparse solve once.
     The retry uses the same station data and source wavelet on a fresh
@@ -1282,13 +1301,15 @@ def RFdecon_event(
     indexed report in the latter mode. Solver and source estimator
     options can be passed in the respective dictionaries. Returns a dict
     containing ensemble, indices into the original ensemble, rejected rows
-    with original index and reason, and diagnostics. Source and joint solver
-    arrays follow diagnostics['prepared_indices']. Bad configurations raise.
+    with original index and reason, and diagnostics. Source indices refer to
+    diagnostics["prepared_indices"]. Joint solver arrays follow
+    diagnostics["array_indices"], which can be shorter after incident source
+    screening. Bad configurations raise.
     """
     if method not in ("ns_gid", "group_sparse", "array"):
         raise ValueError("method must be ns_gid, group_sparse, or array")
-    if source not in ("local", "robust", "consensus"):
-        raise ValueError("source must be local, robust, or consensus")
+    if source not in ("local", "robust", "consensus", "incident"):
+        raise ValueError("source must be local, robust, consensus, or incident")
     gid = method != "array"
     gid_options = {} if gid_options is None else dict(gid_options)
     array_options = {} if array_options is None else dict(array_options)
@@ -1322,7 +1343,7 @@ def RFdecon_event(
                 "explicit sparsity_penalty requires explicit group_penalty"
             )
     if source == "local" and wavelet_options:
-        raise ValueError("wavelet_options require source='robust' or 'consensus'")
+        raise ValueError("wavelet_options require a source estimator")
 
     if preprocessing is None:
         preset = gid_options.get("preset")
@@ -1480,7 +1501,32 @@ def RFdecon_event(
 
     dt = prepared["dt"]
     wavelets = prepared["wavelets"]
-    if source != "local":
+    incident = {}
+    if source == "incident":
+        folds = _event_folds(members, station_keys)
+        diagnostics["folds"] = folds
+        estimate = predict_prepared_incident(prepared, folds, wavelet_options)
+        incident = {r["index"]: r for r in estimate["stations"]}
+        use = estimate["accepted"]
+        wavelets = estimate["wavelets"][use]
+        diagnostics["wavelet"] = estimate["stations"]
+        for i in indices[~use]:
+            reject(i, incident[int(i)]["status"])
+        if int(use.sum()) < min_stations:
+            diagnostics["status"] = "insufficient_incident_stations"
+            for i in indices[use]:
+                reject(i, diagnostics["status"])
+            return result()
+        members = [members[int(i)] for i in np.flatnonzero(use)]
+        indices = indices[use]
+        for key in ("t0", "wavelet_t0", "sv", "sv_noise"):
+            prepared[key] = prepared[key][use]
+        if array_options.get("quality_weights") is not None:
+            array_options["quality_weights"] = array_options["quality_weights"][use]
+        if array_options.get("adjacency") is not None:
+            a = array_options["adjacency"]
+            array_options["adjacency"] = a[use][:, use]
+    elif source != "local":
         folds = _event_folds(members, station_keys)
         diagnostics["folds"] = folds
         count = len(np.unique(folds))
@@ -1508,6 +1554,11 @@ def RFdecon_event(
     if gid:
         diagnostics["stations"] = []
         external_rows = None if source == "local" else wavelets
+        if incident:
+            external_rows = [
+                None if incident[int(i)]["fallback_local"] else v
+                for i, v in zip(indices, wavelets, strict=True)
+            ]
         for rf, row in _native_event_rows(
             members,
             indices,
@@ -1528,6 +1579,12 @@ def RFdecon_event(
             if rf is None:
                 reject(row["index"], row["status"])
                 continue
+            if incident:
+                rf["RF_incident"] = {
+                    key: val
+                    for key, val in incident[row["index"]].items()
+                    if val is not None
+                }
             output.member.append(rf)
             kept.append(row["index"])
     else:
@@ -1575,6 +1632,7 @@ def RFdecon_event(
             group_penalty=group_penalty,
             **array_options,
         )
+        diagnostics["array_indices"] = indices.copy()
         diagnostics["array"] = fit
         for i, (member, values) in enumerate(
             zip(members, fit["receiver_functions"], strict=True)
@@ -1594,6 +1652,12 @@ def RFdecon_event(
                 "iterations": int(fit["iterations"]),
                 "optimality": float(fit["optimality"]),
             }
+            if incident:
+                rf["RF_incident"] = {
+                    key: val
+                    for key, val in incident[int(indices[i])].items()
+                    if val is not None
+                }
             rf.set_live()
             output.member.append(rf)
             kept.append(int(indices[i]))

@@ -2268,6 +2268,85 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Cross-fitted incident waves and three-dimensional moveout
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+These experimental options leave the standard local-source workflow unchanged.
+Use a single calibrated SH/SV/L event with a common direct-P time reference.
+Supply east and north coordinates in km in each member's ``rf_xy_km`` metadata.
+Keep the entire available event aperture together through source estimation,
+even if only a subset of receivers will later contribute to an image.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   def incident_rf(event):
+       return RFdecon_event(
+           event, method="group_sparse", source="incident", min_p_snr=3.0,
+           wavelet_options=dict(bandwidth_km=180.0, coda_end=30.0),
+       )
+
+   results = events.map(incident_rf)  # one event per Dask Bag element
+
+The incident estimator aligns direct P pulses from other station folds.
+A spatially weighted stack of aligned longitudinal traces predicts the
+local pulse and early coda. The held receiver's own direct P sets only
+a signed gain. By default, the absolute cosine similarity of the demeaned
+direct pulses must reach 0.5 (``min_direct_correlation``). The RMS of the
+fitted pulse must equal or exceed the pre-P noise RMS (``min_direct_snr=1``).
+These checks prevent a nearly orthogonal fit from amplifying the RF.
+Set ``calibrate_gain=False`` to bypass fitting and both checks for a blind prediction,
+or ``include_coda=False`` for a direct-P control. Both are wavelet options.
+Screen the station diagnostics under ``result["diagnostics"]["wavelet"]``.
+The predicted lag is relative to the training template. Do not apply it
+a second time to a P-relative RF. Insufficient training support rejects
+the station unless ``unsupported="local"`` is explicitly requested.
+
+To incorporate three-dimensional propagation **inside the array inverse**,
+pass a station-keyed Ps delay table as the comparison-time callable.
+The following example assumes live, quality-screened members with
+``source_id``, ``net``, ``sta``, ``site_lat``, ``site_lon``, ``baz``
+(back azimuth in degrees) and ``p_s_km`` (horizontal slowness in s/km).
+The model arrays are ordered by increasing depth, latitude and longitude.
+Use fractional perturbations relative to the chosen radial reference.
+For inputs in percent, divide by 100 once.
+
+.. code-block:: python
+
+   import numpy as np
+   from obspy.taup import TauPyModel
+   from mspasspy.algorithms.rf_ps import PsRayTable
+   from mspasspy.algorithms.rf_ray3d import SphericalPerturbationGrid
+
+   model = SphericalPerturbationGrid(z_km, lat_deg, lon_deg, dvp, dvs)
+   reference = TauPyModel("iasp91").model.s_mod.v_mod
+   trials = np.arange(5., 701., 5.)
+   table = PsRayTable.trace(
+       event, model, reference.evaluate_below, trials,
+       radial_knots=reference.layers["top_depth"],
+   )
+   result = RFdecon_event(
+       event, method="array", source="incident", min_p_snr=3.0,
+       wavelet_window=(-8., 32.), comparison_times_key=table,
+   )
+
+Select a supported depth interval before solving. Inspect ``table.rays["valid"]``,
+``fill_p`` and ``fill_s``. Missing model cells have zero fractional perturbation.
+A failed or turning ray has no predicted conversion time and cannot be used
+in the inverse. The integration fixes the incident phase gradient at each
+trial depth and bends both receiver-side legs. It does not solve the
+source-to-array elastic wave equation or remove local multiples.
+
+For a successful fit, ``result["diagnostics"]["array_indices"]`` maps the
+reflectivity rows back to the input members. Use these indices to select
+the matching ``table.rays["lat"]`` and ``table.rays["lon"]`` conversion
+coordinates for each trial depth. The returned time-domain RFs already
+use the modeled arrival times. Avoid applying the same delay twice.
+For large surveys, cache model readers on workers and reuse precomputed
+ray tables. Compare disjoint source families and directions before
+interpreting improved image coherence as evidence of relief.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

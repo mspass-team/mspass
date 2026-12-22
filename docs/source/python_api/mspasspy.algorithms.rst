@@ -127,6 +127,24 @@ rf_event
 .. automodule:: mspasspy.algorithms.rf_event
    :members: audit_rf_input, prepare_rf_event, RFdecon_event, estimate_rf_source_duration, rf_event_precision
 
+rf_incident
+-----------
+
+.. automodule:: mspasspy.algorithms.rf_incident
+   :members: predict_incident_wavefield
+
+rf_ray3d
+--------
+
+.. automodule:: mspasspy.algorithms.rf_ray3d
+   :members: SphericalPerturbationGrid, trace_ps_legs
+
+rf_ps
+-----
+
+.. automodule:: mspasspy.algorithms.rf_ps
+   :members: PsRayTable
+
 rf_p_detection
 --------------
 
