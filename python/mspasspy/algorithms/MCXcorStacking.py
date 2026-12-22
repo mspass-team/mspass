@@ -464,7 +464,7 @@ def MCXcorPrepP(
             ensemble,
             snr_doc_key=snr_doc_key,
         )
-        if (f_low == 0) or (f_high == 0):
+        if (f_low == 0) and (f_high == 0):
             message = "estimate_ensemble_bandwidth failed\n"
             message += "Either all members are dead or data were not previously processed with broadband_snr_QC"
             ensemble.elog.log_error(alg, message, ErrorSeverity.Invalid)
