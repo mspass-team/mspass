@@ -696,9 +696,7 @@ def test_set_phases():
     assert d.elog.size() == 1
 
 
-@pytest.mark.parametrize(
-    "f_low, manual", [(0.0, False), (0.0, True), (0.1, False)]
-)
+@pytest.mark.parametrize("f_low, manual", [(0.0, False), (0.0, True), (0.1, False)])
 def test_MCXcorPrepP_filter_and_robust_window_from_band_edges(f_low, manual):
     ensemble = load_TAtestdata()
     f_high = 1.0
