@@ -277,7 +277,8 @@ vector<double> ThreeCAmplitudes(const dmatrix &d) {
 
 double GroupSparseObjective(const CoreSeismogram &residual,
                             const list<ThreeCSpike> &spikes,
-                            const double lambda) {
+                            const double lambda,
+                            const vector<double> &lag_scales) {
   double rss(0.0), penalty(0.0);
   const int nrows = static_cast<int>(residual.u.rows());
   const int ncols = static_cast<int>(residual.u.columns());
@@ -288,7 +289,8 @@ double GroupSparseObjective(const CoreSeismogram &residual,
     }
   }
   for (const auto &spk : spikes) {
-    penalty += three_component_norm(spk.u[0], spk.u[1], spk.u[2]);
+    const double scale = lag_scales.empty() ? 1.0 : lag_scales.at(spk.col);
+    penalty += scale * three_component_norm(spk.u[0], spk.u[1], spk.u[2]);
   }
   return 0.5 * rss + lambda * penalty;
 }
@@ -1314,7 +1316,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const int actual_o_0, const double lambda, const int max_iterations,
     const double tolerance, const double active_threshold,
     const double active_threshold_scale, const double active_threshold_quantile,
-    const string &caller) {
+    const string &caller, const vector<double> &lag_scales) {
   if (target.dead() || target.npts() <= 0)
     throw MsPASSError(caller + ": target data are dead or empty",
                       ErrorSeverity::Invalid);
@@ -1337,6 +1339,19 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   const int npts = static_cast<int>(target.npts());
   const int ncoef = 3 * npts;
   const int nf = static_cast<int>(actual_o_fir.size());
+  if (!lag_scales.empty() && lag_scales.size() != static_cast<size_t>(npts))
+    throw MsPASSError(caller + ": group-sparse lag scales must match the "
+                               "deconvolution-window sample count",
+                      ErrorSeverity::Invalid);
+  for (double scale : lag_scales) {
+    if (!isfinite(scale) || scale <= 0.0 || !isfinite(lambda * scale))
+      throw MsPASSError(caller + ": group-sparse lag scales must be finite "
+                                 "and positive with finite scaled penalties",
+                        ErrorSeverity::Invalid);
+  }
+  const auto lag_scale = [&](int j) {
+    return lag_scales.empty() ? 1.0 : lag_scales[j];
+  };
 
   vector<char> valid(npts, false);
   for (int j = 0; j < npts; ++j) {
@@ -1401,7 +1416,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const double *c1 = c0 + npts;
     const double *c2 = c1 + npts;
     for (int j = 0; j < npts; ++j) {
-      penalty += three_component_norm(c0[j], c1[j], c2[j]);
+      penalty += lag_scale(j) * three_component_norm(c0[j], c1[j], c2[j]);
     }
     return 0.5 * rss + lambda * penalty;
   };
@@ -1443,7 +1458,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   };
   for (int iter = 1; iter <= max_iterations; ++iter) {
     update_gradient();
-    const double shrink_threshold = lambda * step;
+    const double base_shrink_threshold = lambda * step;
     fill(xnew.begin(), xnew.end(), 0.0);
     const double *x0 = x.data();
     const double *x1 = x0 + npts;
@@ -1462,6 +1477,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       const double z2 = x2[j] - step * grad2[j];
       const double znorm2 = z0 * z0 + z1 * z1 + z2 * z2;
       const double znorm = sqrt(znorm2);
+      const double shrink_threshold = base_shrink_threshold * lag_scale(j);
       if (znorm <= shrink_threshold || znorm <= 0.0)
         continue;
       const double scale = 1.0 - shrink_threshold / znorm;
@@ -1486,8 +1502,8 @@ GroupSparseDeconResult SolveGroupSparseDecon(
 
   // Audit the last proximal iterate, before support thresholding or refit.
   // objective(xnew) left residual = Kx - y for the iterate now in x.
-  // With r = y - Kx, any u = c r such that max_j ||K_j' u|| <= lambda
-  // is dual feasible. Maximize y' u - ||u||^2 / 2 on that interval.
+  // With r = y - Kx, choose u = c r so each ||K_j' u|| is bounded by
+  // lambda times its lag scale. Maximize y' u - ||u||^2 / 2 on that interval.
   result.proximal_objective = prev_objective;
   if (prev_objective > 0.0) {
     update_gradient();
@@ -1495,7 +1511,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     for (int j = 0; j < npts; ++j)
       max_correlation = max(max_correlation,
                             hypot(gradient[j], gradient[npts + j],
-                                  gradient[2 * npts + j]));
+                                  gradient[2 * npts + j]) / lag_scale(j));
     long double rr = 0.0L, yr = 0.0L;
     for (int i = 0; i < ncoef; ++i) {
       const long double r = -residual[i];

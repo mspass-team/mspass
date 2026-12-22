@@ -112,6 +112,10 @@ public:
   void clear_external_wavelet();
   /*! Clear externally loaded noise or noise spectrum and invalidate state. */
   void clear_external_noise();
+  /*! Return the physical spike lag in seconds for every deconvolution sample
+   * of the loaded record. The FIR support rule still masks edge samples.
+   */
+  std::vector<double> group_sparse_lag_times() const;
   /*! Return the configured deconvolution-window start time. */
   double deconvolution_window_start() const { return this->fftwin.start; };
   /*! Return the configured deconvolution-window end time. */
@@ -184,7 +188,12 @@ public:
   estimate.  The method resets prior processed products before computing a new
   inverse operator, sparse spike train, and QC state.
   */
-  void process();
+  void process() override;
+  /*! Process the loaded record with positive, sample-indexed group penalties.
+   * The scales apply to this call only. Use group_sparse_lag_times to obtain
+   * the input clock. The convolution dictionary and base lambda stay fixed.
+   */
+  void process_group_sparse_with_lag_scales(const std::vector<double> &scales);
   /*! \brief Return the shaped deconvolution result.
 
   The sparse output is convolved with the configured shaping wavelet and
@@ -213,6 +222,7 @@ public:
   mspass::utility::Metadata QCMetrics();
 
 private:
+  void process_with_lag_scales(const std::vector<double> &lag_scales);
   mspass::seismic::CoreSeismogram d_all, d_decon, r, n;
   mspass::algorithms::TimeWindow dwin, outputwin, nwin, fftwin, waveletwin;
   int inverse_operator_nfft;

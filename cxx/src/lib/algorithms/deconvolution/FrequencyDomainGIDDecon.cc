@@ -779,6 +779,18 @@ int FrequencyDomainGIDDecon::load(const CoreSeismogram &draw, TimeWindow dwin,
   return iretn + iretd;
 }
 
+vector<double> FrequencyDomainGIDDecon::group_sparse_lag_times() const {
+  if (d_all.dead() || d_all.npts() <= 0)
+    throw MsPASSError("FrequencyDomainGIDDecon::group_sparse_lag_times: "
+                      "load a valid data window first",
+                      ErrorSeverity::Invalid);
+  const auto window = WindowData(d_all, fftwin);
+  vector<double> times(window.npts());
+  for (size_t i = 0; i < times.size(); ++i)
+    times[i] = window.time(i);
+  return times;
+}
+
 void FrequencyDomainGIDDecon::initialize_inverse_operator() {
   d_decon = WindowData(d_all, fftwin);
   dmatrix uwork(d_decon.u);
@@ -1189,6 +1201,20 @@ void FrequencyDomainGIDDecon::update_lag_weights(
 }
 
 void FrequencyDomainGIDDecon::process() {
+  this->process_with_lag_scales({});
+}
+
+void FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales(
+    const vector<double> &scales) {
+  if (decon_type != GROUP_SPARSE)
+    throw MsPASSError(
+        "FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales: "
+        "requires group_sparse mode", ErrorSeverity::Invalid);
+  this->process_with_lag_scales(scales);
+}
+
+void FrequencyDomainGIDDecon::process_with_lag_scales(
+    const vector<double> &lag_scales) {
   const string base_error("FrequencyDomainGIDDecon::process: ");
   string process_stage("initialize inverse operator");
   this->invalidate_processing_state();
@@ -1305,7 +1331,8 @@ void FrequencyDomainGIDDecon::process() {
           group_sparse_max_iterations, group_sparse_tolerance,
           refit_output ? group_sparse_active_threshold : 0.0,
           refit_output ? group_sparse_active_threshold_scale : 0.0,
-          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon");
+          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon",
+          lag_scales);
       spikes = gs.spikes;
       iter_count = gs.iterations;
       group_sparse_iterations = gs.iterations;
@@ -1348,7 +1375,8 @@ void FrequencyDomainGIDDecon::process() {
       resid_linf_final = matrix_linf(r.u);
       ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
       group_sparse_debiased_objective_final =
-          GroupSparseObjective(r, spikes, group_sparse_lambda_used);
+          GroupSparseObjective(r, spikes, group_sparse_lambda_used,
+                               lag_scales);
       group_sparse_debiased_fractional_improvement_final =
           (group_sparse_objective_initial -
            group_sparse_debiased_objective_final) /
