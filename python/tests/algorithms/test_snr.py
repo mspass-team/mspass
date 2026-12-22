@@ -7,6 +7,7 @@ from mspasspy.algorithms.snr import (
     arrival_snr,
     broadband_snr_QC,
     save_snr_arrival,
+    visualize_qcdata,
 )
 from mspasspy.db.client import DBClient
 from mspasspy.db.database import Database
@@ -330,6 +331,86 @@ def test_FD_snr_estimator_error_handlers():
     )
     assert len(fd_snr_output[0]) == 0
     assert fd_snr_output[1].size() > 0
+
+
+@pytest.mark.parametrize("kill_null_signals", [True, False])
+@pytest.mark.parametrize("save_spectra", [True, False])
+def test_broadband_snr_rejection_does_not_publish_valid_qc(
+    kill_null_signals, save_spectra
+):
+    with open("python/tests/data/snrtestdata", "rb") as fp:
+        ts = pickle.load(fp)
+    ts["Ptime"] = 0.0
+    # A fresh failed measurement must not leave an earlier success in place.
+    ts["Parrival"] = {"bandwidth": 42.0}
+    result = broadband_snr_QC(
+        ts,
+        noise_window=TimeWindow(-200.0, -50.0),
+        signal_window=TimeWindow(-10.0, 50.0),
+        signal_detection_minimum_bandwidth=1000.0,
+        save_spectra=save_spectra,
+        kill_null_signals=kill_null_signals,
+    )
+    assert result.dead() == kill_null_signals
+    assert not result.is_defined("Parrival")
+    assert result.is_defined("Parrival_diagnostics") == save_spectra
+    if save_spectra:
+        diagnostic = result["Parrival_diagnostics"]
+        assert {"signal_spectrum", "noise_spectrum"} <= diagnostic.keys()
+        assert "bandwidth" not in diagnostic
+        assert "low_f_band_edge" not in diagnostic
+        assert "high_f_band_edge" not in diagnostic
+
+
+def test_broadband_snr_success_keeps_metrics_and_clears_old_diagnostics():
+    with open("python/tests/data/snrtestdata", "rb") as fp:
+        ts = pickle.load(fp)
+    ts["Ptime"] = 0.0
+    ts["PQC_diagnostics"] = {"phase": "P"}
+    result = broadband_snr_QC(
+        ts,
+        noise_window=TimeWindow(-200.0, -50.0),
+        signal_window=TimeWindow(-10.0, 50.0),
+        metadata_output_key="PQC",
+        save_spectra=True,
+    )
+    assert result.live
+    assert not result.is_defined("PQC_diagnostics")
+    assert {
+        "bandwidth",
+        "low_f_band_edge",
+        "high_f_band_edge",
+        "signal_spectrum",
+        "noise_spectrum",
+    } <= result["PQC"].keys()
+
+
+@pytest.mark.parametrize("legacy_key", [False, True])
+def test_visualize_rejected_broadband_snr_spectra(monkeypatch, legacy_key):
+    import matplotlib.pyplot as plt
+
+    with open("python/tests/data/snrtestdata", "rb") as fp:
+        ts = pickle.load(fp)
+    ts["Ptime"] = 0.0
+    result = broadband_snr_QC(
+        ts,
+        noise_window=TimeWindow(-200.0, -50.0),
+        signal_window=TimeWindow(-10.0, 50.0),
+        signal_detection_minimum_bandwidth=1000.0,
+        save_spectra=True,
+    )
+    if legacy_key and result.is_defined("Parrival_diagnostics"):
+        # Read a record saved before diagnostic and valid results were split.
+        result["Parrival"] = result["Parrival_diagnostics"]
+        result.erase("Parrival_diagnostics")
+    monkeypatch.setattr(plt, "show", lambda: None)
+    try:
+        visualize_qcdata(result)
+        fig = plt.gcf()
+        # Signal and noise curves only: no inferred band around a rejection.
+        assert len(fig.axes[0].lines) == 2
+    finally:
+        plt.close(plt.gcf())
 
 
 def test_arrival_functions():

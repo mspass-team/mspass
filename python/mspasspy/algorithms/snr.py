@@ -1233,9 +1233,10 @@ def broadband_snr_QC(
       Seismogram object to use to compute the requested snr metrics.   This
       parameter is ignored if the input is a TimeSeries.
     :param metadata_output_key:  string defining the key where the results
-      are to be posted to the returned data_object.   The results are always
-      posted to a python dictionary and then posted to the returned
-      data_object with this key.   Default is "Parrival"
+      are to be posted to the returned data_object. Default is "Parrival".
+      If no bandwidth was detected but diagnostic spectra were saved, they
+      are stored under `metadata_output_key + "_diagnostics"` instead.
+      A failed estimate with no spectra stores neither subdocument.
     :param use_measured_arrival_time:  boolean defining the method used to
       define the time reference for windowing used for snr calculations.
       When True the function will attempt to fetch a phase arrival time with
@@ -1380,8 +1381,11 @@ def broadband_snr_QC(
     )
     if elog.size() > 0:
         data_object.elog += elog
-    # A low-bandwidth result can contain diagnostic spectra without valid
-    # SNR metrics, so bandwidth is the validity marker here.
+    # The ordinary key denotes usable QC metrics, not just diagnostic spectra.
+    diagnostic_key = metadata_output_key + "_diagnostics"
+    if data_object.is_defined(diagnostic_key):
+        data_object.erase(diagnostic_key)
+    output_key = metadata_output_key
     if "bandwidth" not in snrdata:
         data_object.elog.log_error(
             "broadband_snr_QC",
@@ -1390,6 +1394,11 @@ def broadband_snr_QC(
         )
         if kill_null_signals:
             data_object.kill()
+        if data_object.is_defined(metadata_output_key):
+            data_object.erase(metadata_output_key)
+        if "signal_spectrum" not in snrdata or "noise_spectrum" not in snrdata:
+            return data_object
+        output_key = diagnostic_key
     snrdata["phase"] = phase_name
     snrdata["snr_arrival_time"] = arrival_time
     snrdata["snr_signal_window_start"] = arrival_time + signal_window.start
@@ -1409,7 +1418,7 @@ def broadband_snr_QC(
     # is not always the same thing - for a TimeSeries input it is a copy of
     # the original but it may have been altered while for a Seismogram it is
     # an extracted component
-    data_object[metadata_output_key] = snrdata
+    data_object[output_key] = snrdata
     return data_object
 
 
@@ -1668,11 +1677,11 @@ def visualize_qcdata(
     :type component:  integer
     :param qc_subdoc_key:  key used to fetch the subdocument
        from d normally used to store the output from
-       `broadband_snr_QC`.  If set to None will attempt
-       to fetch required attributes from Metdata container
-       of d.
-    :type qc_subdoc_key:  string or None.  Default "Parrival"
-       is default of `broadband_arrival_QC`.
+       `broadband_snr_QC`. If that subdocument is absent, use the
+       corresponding "_diagnostics" key, if present. Rejected data can
+       show their spectra without an estimated passband. If set to None,
+       fetch required attributes directly from the Metadata container.
+    :type qc_subdoc_key:  string or None. Default "Parrival".
     """
 
     def pts2box(xmin, xmax, ymin, ymax) -> tuple:
@@ -1687,15 +1696,19 @@ def visualize_qcdata(
         y = [ymin, ymin, ymax, ymax, ymin]
         return tuple([x, y])
 
-    if isinstance(d, Seismogram):
-        d = _ExtractComponent(d, component)
-    if not isinstance(d, TimeSeries):
+    if not isinstance(d, (TimeSeries, Seismogram)):
         raise TypeError(
             "visualize_qcdata: arg0 must be a TimeSeries or Seismogram; "
             "actual type={}".format(type(d))
         )
     if qc_subdoc_key:
-        doc = d[qc_subdoc_key] if d.is_defined(qc_subdoc_key) else {}
+        diagnostic_key = qc_subdoc_key + "_diagnostics"
+        if d.is_defined(qc_subdoc_key):
+            doc = d[qc_subdoc_key]
+        elif d.is_defined(diagnostic_key):
+            doc = d[diagnostic_key]
+        else:
+            doc = {}
     else:
         doc = dict(d)
     if "signal_spectrum" in doc and "noise_spectrum" in doc:
@@ -1706,23 +1719,28 @@ def visualize_qcdata(
         pdata = doc["noise_spectrum"]
         N = pickle.loads(pdata)
         del pdata
-        # If we get here we can assume these Metadata values have been
-        swin = TimeWindow(
-            doc["signal_window_start_time"], doc["signal_window_end_time"]
-        )
-        nwin = TimeWindow(doc["noise_window_start_time"], doc["noise_window_end_time"])
-        f_low = doc["low_f_band_edge"]
-        f_high = doc["high_f_band_edge"]
-        ymax = np.max(S.spectrum)
-        ymin = np.min(N.spectrum)
-        # this draws a box around band estimate
-        x, y = pts2box(f_low, f_high, ymin, ymax)
+        has_band = "low_f_band_edge" in doc and "high_f_band_edge" in doc
         fig, ax = plt.subplots(1)
         fig.suptitle("Spectrum estimates")
         ax.loglog(S.frequencies(), S.spectrum, "-", N.frequencies(), N.spectrum, ":")
-        ax.loglog(x, y, "-")
+        if has_band:
+            x, y = pts2box(
+                doc["low_f_band_edge"],
+                doc["high_f_band_edge"],
+                np.min(N.spectrum),
+                np.max(S.spectrum),
+            )
+            ax.loglog(x, y, "-")
         plt.show()
-        if "filter_type" in doc:
+        if has_band and "filter_type" in doc:
+            if isinstance(d, Seismogram):
+                d = _ExtractComponent(d, component)
+            swin = TimeWindow(
+                doc["signal_window_start_time"], doc["signal_window_end_time"]
+            )
+            nwin = TimeWindow(
+                doc["noise_window_start_time"], doc["noise_window_end_time"]
+            )
             filtered_data = filter_by_snr_bandwidth(d, subdoc_key=qc_subdoc_key)
             fig2, ax2 = plt.subplots(2)
             fig2.suptitle("Time Series Data")
@@ -1739,7 +1757,7 @@ def visualize_qcdata(
             ax2[1].plot(xs, ys)
             ax2[1].set_title("Filtered to bandwidth estimate")
             plt.show()
-        else:
+        elif has_band:
             print(
                 "This datum was not run with optional metrics to define filtered data"
             )
