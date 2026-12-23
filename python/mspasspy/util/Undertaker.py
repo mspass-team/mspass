@@ -10,6 +10,7 @@ from mspasspy.ccore.seismic import (
     SeismogramEnsemble,
 )
 from mspasspy.ccore.utility import (
+    ErrorLogger,
     ErrorSeverity,
     MsPASSError,
     Metadata,
@@ -315,7 +316,7 @@ class Undertaker:
                     "Undertaker.bury: Coding error - newens constructor section "
                     "has invalid type\nThat cannot happen unless the original code "
                     "was incorrectly changed",
-                    ErrorSeverity.Invalid,
+                    ErrorSeverity.Fatal,
                 )
             for x in mspass_object.member:
                 if x.live:
