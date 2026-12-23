@@ -2752,7 +2752,7 @@ def build_day_processing_blocks(
                 # key "time" to match s3 segment reader.  Should perhaps be 
                 # possible to change that
                 atime = row[arrival_time_key]
-                arrival =- {"time" : atime}
+                arrival = {"time" : atime}
                 arrival.update({key: row[key] for key in auxkeys if key in row})
                 arrivals.append(arrival)
                 starts.append(atime + start - pad)
