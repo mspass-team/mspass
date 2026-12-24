@@ -20,6 +20,7 @@ from mspasspy.algorithms.rf_fresnel import (
     fresnel_radius,
 )
 from mspasspy.algorithms.rf_ps import PsRayTable
+from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile, kernel_evidence
 from mspasspy.algorithms.rf_spikes import _ricker, _ricker_scale
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
 from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeSeriesEnsemble
@@ -307,6 +308,8 @@ def _native_penalties(
     min_events=2,
     threshold=3.0,
     band_support=None,
+    sensitivity_kernel=None,
+    identities=None,
 ):
     edges = np.asarray(bands, dtype=float)
     if (
@@ -336,6 +339,8 @@ def _native_penalties(
             raise ValueError(
                 "band_support must be Boolean with one row per input trace"
             )
+    if sensitivity_kernel is not None:
+        kernel = sensitivity_kernel.prepare(identities, edges, depth)
     if (
         not rows
         or not coherence_strength
@@ -348,7 +353,7 @@ def _native_penalties(
         )
     filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
     spectra = []
-    for _, _, flat_index, ray, prep, i, _, report in rows:
+    for _, _, flat_index, ray, prep, i, native_clock, report in rows:
         y, l, noise = (
             _filtered(prep[k][i : i + 1], filters)[0]
             for k in ("sv", "wavelets", "sv_noise")
@@ -363,27 +368,41 @@ def _native_penalties(
             score[
                 (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
             ] = np.nan
+        if sensitivity_kernel is not None:
+            usable = native_clock[np.isfinite(native_clock)]
+            if len(usable):
+                score[:, (ray[0] < usable.min()) | (ray[0] > usable.max())] = np.nan
+            else:
+                score[:] = np.nan
         spectra.append(score)
     evidence = np.asarray(spectra)
     lags, lat, lon = np.asarray([row[3] for row in rows]).transpose(1, 0, 2)
     freq = np.sqrt(edges.prod(axis=1))
     radius = fresnel_radius(depth[None, None, :], freq[None, :, None], shear_speed_km_s)
     radius = np.broadcast_to(radius, evidence.shape)
-    other, counts = _other_event_scores(
-        evidence,
-        lat,
-        lon,
-        depth,
-        np.asarray([row[0] for row in rows]),
-        radius,
-        np.ones(len(rows)),
-    )
-    supported = (counts >= min_events) & np.isfinite(evidence) & np.isfinite(other)
-    # Discount where other events support the sign of the local projection.
-    # Center the discount on the native clock so a global lambda change
-    # cannot explain the comparison.
-    agreement = np.clip((np.sign(evidence) * other - threshold) / threshold, 0, 1)
-    agreement *= np.clip(abs(evidence) - 1.0, 0, 1)
+    events = np.asarray([row[0] for row in rows])
+    if sensitivity_kernel is None:
+        other, counts = _other_event_scores(
+            evidence, lat, lon, depth, events, radius, np.ones(len(rows))
+        )
+        supported = (counts >= min_events) & np.isfinite(evidence) & np.isfinite(other)
+        agreement = np.clip((np.sign(evidence) * other - threshold) / threshold, 0, 1)
+        agreement *= np.clip(abs(evidence) - 1.0, 0, 1)
+    else:
+        local, predicted = kernel_evidence(
+            kernel,
+            np.asarray([row[2] for row in rows]),
+            evidence,
+            lat,
+            lon,
+            depth,
+            events,
+            radius,
+            min_events,
+        )
+        supported = np.isfinite(local) & np.isfinite(predicted)
+        agreement = np.clip((np.sign(local) * predicted - threshold) / threshold, 0, 1)
+    # Center the penalty on the supported native lags to preserve global lambda.
     agreement = np.divide(
         np.where(supported, agreement, 0.0).sum(axis=1),
         np.maximum(supported.sum(axis=1), 1),
@@ -415,7 +434,9 @@ def RFdecon_group_sparse_events(
     Set coherence_strength=0 for the local control. An optional Boolean
     band_support matrix follows the flattened original input order, before
     quality control. Effective passband reports, when present, also limit
-    the evidence to supported bands.
+    the evidence to supported bands. To use wave-equation derivatives, pass
+    a SensitivityKernelTile as sensitivity_kernel. This uses signed
+    innovations relative to a supplied reference RF measurement.
 
     Outputs include local_ensembles and ensembles on identical input indices
     (event position, original member index). Unavailable rays and unsupported
@@ -435,6 +456,22 @@ def RFdecon_group_sparse_events(
         not np.array_equal(_depth_grid(t), depth) for t in tables[1:]
     ):
         raise ValueError("all rays must share increasing depths below 6371 km")
+    options = dict(spatial_options or {})
+    kernel = options.get("sensitivity_kernel")
+    identities = None
+    if kernel is not None:
+        if not isinstance(kernel, SensitivityKernelTile):
+            raise TypeError("sensitivity_kernel must be a SensitivityKernelTile")
+        identities = tuple(
+            (
+                None
+                if member.dead() or not all(member.is_defined(k) for k in table.keys)
+                else tuple(member[k] for k in table.keys)
+            )
+            for ensemble, table in zip(events, tables, strict=True)
+            for member in ensemble.member
+        )
+        options.setdefault("bands", kernel.bands)
     event_key = event_options.get("event_key", "source_id")
     local, joint, contexts, rows, mapped, rejected = [], [], [], [], [], []
     clocks, owners = set(), {}
@@ -476,7 +513,7 @@ def RFdecon_group_sparse_events(
     if len(clocks) > 1:
         raise ValueError("spatial coherence requires one common sample interval")
     scales = _native_penalties(
-        rows, depth, next(iter(clocks), 1.0), offset, **dict(spatial_options or {})
+        rows, depth, next(iter(clocks), 1.0), offset, identities=identities, **options
     )
     by_event = defaultdict(dict)
     for scale, row in zip(scales, rows):
@@ -506,6 +543,8 @@ def RFdecon_group_sparse_events(
         for index, baseline in zip(station_ids, local[e].member, strict=True):
             rf, row = weighted.get(index, (None, {"status": "unity"}))
             report = dict(event_index=e, index=index, status=row["status"])
+            if kernel is not None:
+                report["evidence"] = "sensitivity_kernel"
             if index in weights:
                 measure = weights[index]
                 report.update(

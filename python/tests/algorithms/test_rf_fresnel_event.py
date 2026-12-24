@@ -198,3 +198,50 @@ def test_native_sparse_spatial_indices_after_quality_control():
     assert result["ensembles"][0].dead()
     assert result["indices"].tolist() == [[1, 1], [1, 2], [2, 0], [2, 1], [2, 2]]
     assert all(row["status"] == "unity" for row in result["diagnostics"]["stations"])
+
+
+def test_native_sparse_uses_aligned_sensitivity_tile():
+    from scipy.sparse import csr_matrix
+    from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile
+
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    depths = tables[0].rays["depth"]
+    shape = (9, 1, len(depths))
+    h = np.ones(shape)
+    h[3:6] *= -1
+    innovations = np.zeros(shape)
+    innovations[..., 1] = 40 * h[..., 1]
+    identities = tuple(
+        tuple(member[key] for key in table.keys)
+        for event, table in zip(events, tables)
+        for member in event.member
+    )
+    kernel = SensitivityKernelTile(
+        csr_matrix(h.reshape(-1, 1)),
+        innovations,
+        np.ones(shape),
+        identities,
+        [[0.064, 0.12]],
+        depths,
+    )
+    result = rf_fresnel_event.RFdecon_group_sparse_events(
+        events,
+        tables,
+        min_stations=1,
+        min_p_snr=1.0,
+        spatial_options={"sensitivity_kernel": kernel, "threshold": 1.0},
+    )
+    rows = result["diagnostics"]["stations"]
+    assert len(rows) == 9 and all(
+        row["evidence"] == "sensitivity_kernel" for row in rows
+    )
+    assert any(row.get("min_scale", 1.0) < 1.0 for row in rows)
+    kernel.identities = identities[::-1]
+    with pytest.raises(ValueError, match="identities"):
+        rf_fresnel_event.RFdecon_group_sparse_events(
+            events,
+            tables,
+            min_stations=1,
+            min_p_snr=1.0,
+            spatial_options={"sensitivity_kernel": kernel},
+        )

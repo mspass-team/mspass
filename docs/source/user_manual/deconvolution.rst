@@ -2543,6 +2543,62 @@ metrics, station permutations, and synthetic flat-interface controls.
 Restrict interpretation to the trial interval. The output omits arrivals
 outside it, including direct P when the search starts at mantle depths.
 
+Signed sensitivity kernels
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Supply a SensitivityKernelTile as the sensitivity_kernel spatial option to
+use signed wave-equation derivatives. Its original trace identities follow
+the order of the event ensemble members, using the metadata keys and order
+of each PsRayTable. Its depth and frequency axes match the solver. Jacobian
+rows use C order (trace, band, depth). Columns describe RF measurements
+per one prior standard deviation of a boundary or volume parameter.
+Use the same reference, windows and units for the innovations, noise and
+Jacobian.
+
+For a small tile, assemble the signed boundary Jacobian from wavefield
+perturbations and compute RF innovations as follows.
+
+.. code-block:: python
+
+   import numpy as np
+   from scipy.sparse import csr_matrix
+   from mspasspy.algorithms.rf_kernel_measurement import RFKernelMeasurement
+   from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile
+
+   measurement = RFKernelMeasurement(reference, dt, lags, bands)
+   innovation = measurement.measure(observed) - measurement.measure(reference)
+   boundary = csr_matrix(np.column_stack([
+       measurement.tangent(delta).ravel() for delta in boundary_wavefield_deltas
+   ]))
+   tile = SensitivityKernelTile(
+       boundary, innovation, noise_scale, identities, bands, depths,
+       volume=volume_jacobian,
+   )
+   result = RFdecon_group_sparse_events(
+       events, tables, min_p_snr=3.0, spatial_options={"sensitivity_kernel": tile}
+   )
+
+Each wavefield perturbation above is scaled by its parameter prior standard
+deviation. Build the optional volume Jacobian in the same measurement units.
+A misfit gradient includes a particular residual. Supply measurement
+derivatives before contraction with a residual. Estimate positive noise
+standard deviations in the measurement coordinates and use NaN innovations
+for unavailable rows.
+
+For each band, condition the target boundary prediction on innovations
+at other events' conversion points within the Fresnel radius. Donor
+covariance includes volume uncertainty and distance-tapered independent
+measurement noise. The target score divides the signed prediction by a
+standard deviation containing target noise, posterior boundary
+uncertainty and the full target volume prior variance. The latter
+is conservative when donors constrain the target's volume response.
+Agreement with the target innovation sign sets the evidence before the
+relative penalty is centered on supported native lags. The threshold is in standardized prediction
+units. Use separate tiles for independent direction folds. The
+linearization is conditional on the supplied reference and uncertainty
+model. The prior and reference should be fixed independently of the
+target observations.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
