@@ -292,7 +292,7 @@ class Undertaker:
                 # now post whatever that message is to all members.   
                 # kill any live members and post an additional mssage to them
                 elog.log_error("Undertaker.bury",message,ErrorSeverity.Invalid)
-                for i in len(mspass_object.member):
+                for i in range(len(mspass_object.member)):
                     mspass_object.member[i].elog += elog
                     if mspass_object.member[i].live:
                         mspass_object.member[i].kill()
