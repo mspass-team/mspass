@@ -129,6 +129,42 @@ def _assert_live_members(ensemble, live_ids, expected_samples):
         assert list(member.data) == expected_samples[member_id]
 
 
+def test_bury_dead_ensemble_buries_both_members_with_ensemble_error():
+    undertaker = _make_undertaker()
+    ensemble = TimeSeriesEnsemble()
+    ensemble["ensemble_marker"] = "preserve-me"
+    for member_id in range(2):
+        datum = TimeSeries(3)
+        datum["member_id"] = member_id
+        datum["is_abortion"] = False
+        datum.set_live()
+        ensemble.member.append(datum)
+    ensemble.set_live()
+    ensemble.elog.log_error(
+        "test_ensemble_qc", "ensemble rejected", ErrorSeverity.Invalid
+    )
+    ensemble.kill()
+    assert all(member.live for member in ensemble.member)
+
+    result = undertaker.bury(ensemble, mummify_atomic_data=False)
+
+    assert result.dead()
+    assert len(result.member) == 0
+    assert result["ensemble_marker"] == "preserve-me"
+    assert undertaker.db.elog_calls == [
+        (0, "cemetery", "undertaker-contract", 3),
+        (1, "cemetery", "undertaker-contract", 3),
+    ]
+    for index, member in enumerate(ensemble.member):
+        assert member.dead()
+        assert member["cemetery_id"] == "cemetery-{}".format(index + 1)
+        entries = member.elog.get_error_log()
+        assert entries[0].algorithm == "test_ensemble_qc"
+        assert entries[0].message == "ensemble rejected"
+        assert entries[0].badness == ErrorSeverity.Invalid
+        assert "was inside an ensemble that was killed" in entries[-1].message
+
+
 @pytest.mark.parametrize("dead_count", (0, 1, 2, 3))
 @pytest.mark.parametrize(("save_history", "mummify_atomic_data"), _OPTION_PAIRS)
 def test_bury_ensemble_calls_atomic_path_once_per_dead_member(
