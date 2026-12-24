@@ -1662,7 +1662,7 @@ class S3SeismicProvider(BasicProvider):
         # may need to be added to with experience
         chan_to_always_delete = ["LOG"]
         # make sure all the select options are turned off or only one
-        # of the options is enabled.  This function will throw an exception 
+        # of the options is enabled.  This function will throw an exception
         # if there are any problems - we let it abort the workflow if that happens
         # intentionally ignore boolean return
         _validate_selection_method(alg, chanlist, preferences, obspy_select_string)
@@ -2535,34 +2535,34 @@ def build_day_processing_blocks(
     time data and returns a grouped list of documents that can be used to
     efficiently extract waveform data segments containing those arrival
     times.
-    
+
     The data structure returned depends upon the setting of the `flatten`
-    argument. When True (default) the function returns a list of python 
-    dictionaries that define the data needed to efficiently extract 
-    all waveform segments for one day for one station.   That is, each 
-    document defines a list of time intervals derived from the input 
-    DataFrame arrival times as a set of time intervals relative to 
+    argument. When True (default) the function returns a list of python
+    dictionaries that define the data needed to efficiently extract
+    all waveform segments for one day for one station.   That is, each
+    document defines a list of time intervals derived from the input
+    DataFrame arrival times as a set of time intervals relative to
     those arrival times.  The required `start` and `end` arguments define
-    the time range relative to each arrival of the intervals that are to be 
-    cut from continuous data s3 objects.   The point of this function is 
-    that for a given list of arrivals it only loads s3 objects once 
-    for each station-day.   That is known to improve performance as 
-    time to move the large continous data objects into processor memory 
+    the time range relative to each arrival of the intervals that are to be
+    cut from continuous data s3 objects.   The point of this function is
+    that for a given list of arrivals it only loads s3 objects once
+    for each station-day.   That is known to improve performance as
+    time to move the large continous data objects into processor memory
     is always a limiting step no matter how remote or local the data storage
-    is.   
-    
-    When `flatten` is set False the data structure is different and 
-    more complex.  The return is then a list of it is a list of tuples.  
-    Each tuple contains all the dictionaries defining the data for one 
-    day for all stations the database believes have data based on the 
-    content of the collection defined by the collection object.  The 
-    concept that should be used to exploit output in that form is that 
-    each tuple should be handled as an ensemble.   That was found to be 
-    useful on GeoLab, for example, to allow dumping data by julian day 
-    into pickle files on GeoLab's scratch bucket.  That can be a useful 
-    way to transport data extracted on GeoLab to another site.  It has, 
+    is.
+
+    When `flatten` is set False the data structure is different and
+    more complex.  The return is then a list of it is a list of tuples.
+    Each tuple contains all the dictionaries defining the data for one
+    day for all stations the database believes have data based on the
+    content of the collection defined by the collection object.  The
+    concept that should be used to exploit output in that form is that
+    each tuple should be handled as an ensemble.   That was found to be
+    useful on GeoLab, for example, to allow dumping data by julian day
+    into pickle files on GeoLab's scratch bucket.  That can be a useful
+    way to transport data extracted on GeoLab to another site.  It has,
     however, been largely superceded by the new `mspasspy.io.archive` module
-    that produces a more stable format that can also be archived.  
+    that produces a more stable format that can also be archived.
     In short, setting flatten False is not normally recommended.
 
     This function uses the DataFrame api in combination with pymongo
@@ -2591,7 +2591,7 @@ def build_day_processing_blocks(
 
     A perspective on this function is it takes an input DataFrame with
     the required metadata listed above and convert to an input that
-    can be used to implement processing in station-day chunks.   The primary 
+    can be used to implement processing in station-day chunks.   The primary
     content of each document in the output structure is:
 
         's3objects' - list of s3 object name to be retrieved as an atomic operation
@@ -2655,29 +2655,29 @@ def build_day_processing_blocks(
     :type auxkeys:  list of str values defining df keys to copy (default ["source_id"])
     :param flatten:   boolean controling structure of what is returned.
     :param arrival_time_key:   DataFrame column name of data that is contains
-      times to use for building window definitions.  i.e. the values used 
-      to define the time windows with relative start time start end end time end. 
-      If the value given is does not exist as a column name for the 
+      times to use for building window definitions.  i.e. the values used
+      to define the time windows with relative start time start end end time end.
+      If the value given is does not exist as a column name for the
       input DataFrame the function will throw a KeyError exception.
-    :type arrival_time_key:  str  Default is generic value "time".   A 
+    :type arrival_time_key:  str  Default is generic value "time".   A
       typical override would be a tag denoting a specific phase like "Ptime"
-      or "Stime" but that is a user choice.  
-    :return:  when flatten is true (default) the tuple returned is a pair with 
-      0 containing a list of documents that can be used for a stateless extraction 
+      or "Stime" but that is a user choice.
+    :return:  when flatten is true (default) the tuple returned is a pair with
+      0 containing a list of documents that can be used for a stateless extraction
       with get_s3_segments.   1 is a list documents that failed for some reason.
-      When False 0 contains a list of lists.  The list returned in 0 in that 
-      situation is a list of pairs with 0 of that pair being a string defining 
-      the year-day of the group and 1 containing a list of documents for just 
-      the day defined by the tag.   The False option is most useful when you 
-      need to organize the output into common source files for efficiency. 
-      That approach, however, can be a memory pig so compute the expected 
-      memory footprint if you enable that option. 
+      When False 0 contains a list of lists.  The list returned in 0 in that
+      situation is a list of pairs with 0 of that pair being a string defining
+      the year-day of the group and 1 containing a list of documents for just
+      the day defined by the tag.   The False option is most useful when you
+      need to organize the output into common source files for efficiency.
+      That approach, however, can be a memory pig so compute the expected
+      memory footprint if you enable that option.
     """
     alg = "build_day_processing_blocks"
     db = fetch_dbhandle(dbname_or_handle)
     if arrival_time_key not in df:
-        message = f'{alg}: attribute defined for arrival_time_key={arrival_time_key} is not defined in input DataFrame\n'
-        message = 'Check input and change key value set by arrival_time_key argument'
+        message = f"{alg}: attribute defined for arrival_time_key={arrival_time_key} is not defined in input DataFrame\n"
+        message = "Check input and change key value set by arrival_time_key argument"
         raise KeyError(message)
     df = df.sort_values(arrival_time_key)
     # Add two columns to the DataFrame that are used below to generate
@@ -2748,11 +2748,11 @@ def build_day_processing_blocks(
                     continue
                 # An arrival appears once, even when it needs two day objects.
                 # A DataFrame join with the holdings would multiply arrivals.
-                # note output always tags the arrival time with the generic 
-                # key "time" to match s3 segment reader.  Should perhaps be 
+                # note output always tags the arrival time with the generic
+                # key "time" to match s3 segment reader.  Should perhaps be
                 # possible to change that
                 atime = row[arrival_time_key]
-                arrival = {"time" : atime}
+                arrival = {"time": atime}
                 arrival.update({key: row[key] for key in auxkeys if key in row})
                 arrivals.append(arrival)
                 starts.append(atime + start - pad)
@@ -2774,8 +2774,8 @@ def build_day_processing_blocks(
         if daylist:
             result.append([jday_tag, daylist])
     if flatten:
-        alldocs=list()
-        for jt,dl in result:
+        alldocs = list()
+        for jt, dl in result:
             for doc in dl:
                 alldocs.append(doc)
         return [alldocs, fail_list]
@@ -3208,9 +3208,9 @@ def get_s3_segments(
             s3key,
         )
         if elog.size() > 0:
-            # if elog has data it means the method above failed.  If so 
+            # if elog has data it means the method above failed.  If so
             # push the entires there to the empty, dead ensemble and
-            # return the dead ensemble with the error log 
+            # return the dead ensemble with the error log
             result.elog += elog
             continue
         daydata = provider.decode_waveform_data(
@@ -3221,11 +3221,11 @@ def get_s3_segments(
             obspy_select_string=obspy_select_string,
         )
         # if decode_waveform_data fails, it returns no useful data
-        # but messages in elog we need to preserve.  An oddity of 
-        # decide_waveform_data is it will return either a TimeSeriesEnsemble 
+        # but messages in elog we need to preserve.  An oddity of
+        # decide_waveform_data is it will return either a TimeSeriesEnsemble
         # for station payloads or a TimeSeries for channel payloads. Because both ensembles
         # and TimeSeries have an elog container and the live concept we don't
-        # need to handle the distinction for dead data.  
+        # need to handle the distinction for dead data.
         if daydata.elog.size() > 0:
             result.elog += daydata.elog
         if daydata.live:

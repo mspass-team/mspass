@@ -359,7 +359,13 @@ def test_processing_blocks_group_arrivals_without_duplicate_day_objects(
     monkeypatch.setattr(fdsn, "fetch_dbhandle", lambda value: value)
 
     groups, failed = fdsn.build_day_processing_blocks(
-        events, -2.0, 3.0, db, pad=0.0, auxkeys=["source_id"], flatten=False,
+        events,
+        -2.0,
+        3.0,
+        db,
+        pad=0.0,
+        auxkeys=["source_id"],
+        flatten=False,
     )
 
     assert len(groups) == 1
@@ -383,7 +389,13 @@ def test_processing_blocks_reject_excessive_day_span(monkeypatch):
     )
     with pytest.raises(ValueError, match="maxdays"):
         fdsn.build_day_processing_blocks(
-            events, -86400 * 2, 86400 * 2, "unused", pad=0, maxdays=2, flatten=False,
+            events,
+            -86400 * 2,
+            86400 * 2,
+            "unused",
+            pad=0,
+            maxdays=2,
+            flatten=False,
         )
 
 
