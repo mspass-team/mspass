@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>mspasspy.algorithms.MCXcorStacking &#8212; MsPASS 2.4.4.dev131+g0606036d0 documentation</title>
+    <title>mspasspy.algorithms.MCXcorStacking &#8212; MsPASS 2.4.4.dev132+g741670cdc documentation</title>
   
   
   
@@ -39,7 +39,7 @@
   <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
 <link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
 
-    <script src="../../../_static/documentation_options.js?v=b96cfa92"></script>
+    <script src="../../../_static/documentation_options.js?v=0336ee5b"></script>
     <script src="../../../_static/doctools.js?v=9a2dae69"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/clipboard.min.js?v=a7894cd8"></script>
@@ -56,7 +56,7 @@
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="2.4.4.dev131" />
+  <meta name="docsearch:version" content="2.4.4.dev132" />
   </head>
   
   
@@ -629,8 +629,8 @@
 <span class="sd">    two attributes extracted from all live members of the input ensemble.</span>
 <span class="sd">    The result is returned as a three-element list containing the low</span>
 <span class="sd">    frequency edge, high frequency edge, and number of live members used.</span>
-<span class="sd">    The expectation is that the data will be bandpass filtered between the</span>
-<span class="sd">    low and high edges before running the `align_and_stack` function.</span>
+<span class="sd">    Live members with incomplete band estimates are skipped. A zero lower</span>
+<span class="sd">    edge with a positive upper edge selects lowpass filtering.</span>
 
 <span class="sd">    :param ensemble:  ensemble of data to be scanned</span>
 <span class="sd">    :type ensemble:  `TimeSeriesEnsemble`</span>
@@ -648,10 +648,10 @@
         <span class="k">if</span> <span class="n">d</span><span class="o">.</span><span class="n">live</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">d</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">snr_doc_key</span><span class="p">):</span>
                 <span class="n">doc</span> <span class="o">=</span> <span class="n">d</span><span class="p">[</span><span class="n">snr_doc_key</span><span class="p">]</span>
-                <span class="n">f</span> <span class="o">=</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"low_f_band_edge"</span><span class="p">]</span>
-                <span class="n">f_l</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
-                <span class="n">f</span> <span class="o">=</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"high_f_band_edge"</span><span class="p">]</span>
-                <span class="n">f_h</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
+                <span class="c1"># Older QC results can have spectra but no usable bandwidth.</span>
+                <span class="k">if</span> <span class="s2">"low_f_band_edge"</span> <span class="ow">in</span> <span class="n">doc</span> <span class="ow">and</span> <span class="s2">"high_f_band_edge"</span> <span class="ow">in</span> <span class="n">doc</span><span class="p">:</span>
+                    <span class="n">f_l</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">doc</span><span class="p">[</span><span class="s2">"low_f_band_edge"</span><span class="p">])</span>
+                    <span class="n">f_h</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">doc</span><span class="p">[</span><span class="s2">"high_f_band_edge"</span><span class="p">])</span>
     <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">f_h</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
         <span class="n">f_low</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">median</span><span class="p">(</span><span class="n">f_l</span><span class="p">)</span>
         <span class="n">f_high</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">median</span><span class="p">(</span><span class="n">f_h</span><span class="p">)</span>
@@ -742,8 +742,9 @@
 <span class="sd">        each live member.  Those frequencies are computed using the function in this module</span>
 <span class="sd">        called `estimate_ensemble_bandwidth`.  The working ensemble</span>
 <span class="sd">        (which is what is returned on success) will be filtered in the band defined</span>
-<span class="sd">        by the output of `estimate_ensemble_bandwidth` using a Butterworth,</span>
-<span class="sd">        bandpass filter with the number of poles defined by the "npoles" argument.</span>
+<span class="sd">        by the output of `estimate_ensemble_bandwidth` using a Butterworth</span>
+<span class="sd">        bandpass filter, or a lowpass filter when the lower edge is zero.</span>
+<span class="sd">        The number of poles is set by "npoles".</span>
 <span class="sd">    2.  What I call the correlation window is estimated by a complex recipe</span>
 <span class="sd">        best understood from the user manual page and example jupyter notebooks</span>
 <span class="sd">        related to this module.   Briefly, the correlation window is defined by</span>
@@ -822,7 +823,9 @@
 <span class="sd">    :param low_f_corner: force the low frequency corner for the output data</span>
 <span class="sd">      bandwidth to this value.   When defined, the internal call to</span>
 <span class="sd">      `estimate_ensemble_bandwidth` is bypassed and the output data are filtered</span>
-<span class="sd">      between the value defined by low_f_corner and high_f_corner.</span>
+<span class="sd">      between the values defined by low_f_corner and high_f_corner. Set the</span>
+<span class="sd">      lower corner to zero for lowpass filtering; the default robust window</span>
+<span class="sd">      then ends one sample before the end of the correlation window.</span>
 <span class="sd">    :type low_f_corner:  float (default None which is interpreted to mean</span>
 <span class="sd">      scan ensemble to estimate the frequency range)</span>
 <span class="sd">    :param high_f_corner: force the high frequency corner for the output data</span>
@@ -831,7 +834,7 @@
 <span class="sd">      between the value defined by low_f_corner and high_f_corner.</span>
 <span class="sd">    :type high_f_corner:  float (default None which is interpreted to mean</span>
 <span class="sd">      scan ensemble to estimate the frequency range)</span>
-<span class="sd">    :param npoles:  number of poles to use for the Butterworth bandpass filter.</span>
+<span class="sd">    :param npoles:  number of poles to use for the Butterworth filter.</span>
 <span class="sd">    :type npoles:  integer (default 4)</span>
 <span class="sd">    :param filter_parameter_keys: three Metadata keys used to record the low</span>
 <span class="sd">      corner, high corner, and number of poles of the filter applied in place.</span>
@@ -920,18 +923,18 @@
     <span class="c1"># go out of scope</span>
     <span class="n">f_low</span> <span class="o">=</span> <span class="mf">0.0</span>
     <span class="n">f_high</span> <span class="o">=</span> <span class="mf">0.0</span>
-    <span class="k">if</span> <span class="n">low_f_corner</span> <span class="ow">or</span> <span class="n">high_f_corner</span><span class="p">:</span>
-        <span class="k">if</span> <span class="n">low_f_corner</span> <span class="ow">and</span> <span class="n">high_f_corner</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">low_f_corner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">high_f_corner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">low_f_corner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">high_f_corner</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">f_low</span> <span class="o">=</span> <span class="n">low_f_corner</span>
             <span class="n">f_high</span> <span class="o">=</span> <span class="n">high_f_corner</span>
-            <span class="k">if</span> <span class="n">f_high</span> <span class="o">&lt;=</span> <span class="n">f_low</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="mi">0</span> <span class="o">&lt;=</span> <span class="n">f_low</span> <span class="o">&lt;</span> <span class="n">f_high</span> <span class="ow">and</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">f_high</span><span class="p">)):</span>
                 <span class="n">message</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">alg</span>
                     <span class="o">+</span> <span class="s2">":  Inconsistent input.  low_f_corner=</span><span class="si">{}</span><span class="s2"> and high_f_corner=</span><span class="si">{}</span><span class="se">\n</span><span class="s2">"</span><span class="o">.</span><span class="n">format</span><span class="p">(</span>
                         <span class="n">low_f_corner</span><span class="p">,</span> <span class="n">high_f_corner</span>
                     <span class="p">)</span>
                 <span class="p">)</span>
-                <span class="n">message</span> <span class="o">+=</span> <span class="s2">"low_f_corner value is greater than high_f_corner value"</span>
+                <span class="n">message</span> <span class="o">+=</span> <span class="s2">"low_f_corner must be nonnegative and high_f_corner must be finite and greater than low_f_corner"</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">message</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">message</span> <span class="o">=</span> <span class="p">(</span>
@@ -948,20 +951,23 @@
             <span class="n">ensemble</span><span class="p">,</span>
             <span class="n">snr_doc_key</span><span class="o">=</span><span class="n">snr_doc_key</span><span class="p">,</span>
         <span class="p">)</span>
-        <span class="k">if</span> <span class="p">(</span><span class="n">f_low</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="p">(</span><span class="n">f_high</span> <span class="o">==</span> <span class="mi">0</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">nused</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="mi">0</span> <span class="o">&lt;=</span> <span class="n">f_low</span> <span class="o">&lt;</span> <span class="n">f_high</span> <span class="ow">and</span> <span class="n">np</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">f_high</span><span class="p">)):</span>
             <span class="n">message</span> <span class="o">=</span> <span class="s2">"estimate_ensemble_bandwidth failed</span><span class="se">\n</span><span class="s2">"</span>
             <span class="n">message</span> <span class="o">+=</span> <span class="s2">"Either all members are dead or data were not previously processed with broadband_snr_QC"</span>
             <span class="n">ensemble</span><span class="o">.</span><span class="n">elog</span><span class="o">.</span><span class="n">log_error</span><span class="p">(</span><span class="n">alg</span><span class="p">,</span> <span class="n">message</span><span class="p">,</span> <span class="n">ErrorSeverity</span><span class="o">.</span><span class="n">Invalid</span><span class="p">)</span>
             <span class="n">ensemble</span><span class="o">.</span><span class="n">kill</span><span class="p">()</span>
             <span class="k">return</span> <span class="p">[</span><span class="n">ensemble</span><span class="p">,</span> <span class="n">TimeSeries</span><span class="p">()]</span>
 
-    <span class="n">enswork</span> <span class="o">=</span> <span class="nb">filter</span><span class="p">(</span>
-        <span class="n">ensemble</span><span class="p">,</span>
-        <span class="nb">type</span><span class="o">=</span><span class="s2">"bandpass"</span><span class="p">,</span>
-        <span class="n">freqmin</span><span class="o">=</span><span class="n">f_low</span><span class="p">,</span>
-        <span class="n">freqmax</span><span class="o">=</span><span class="n">f_high</span><span class="p">,</span>
-        <span class="n">corners</span><span class="o">=</span><span class="n">npoles</span><span class="p">,</span>
-    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">f_low</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="n">enswork</span> <span class="o">=</span> <span class="nb">filter</span><span class="p">(</span><span class="n">ensemble</span><span class="p">,</span> <span class="nb">type</span><span class="o">=</span><span class="s2">"lowpass"</span><span class="p">,</span> <span class="n">freq</span><span class="o">=</span><span class="n">f_high</span><span class="p">,</span> <span class="n">corners</span><span class="o">=</span><span class="n">npoles</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">enswork</span> <span class="o">=</span> <span class="nb">filter</span><span class="p">(</span>
+            <span class="n">ensemble</span><span class="p">,</span>
+            <span class="nb">type</span><span class="o">=</span><span class="s2">"bandpass"</span><span class="p">,</span>
+            <span class="n">freqmin</span><span class="o">=</span><span class="n">f_low</span><span class="p">,</span>
+            <span class="n">freqmax</span><span class="o">=</span><span class="n">f_high</span><span class="p">,</span>
+            <span class="n">corners</span><span class="o">=</span><span class="n">npoles</span><span class="p">,</span>
+        <span class="p">)</span>
     <span class="c1"># using a list like this creates this odd construct but docstring (should at least) advise againtst</span>
     <span class="c1"># changing these</span>
     <span class="n">enswork</span><span class="p">[</span><span class="n">filter_parameter_keys</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span> <span class="o">=</span> <span class="n">f_low</span>
@@ -1062,17 +1068,15 @@
     <span class="p">)</span>
     <span class="n">beam0</span><span class="p">[</span><span class="s2">"correlation_window_start"</span><span class="p">]</span> <span class="o">=</span> <span class="n">correlation_window_start</span>
     <span class="n">beam0</span><span class="p">[</span><span class="s2">"correlation_window_end"</span><span class="p">]</span> <span class="o">=</span> <span class="n">correlation_window_endtime</span>
-    <span class="c1"># finally use the low frequency band limit to set a default range</span>
-    <span class="c1"># for the robust window</span>
-    <span class="n">rw</span> <span class="o">=</span> <span class="n">_compute_default_robust_window</span><span class="p">(</span><span class="n">f_low</span><span class="p">)</span>
-    <span class="c1"># fudge this one sample to avoid a roundoff error on starttime computations</span>
+    <span class="c1"># A lowpass has no longest period to use as a window length.</span>
+    <span class="c1"># Use the coda-limited correlation window in that case.</span>
     <span class="n">beam0</span><span class="p">[</span><span class="s2">"robust_window_start"</span><span class="p">]</span> <span class="o">=</span> <span class="n">correlation_window_start</span> <span class="o">+</span> <span class="n">beam0</span><span class="o">.</span><span class="n">dt</span>
-    <span class="c1"># make sure the end isn't larger than the correlation window end</span>
-    <span class="k">if</span> <span class="n">rw</span><span class="o">.</span><span class="n">end</span> <span class="o">&lt;</span> <span class="n">correlation_window_endtime</span><span class="p">:</span>
-        <span class="n">beam0</span><span class="p">[</span><span class="s2">"robust_window_end"</span><span class="p">]</span> <span class="o">=</span> <span class="n">rw</span><span class="o">.</span><span class="n">end</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="c1"># similar fudge by one sample for endtime</span>
-        <span class="n">beam0</span><span class="p">[</span><span class="s2">"robust_window_end"</span><span class="p">]</span> <span class="o">=</span> <span class="n">correlation_window_endtime</span> <span class="o">-</span> <span class="n">beam0</span><span class="o">.</span><span class="n">dt</span>
+    <span class="n">robust_end</span> <span class="o">=</span> <span class="n">correlation_window_endtime</span> <span class="o">-</span> <span class="n">beam0</span><span class="o">.</span><span class="n">dt</span>
+    <span class="k">if</span> <span class="n">f_low</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="n">rw</span> <span class="o">=</span> <span class="n">_compute_default_robust_window</span><span class="p">(</span><span class="n">f_low</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">rw</span><span class="o">.</span><span class="n">end</span> <span class="o">&lt;</span> <span class="n">correlation_window_endtime</span><span class="p">:</span>
+            <span class="n">robust_end</span> <span class="o">=</span> <span class="n">rw</span><span class="o">.</span><span class="n">end</span>
+    <span class="n">beam0</span><span class="p">[</span><span class="s2">"robust_window_end"</span><span class="p">]</span> <span class="o">=</span> <span class="n">robust_end</span>
     <span class="k">return</span> <span class="p">[</span><span class="n">enswork</span><span class="p">,</span> <span class="n">beam0</span><span class="p">]</span></div>
 
 

@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>mspasspy.algorithms &#8212; MsPASS 2.4.4.dev131+g0606036d0 documentation</title>
+    <title>mspasspy.algorithms &#8212; MsPASS 2.4.4.dev132+g741670cdc documentation</title>
   
   
   
@@ -40,7 +40,7 @@
   <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
 <link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
 
-    <script src="../_static/documentation_options.js?v=b96cfa92"></script>
+    <script src="../_static/documentation_options.js?v=0336ee5b"></script>
     <script src="../_static/doctools.js?v=9a2dae69"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
@@ -59,7 +59,7 @@
     <link rel="prev" title="Python API" href="index.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="2.4.4.dev131" />
+  <meta name="docsearch:version" content="2.4.4.dev132" />
   </head>
   
   
@@ -950,8 +950,9 @@ of the attributes “low_f_band_edge” and “high_f_band_edge” extracted fro
 each live member.  Those frequencies are computed using the function in this module
 called <cite>estimate_ensemble_bandwidth</cite>.  The working ensemble
 (which is what is returned on success) will be filtered in the band defined
-by the output of <cite>estimate_ensemble_bandwidth</cite> using a Butterworth,
-bandpass filter with the number of poles defined by the “npoles” argument.</p></li>
+by the output of <cite>estimate_ensemble_bandwidth</cite> using a Butterworth
+bandpass filter, or a lowpass filter when the lower edge is zero.
+The number of poles is set by “npoles”.</p></li>
 <li><p>What I call the correlation window is estimated by a complex recipe
 best understood from the user manual page and example jupyter notebooks
 related to this module.   Briefly, the correlation window is defined by
@@ -1028,13 +1029,15 @@ output of <cite>broadband_snr_QC</cite>.</p></li>
 scan ensemble to estimate the frequency range</em><em>)</em>) – force the low frequency corner for the output data
 bandwidth to this value.   When defined, the internal call to
 <cite>estimate_ensemble_bandwidth</cite> is bypassed and the output data are filtered
-between the value defined by low_f_corner and high_f_corner.</p></li>
+between the values defined by low_f_corner and high_f_corner. Set the
+lower corner to zero for lowpass filtering; the default robust window
+then ends one sample before the end of the correlation window.</p></li>
 <li><p><strong>high_f_corner</strong> (<em>float</em><em> (</em><em>default None which is interpreted to mean
 scan ensemble to estimate the frequency range</em><em>)</em>) – force the high frequency corner for the output data
 bandwidth to this value.   When defined, the internal call to
 <cite>estimate_ensemble_bandwidth</cite> is bypassed and the output data are filtered
 between the value defined by low_f_corner and high_f_corner.</p></li>
-<li><p><strong>npoles</strong> (<em>integer</em><em> (</em><em>default 4</em><em>)</em>) – number of poles to use for the Butterworth bandpass filter.</p></li>
+<li><p><strong>npoles</strong> (<em>integer</em><em> (</em><em>default 4</em><em>)</em>) – number of poles to use for the Butterworth filter.</p></li>
 <li><p><strong>filter_parameter_keys</strong> (list of three strings (default
 <code class="docutils literal notranslate"><span class="pre">[&quot;MCXcor_f_low&quot;,</span> <span class="pre">&quot;MCXcor_f_high&quot;,</span> <span class="pre">&quot;MCXcor_npoles&quot;]</span></code>)) – three Metadata keys used to record the low
 corner, high corner, and number of poles of the filter applied in place.</p></li>
@@ -1570,8 +1573,8 @@ function returns the median of the values of all values of those
 two attributes extracted from all live members of the input ensemble.
 The result is returned as a three-element list containing the low
 frequency edge, high frequency edge, and number of live members used.
-The expectation is that the data will be bandpass filtered between the
-low and high edges before running the <cite>align_and_stack</cite> function.</p>
+Live members with incomplete band estimates are skipped. A zero lower
+edge with a positive upper edge selects lowpass filtering.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -5738,9 +5741,10 @@ snr computations.</p></li>
 Seismogram object to use to compute the requested snr metrics.   This
 parameter is ignored if the input is a TimeSeries.</p></li>
 <li><p><strong>metadata_output_key</strong> – string defining the key where the results
-are to be posted to the returned data_object.   The results are always
-posted to a python dictionary and then posted to the returned
-data_object with this key.   Default is “Parrival”</p></li>
+are to be posted to the returned data_object. Default is “Parrival”.
+If no bandwidth was detected but diagnostic spectra were saved, they
+are stored under <cite>metadata_output_key + “_diagnostics”</cite> instead.
+A failed estimate with no spectra stores neither subdocument.</p></li>
 <li><p><strong>use_measured_arrival_time</strong> – boolean defining the method used to
 define the time reference for windowing used for snr calculations.
 When True the function will attempt to fetch a phase arrival time with
@@ -6033,12 +6037,12 @@ may fail in ways that require debugging.</p>
 <code class="xref py py-class docutils literal notranslate"><span class="pre">mapsspy.ccore.seismic.Seismogram</span></code>.) – Datum to display</p></li>
 <li><p><strong>component</strong> (<em>integer</em>) – component to display if input is a
 <cite>Seismogram</cite> object.  Ignore if input is a <cite>TimeSeries</cite>.</p></li>
-<li><p><strong>qc_subdoc_key</strong> (string or None.  Default “Parrival”
-is default of <cite>broadband_arrival_QC</cite>.) – key used to fetch the subdocument
+<li><p><strong>qc_subdoc_key</strong> (<em>string</em><em> or </em><em>None. Default &quot;Parrival&quot;.</em>) – key used to fetch the subdocument
 from d normally used to store the output from
-<cite>broadband_snr_QC</cite>.  If set to None will attempt
-to fetch required attributes from Metdata container
-of d.</p></li>
+<cite>broadband_snr_QC</cite>. If that subdocument is absent, use the
+corresponding “_diagnostics” key, if present. Rejected data can
+show their spectra without an estimated passband. If set to None,
+fetch required attributes directly from the Metadata container.</p></li>
 </ul>
 </dd>
 </dl>

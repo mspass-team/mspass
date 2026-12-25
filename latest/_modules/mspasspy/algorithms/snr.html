@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>mspasspy.algorithms.snr &#8212; MsPASS 2.4.4.dev131+g0606036d0 documentation</title>
+    <title>mspasspy.algorithms.snr &#8212; MsPASS 2.4.4.dev132+g741670cdc documentation</title>
   
   
   
@@ -39,7 +39,7 @@
   <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
 <link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
 
-    <script src="../../../_static/documentation_options.js?v=b96cfa92"></script>
+    <script src="../../../_static/documentation_options.js?v=0336ee5b"></script>
     <script src="../../../_static/doctools.js?v=9a2dae69"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/clipboard.min.js?v=a7894cd8"></script>
@@ -56,7 +56,7 @@
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="2.4.4.dev131" />
+  <meta name="docsearch:version" content="2.4.4.dev132" />
   </head>
   
   
@@ -1723,9 +1723,10 @@
 <span class="sd">      Seismogram object to use to compute the requested snr metrics.   This</span>
 <span class="sd">      parameter is ignored if the input is a TimeSeries.</span>
 <span class="sd">    :param metadata_output_key:  string defining the key where the results</span>
-<span class="sd">      are to be posted to the returned data_object.   The results are always</span>
-<span class="sd">      posted to a python dictionary and then posted to the returned</span>
-<span class="sd">      data_object with this key.   Default is "Parrival"</span>
+<span class="sd">      are to be posted to the returned data_object. Default is "Parrival".</span>
+<span class="sd">      If no bandwidth was detected but diagnostic spectra were saved, they</span>
+<span class="sd">      are stored under `metadata_output_key + "_diagnostics"` instead.</span>
+<span class="sd">      A failed estimate with no spectra stores neither subdocument.</span>
 <span class="sd">    :param use_measured_arrival_time:  boolean defining the method used to</span>
 <span class="sd">      define the time reference for windowing used for snr calculations.</span>
 <span class="sd">      When True the function will attempt to fetch a phase arrival time with</span>
@@ -1870,8 +1871,11 @@
     <span class="p">)</span>
     <span class="k">if</span> <span class="n">elog</span><span class="o">.</span><span class="n">size</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
         <span class="n">data_object</span><span class="o">.</span><span class="n">elog</span> <span class="o">+=</span> <span class="n">elog</span>
-    <span class="c1"># A low-bandwidth result can contain diagnostic spectra without valid</span>
-    <span class="c1"># SNR metrics, so bandwidth is the validity marker here.</span>
+    <span class="c1"># The ordinary key denotes usable QC metrics, not just diagnostic spectra.</span>
+    <span class="n">diagnostic_key</span> <span class="o">=</span> <span class="n">metadata_output_key</span> <span class="o">+</span> <span class="s2">"_diagnostics"</span>
+    <span class="k">if</span> <span class="n">data_object</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">diagnostic_key</span><span class="p">):</span>
+        <span class="n">data_object</span><span class="o">.</span><span class="n">erase</span><span class="p">(</span><span class="n">diagnostic_key</span><span class="p">)</span>
+    <span class="n">output_key</span> <span class="o">=</span> <span class="n">metadata_output_key</span>
     <span class="k">if</span> <span class="s2">"bandwidth"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">snrdata</span><span class="p">:</span>
         <span class="n">data_object</span><span class="o">.</span><span class="n">elog</span><span class="o">.</span><span class="n">log_error</span><span class="p">(</span>
             <span class="s2">"broadband_snr_QC"</span><span class="p">,</span>
@@ -1880,6 +1884,11 @@
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">kill_null_signals</span><span class="p">:</span>
             <span class="n">data_object</span><span class="o">.</span><span class="n">kill</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">data_object</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">metadata_output_key</span><span class="p">):</span>
+            <span class="n">data_object</span><span class="o">.</span><span class="n">erase</span><span class="p">(</span><span class="n">metadata_output_key</span><span class="p">)</span>
+        <span class="k">if</span> <span class="s2">"signal_spectrum"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">snrdata</span> <span class="ow">or</span> <span class="s2">"noise_spectrum"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">snrdata</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">data_object</span>
+        <span class="n">output_key</span> <span class="o">=</span> <span class="n">diagnostic_key</span>
     <span class="n">snrdata</span><span class="p">[</span><span class="s2">"phase"</span><span class="p">]</span> <span class="o">=</span> <span class="n">phase_name</span>
     <span class="n">snrdata</span><span class="p">[</span><span class="s2">"snr_arrival_time"</span><span class="p">]</span> <span class="o">=</span> <span class="n">arrival_time</span>
     <span class="n">snrdata</span><span class="p">[</span><span class="s2">"snr_signal_window_start"</span><span class="p">]</span> <span class="o">=</span> <span class="n">arrival_time</span> <span class="o">+</span> <span class="n">signal_window</span><span class="o">.</span><span class="n">start</span>
@@ -1899,7 +1908,7 @@
     <span class="c1"># is not always the same thing - for a TimeSeries input it is a copy of</span>
     <span class="c1"># the original but it may have been altered while for a Seismogram it is</span>
     <span class="c1"># an extracted component</span>
-    <span class="n">data_object</span><span class="p">[</span><span class="n">metadata_output_key</span><span class="p">]</span> <span class="o">=</span> <span class="n">snrdata</span>
+    <span class="n">data_object</span><span class="p">[</span><span class="n">output_key</span><span class="p">]</span> <span class="o">=</span> <span class="n">snrdata</span>
     <span class="k">return</span> <span class="n">data_object</span></div>
 
 
@@ -2167,11 +2176,11 @@
 <span class="sd">    :type component:  integer</span>
 <span class="sd">    :param qc_subdoc_key:  key used to fetch the subdocument</span>
 <span class="sd">       from d normally used to store the output from</span>
-<span class="sd">       `broadband_snr_QC`.  If set to None will attempt</span>
-<span class="sd">       to fetch required attributes from Metdata container</span>
-<span class="sd">       of d.</span>
-<span class="sd">    :type qc_subdoc_key:  string or None.  Default "Parrival"</span>
-<span class="sd">       is default of `broadband_arrival_QC`.</span>
+<span class="sd">       `broadband_snr_QC`. If that subdocument is absent, use the</span>
+<span class="sd">       corresponding "_diagnostics" key, if present. Rejected data can</span>
+<span class="sd">       show their spectra without an estimated passband. If set to None,</span>
+<span class="sd">       fetch required attributes directly from the Metadata container.</span>
+<span class="sd">    :type qc_subdoc_key:  string or None. Default "Parrival".</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">pts2box</span><span class="p">(</span><span class="n">xmin</span><span class="p">,</span> <span class="n">xmax</span><span class="p">,</span> <span class="n">ymin</span><span class="p">,</span> <span class="n">ymax</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">:</span>
@@ -2186,15 +2195,19 @@
         <span class="n">y</span> <span class="o">=</span> <span class="p">[</span><span class="n">ymin</span><span class="p">,</span> <span class="n">ymin</span><span class="p">,</span> <span class="n">ymax</span><span class="p">,</span> <span class="n">ymax</span><span class="p">,</span> <span class="n">ymin</span><span class="p">]</span>
         <span class="k">return</span> <span class="nb">tuple</span><span class="p">([</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">])</span>
 
-    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">Seismogram</span><span class="p">):</span>
-        <span class="n">d</span> <span class="o">=</span> <span class="n">_ExtractComponent</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">component</span><span class="p">)</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">TimeSeries</span><span class="p">):</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="p">(</span><span class="n">TimeSeries</span><span class="p">,</span> <span class="n">Seismogram</span><span class="p">)):</span>
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
             <span class="s2">"visualize_qcdata: arg0 must be a TimeSeries or Seismogram; "</span>
             <span class="s2">"actual type=</span><span class="si">{}</span><span class="s2">"</span><span class="o">.</span><span class="n">format</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">d</span><span class="p">))</span>
         <span class="p">)</span>
     <span class="k">if</span> <span class="n">qc_subdoc_key</span><span class="p">:</span>
-        <span class="n">doc</span> <span class="o">=</span> <span class="n">d</span><span class="p">[</span><span class="n">qc_subdoc_key</span><span class="p">]</span> <span class="k">if</span> <span class="n">d</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">qc_subdoc_key</span><span class="p">)</span> <span class="k">else</span> <span class="p">{}</span>
+        <span class="n">diagnostic_key</span> <span class="o">=</span> <span class="n">qc_subdoc_key</span> <span class="o">+</span> <span class="s2">"_diagnostics"</span>
+        <span class="k">if</span> <span class="n">d</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">qc_subdoc_key</span><span class="p">):</span>
+            <span class="n">doc</span> <span class="o">=</span> <span class="n">d</span><span class="p">[</span><span class="n">qc_subdoc_key</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="n">d</span><span class="o">.</span><span class="n">is_defined</span><span class="p">(</span><span class="n">diagnostic_key</span><span class="p">):</span>
+            <span class="n">doc</span> <span class="o">=</span> <span class="n">d</span><span class="p">[</span><span class="n">diagnostic_key</span><span class="p">]</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">doc</span> <span class="o">=</span> <span class="p">{}</span>
     <span class="k">else</span><span class="p">:</span>
         <span class="n">doc</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">d</span><span class="p">)</span>
     <span class="k">if</span> <span class="s2">"signal_spectrum"</span> <span class="ow">in</span> <span class="n">doc</span> <span class="ow">and</span> <span class="s2">"noise_spectrum"</span> <span class="ow">in</span> <span class="n">doc</span><span class="p">:</span>
@@ -2205,23 +2218,28 @@
         <span class="n">pdata</span> <span class="o">=</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"noise_spectrum"</span><span class="p">]</span>
         <span class="n">N</span> <span class="o">=</span> <span class="n">pickle</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">pdata</span><span class="p">)</span>
         <span class="k">del</span> <span class="n">pdata</span>
-        <span class="c1"># If we get here we can assume these Metadata values have been</span>
-        <span class="n">swin</span> <span class="o">=</span> <span class="n">TimeWindow</span><span class="p">(</span>
-            <span class="n">doc</span><span class="p">[</span><span class="s2">"signal_window_start_time"</span><span class="p">],</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"signal_window_end_time"</span><span class="p">]</span>
-        <span class="p">)</span>
-        <span class="n">nwin</span> <span class="o">=</span> <span class="n">TimeWindow</span><span class="p">(</span><span class="n">doc</span><span class="p">[</span><span class="s2">"noise_window_start_time"</span><span class="p">],</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"noise_window_end_time"</span><span class="p">])</span>
-        <span class="n">f_low</span> <span class="o">=</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"low_f_band_edge"</span><span class="p">]</span>
-        <span class="n">f_high</span> <span class="o">=</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"high_f_band_edge"</span><span class="p">]</span>
-        <span class="n">ymax</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">S</span><span class="o">.</span><span class="n">spectrum</span><span class="p">)</span>
-        <span class="n">ymin</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">N</span><span class="o">.</span><span class="n">spectrum</span><span class="p">)</span>
-        <span class="c1"># this draws a box around band estimate</span>
-        <span class="n">x</span><span class="p">,</span> <span class="n">y</span> <span class="o">=</span> <span class="n">pts2box</span><span class="p">(</span><span class="n">f_low</span><span class="p">,</span> <span class="n">f_high</span><span class="p">,</span> <span class="n">ymin</span><span class="p">,</span> <span class="n">ymax</span><span class="p">)</span>
+        <span class="n">has_band</span> <span class="o">=</span> <span class="s2">"low_f_band_edge"</span> <span class="ow">in</span> <span class="n">doc</span> <span class="ow">and</span> <span class="s2">"high_f_band_edge"</span> <span class="ow">in</span> <span class="n">doc</span>
         <span class="n">fig</span><span class="p">,</span> <span class="n">ax</span> <span class="o">=</span> <span class="n">plt</span><span class="o">.</span><span class="n">subplots</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
         <span class="n">fig</span><span class="o">.</span><span class="n">suptitle</span><span class="p">(</span><span class="s2">"Spectrum estimates"</span><span class="p">)</span>
         <span class="n">ax</span><span class="o">.</span><span class="n">loglog</span><span class="p">(</span><span class="n">S</span><span class="o">.</span><span class="n">frequencies</span><span class="p">(),</span> <span class="n">S</span><span class="o">.</span><span class="n">spectrum</span><span class="p">,</span> <span class="s2">"-"</span><span class="p">,</span> <span class="n">N</span><span class="o">.</span><span class="n">frequencies</span><span class="p">(),</span> <span class="n">N</span><span class="o">.</span><span class="n">spectrum</span><span class="p">,</span> <span class="s2">":"</span><span class="p">)</span>
-        <span class="n">ax</span><span class="o">.</span><span class="n">loglog</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="s2">"-"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">has_band</span><span class="p">:</span>
+            <span class="n">x</span><span class="p">,</span> <span class="n">y</span> <span class="o">=</span> <span class="n">pts2box</span><span class="p">(</span>
+                <span class="n">doc</span><span class="p">[</span><span class="s2">"low_f_band_edge"</span><span class="p">],</span>
+                <span class="n">doc</span><span class="p">[</span><span class="s2">"high_f_band_edge"</span><span class="p">],</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">N</span><span class="o">.</span><span class="n">spectrum</span><span class="p">),</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">S</span><span class="o">.</span><span class="n">spectrum</span><span class="p">),</span>
+            <span class="p">)</span>
+            <span class="n">ax</span><span class="o">.</span><span class="n">loglog</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="s2">"-"</span><span class="p">)</span>
         <span class="n">plt</span><span class="o">.</span><span class="n">show</span><span class="p">()</span>
-        <span class="k">if</span> <span class="s2">"filter_type"</span> <span class="ow">in</span> <span class="n">doc</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">has_band</span> <span class="ow">and</span> <span class="s2">"filter_type"</span> <span class="ow">in</span> <span class="n">doc</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">Seismogram</span><span class="p">):</span>
+                <span class="n">d</span> <span class="o">=</span> <span class="n">_ExtractComponent</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">component</span><span class="p">)</span>
+            <span class="n">swin</span> <span class="o">=</span> <span class="n">TimeWindow</span><span class="p">(</span>
+                <span class="n">doc</span><span class="p">[</span><span class="s2">"signal_window_start_time"</span><span class="p">],</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"signal_window_end_time"</span><span class="p">]</span>
+            <span class="p">)</span>
+            <span class="n">nwin</span> <span class="o">=</span> <span class="n">TimeWindow</span><span class="p">(</span>
+                <span class="n">doc</span><span class="p">[</span><span class="s2">"noise_window_start_time"</span><span class="p">],</span> <span class="n">doc</span><span class="p">[</span><span class="s2">"noise_window_end_time"</span><span class="p">]</span>
+            <span class="p">)</span>
             <span class="n">filtered_data</span> <span class="o">=</span> <span class="n">filter_by_snr_bandwidth</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">subdoc_key</span><span class="o">=</span><span class="n">qc_subdoc_key</span><span class="p">)</span>
             <span class="n">fig2</span><span class="p">,</span> <span class="n">ax2</span> <span class="o">=</span> <span class="n">plt</span><span class="o">.</span><span class="n">subplots</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>
             <span class="n">fig2</span><span class="o">.</span><span class="n">suptitle</span><span class="p">(</span><span class="s2">"Time Series Data"</span><span class="p">)</span>
@@ -2238,7 +2256,7 @@
             <span class="n">ax2</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">plot</span><span class="p">(</span><span class="n">xs</span><span class="p">,</span> <span class="n">ys</span><span class="p">)</span>
             <span class="n">ax2</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span><span class="s2">"Filtered to bandwidth estimate"</span><span class="p">)</span>
             <span class="n">plt</span><span class="o">.</span><span class="n">show</span><span class="p">()</span>
-        <span class="k">else</span><span class="p">:</span>
+        <span class="k">elif</span> <span class="n">has_band</span><span class="p">:</span>
             <span class="nb">print</span><span class="p">(</span>
                 <span class="s2">"This datum was not run with optional metrics to define filtered data"</span>
             <span class="p">)</span>
