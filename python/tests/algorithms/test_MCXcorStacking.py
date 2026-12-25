@@ -36,6 +36,7 @@ from mspasspy.algorithms.MCXcorStacking import (
     _coda_duration,
     dbxcor_weights,
     extract_initial_beam_estimate,
+    estimate_ensemble_bandwidth,
     MCXcorPrepP,
     number_live,
     robust_stack,
@@ -693,6 +694,53 @@ def test_set_phases():
     d = _set_phases(d, model, station_collection="site")
     assert d.dead()
     assert d.elog.size() == 1
+
+
+@pytest.mark.parametrize("f_low, manual", [(0.0, False), (0.0, True), (0.1, False)])
+def test_MCXcorPrepP_filter_and_robust_window_from_band_edges(f_low, manual):
+    ensemble = load_TAtestdata()
+    f_high = 1.0
+    for datum in ensemble.member:
+        qc = datum["Parrival"]
+        qc["low_f_band_edge"] = f_low
+        qc["high_f_band_edge"] = f_high
+        datum["Parrival"] = qc
+
+    kwargs = {"low_f_corner": f_low, "high_f_corner": f_high} if manual else {}
+    expected_type = "lowpass" if f_low == 0 else "bandpass"
+    wn = f_high if f_low == 0 else (f_low, f_high)
+    original = np.asarray(ensemble.member[0].data).copy()
+    sos = signal.butter(
+        4, wn, btype=expected_type, fs=1.0 / ensemble.member[0].dt, output="sos"
+    )
+    expected = signal.sosfilt(sos, original)
+    with np.errstate(divide="raise", invalid="raise"):
+        ensemble, beam = MCXcorPrepP(
+            ensemble, TimeWindow(-90.0, -2.0), station_collection="site", **kwargs
+        )
+    assert ensemble.live
+    assert beam.live
+    assert ensemble["MCXcor_f_low"] == f_low
+    assert ensemble["MCXcor_f_high"] == f_high
+    np.testing.assert_allclose(ensemble.member[0].data, expected, atol=1e-13)
+    assert beam["robust_window_start"] < beam["robust_window_end"]
+    assert np.isfinite(beam["robust_window_end"])
+    if f_low == 0:
+        assert beam["robust_window_end"] == pytest.approx(
+            beam["correlation_window_end"] - beam.dt
+        )
+
+
+def test_estimate_ensemble_bandwidth_skips_legacy_diagnostic_records():
+    ensemble = load_TAtestdata()
+    for datum in ensemble.member:
+        datum["Parrival"] = {"phase": "P"}
+    assert estimate_ensemble_bandwidth(ensemble) == [0.0, 0.0, 0]
+    ensemble.member[0]["Parrival"] = {
+        "low_f_band_edge": 0.0,
+        "high_f_band_edge": 1.0,
+    }
+    assert estimate_ensemble_bandwidth(ensemble) == [0.0, 1.0, 1]
 
 
 def test_MCXcorPrepP():

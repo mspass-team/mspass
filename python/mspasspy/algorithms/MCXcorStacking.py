@@ -148,8 +148,8 @@ def estimate_ensemble_bandwidth(
     two attributes extracted from all live members of the input ensemble.
     The result is returned as a three-element list containing the low
     frequency edge, high frequency edge, and number of live members used.
-    The expectation is that the data will be bandpass filtered between the
-    low and high edges before running the `align_and_stack` function.
+    Live members with incomplete band estimates are skipped. A zero lower
+    edge with a positive upper edge selects lowpass filtering.
 
     :param ensemble:  ensemble of data to be scanned
     :type ensemble:  `TimeSeriesEnsemble`
@@ -167,10 +167,10 @@ def estimate_ensemble_bandwidth(
         if d.live:
             if d.is_defined(snr_doc_key):
                 doc = d[snr_doc_key]
-                f = doc["low_f_band_edge"]
-                f_l.append(f)
-                f = doc["high_f_band_edge"]
-                f_h.append(f)
+                # Older QC results can have spectra but no usable bandwidth.
+                if "low_f_band_edge" in doc and "high_f_band_edge" in doc:
+                    f_l.append(doc["low_f_band_edge"])
+                    f_h.append(doc["high_f_band_edge"])
     if len(f_h) > 0:
         f_low = np.median(f_l)
         f_high = np.median(f_h)
@@ -258,8 +258,9 @@ def MCXcorPrepP(
         each live member.  Those frequencies are computed using the function in this module
         called `estimate_ensemble_bandwidth`.  The working ensemble
         (which is what is returned on success) will be filtered in the band defined
-        by the output of `estimate_ensemble_bandwidth` using a Butterworth,
-        bandpass filter with the number of poles defined by the "npoles" argument.
+        by the output of `estimate_ensemble_bandwidth` using a Butterworth
+        bandpass filter, or a lowpass filter when the lower edge is zero.
+        The number of poles is set by "npoles".
     2.  What I call the correlation window is estimated by a complex recipe
         best understood from the user manual page and example jupyter notebooks
         related to this module.   Briefly, the correlation window is defined by
@@ -338,7 +339,9 @@ def MCXcorPrepP(
     :param low_f_corner: force the low frequency corner for the output data
       bandwidth to this value.   When defined, the internal call to
       `estimate_ensemble_bandwidth` is bypassed and the output data are filtered
-      between the value defined by low_f_corner and high_f_corner.
+      between the values defined by low_f_corner and high_f_corner. Set the
+      lower corner to zero for lowpass filtering; the default robust window
+      then ends one sample before the end of the correlation window.
     :type low_f_corner:  float (default None which is interpreted to mean
       scan ensemble to estimate the frequency range)
     :param high_f_corner: force the high frequency corner for the output data
@@ -347,7 +350,7 @@ def MCXcorPrepP(
       between the value defined by low_f_corner and high_f_corner.
     :type high_f_corner:  float (default None which is interpreted to mean
       scan ensemble to estimate the frequency range)
-    :param npoles:  number of poles to use for the Butterworth bandpass filter.
+    :param npoles:  number of poles to use for the Butterworth filter.
     :type npoles:  integer (default 4)
     :param filter_parameter_keys: three Metadata keys used to record the low
       corner, high corner, and number of poles of the filter applied in place.
@@ -436,18 +439,18 @@ def MCXcorPrepP(
     # go out of scope
     f_low = 0.0
     f_high = 0.0
-    if low_f_corner or high_f_corner:
-        if low_f_corner and high_f_corner:
+    if low_f_corner is not None or high_f_corner is not None:
+        if low_f_corner is not None and high_f_corner is not None:
             f_low = low_f_corner
             f_high = high_f_corner
-            if f_high <= f_low:
+            if not (0 <= f_low < f_high and np.isfinite(f_high)):
                 message = (
                     alg
                     + ":  Inconsistent input.  low_f_corner={} and high_f_corner={}\n".format(
                         low_f_corner, high_f_corner
                     )
                 )
-                message += "low_f_corner value is greater than high_f_corner value"
+                message += "low_f_corner must be nonnegative and high_f_corner must be finite and greater than low_f_corner"
                 raise ValueError(message)
         else:
             message = (
@@ -464,20 +467,23 @@ def MCXcorPrepP(
             ensemble,
             snr_doc_key=snr_doc_key,
         )
-        if (f_low == 0) and (f_high == 0):
+        if nused == 0 or not (0 <= f_low < f_high and np.isfinite(f_high)):
             message = "estimate_ensemble_bandwidth failed\n"
             message += "Either all members are dead or data were not previously processed with broadband_snr_QC"
             ensemble.elog.log_error(alg, message, ErrorSeverity.Invalid)
             ensemble.kill()
             return [ensemble, TimeSeries()]
 
-    enswork = filter(
-        ensemble,
-        type="bandpass",
-        freqmin=f_low,
-        freqmax=f_high,
-        corners=npoles,
-    )
+    if f_low == 0:
+        enswork = filter(ensemble, type="lowpass", freq=f_high, corners=npoles)
+    else:
+        enswork = filter(
+            ensemble,
+            type="bandpass",
+            freqmin=f_low,
+            freqmax=f_high,
+            corners=npoles,
+        )
     # using a list like this creates this odd construct but docstring (should at least) advise againtst
     # changing these
     enswork[filter_parameter_keys[0]] = f_low
@@ -578,17 +584,15 @@ def MCXcorPrepP(
     )
     beam0["correlation_window_start"] = correlation_window_start
     beam0["correlation_window_end"] = correlation_window_endtime
-    # finally use the low frequency band limit to set a default range
-    # for the robust window
-    rw = _compute_default_robust_window(f_low)
-    # fudge this one sample to avoid a roundoff error on starttime computations
+    # A lowpass has no longest period to use as a window length.
+    # Use the coda-limited correlation window in that case.
     beam0["robust_window_start"] = correlation_window_start + beam0.dt
-    # make sure the end isn't larger than the correlation window end
-    if rw.end < correlation_window_endtime:
-        beam0["robust_window_end"] = rw.end
-    else:
-        # similar fudge by one sample for endtime
-        beam0["robust_window_end"] = correlation_window_endtime - beam0.dt
+    robust_end = correlation_window_endtime - beam0.dt
+    if f_low > 0:
+        rw = _compute_default_robust_window(f_low)
+        if rw.end < correlation_window_endtime:
+            robust_end = rw.end
+    beam0["robust_window_end"] = robust_end
     return [enswork, beam0]
 
 
