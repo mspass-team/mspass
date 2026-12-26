@@ -386,10 +386,13 @@ def _native_penalties(
         spectra.append(score)
     evidence = np.asarray(spectra)
     lags, lat, lon = np.asarray([row[3] for row in rows]).transpose(1, 0, 2)
-    freq = np.sqrt(edges.prod(axis=1))
-    radius = fresnel_radius(depth[None, None, :], freq[None, :, None], shear_speed_km_s)
-    radius = np.broadcast_to(radius, evidence.shape)
-    events = np.asarray([row[0] for row in rows])
+    if model_prediction is None:
+        freq = np.sqrt(edges.prod(axis=1))
+        radius = fresnel_radius(
+            depth[None, None, :], freq[None, :, None], shear_speed_km_s
+        )
+        radius = np.broadcast_to(radius, evidence.shape)
+        events = np.asarray([row[0] for row in rows])
     if model_prediction is not None:
         chosen = np.array([row[2] for row in rows])
         local, predicted, count = (x[chosen] for x in model_prediction)
@@ -400,6 +403,7 @@ def _native_penalties(
             & np.isfinite(predicted)
         )
         agreement = _signed_agreement(local, predicted, threshold)
+        agreement *= np.abs(local) / np.hypot(1.0, local)
     elif sensitivity_kernel is None:
         other, counts = _other_event_scores(
             evidence, lat, lon, depth, events, radius, np.ones(len(rows))
@@ -455,7 +459,11 @@ def RFdecon_group_sparse_events(
     quality control. Effective passband reports, when present, also limit
     the evidence to supported bands. To use wave-equation derivatives, pass
     a SensitivityKernelTile as sensitivity_kernel. This uses signed
-    innovations relative to a supplied reference RF measurement.
+    innovations relative to a supplied reference RF measurement. For
+    independently modeled RFs, pass a HeldOutRFModel as model_prediction
+    instead. Its training events must be disjoint from all live targets
+    and its per-sample event count must reach min_events. Agreement is
+    tapered continuously at small local innovations in noise units.
 
     Outputs include local_ensembles and ensembles on identical input indices
     (event position, original member index). Unavailable rays and unsupported

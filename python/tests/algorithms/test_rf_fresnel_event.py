@@ -283,6 +283,13 @@ def test_native_sparse_weights_for_one_held_out_model_gather():
     rows = result["diagnostics"]["stations"]
     assert rows and all(r["evidence"] == "model_prediction" for r in rows)
     assert any(r.get("min_scale", 1.0) < 1.0 < r.get("max_scale", 1.0) for r in rows)
+    tiny = run(replace(tile, innovations=innovations * 1e-8))
+    adjustments = [
+        abs(r.get(name, 1.0) - 1.0)
+        for r in tiny["diagnostics"]["stations"]
+        for name in ("min_scale", "max_scale")
+    ]
+    assert 0.0 < max(adjustments) < 1e-8
     neutral = run(replace(tile, event_count=1))
     for local, RF in zip(
         result["local_ensembles"][0].member, neutral["ensembles"][0].member, strict=True

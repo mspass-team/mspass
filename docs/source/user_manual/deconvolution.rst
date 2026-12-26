@@ -2634,6 +2634,38 @@ count reaches ``min_events``. The model supplies penalty evidence only.
 The inversion still uses the observed station waveform and its own L
 component. Supply either model predictions or sensitivity kernels.
 
+For a single target event the measurement arrays have shape
+``(station, band, depth)``. Both innovations use the same
+``RFKernelMeasurement`` object as the reference. The model contributes
+less evidence as the local innovation approaches zero in noise units.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_sensitivity import HeldOutRFModel
+
+   reference_rf = measurement.measure(reference)
+   tile = HeldOutRFModel(
+       innovations=measurement.measure(observed) - reference_rf,
+       prediction=measurement.measure(modeled) - reference_rf,
+       noise_scale=combined_standard_deviation,
+       identities=tuple(
+           tuple(member[key] for key in table.keys) if member.live else None
+           for member in event.member
+       ),
+       bands=bands,
+       depths=table.rays["depth"],
+       lags=table.rays["lag"] + table.rays["dt"],
+       training_events=training_source_ids,
+       event_count=independent_counts,
+   )
+   result = RFdecon_group_sparse_events(
+       [event], [table], spatial_options={"model_prediction": tile}
+   )
+
+The example assumes the waveforms and the ray table follow the original
+event member order and that the model was trained on the declared
+source IDs before predicting the target.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
