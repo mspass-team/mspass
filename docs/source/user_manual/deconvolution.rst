@@ -2499,7 +2499,9 @@ The relative penalty is centered on supported lag samples so their mean
 remains one. Gaps and lags without ray or donor support retain unity.
 The bandpass copies enter only this penalty calculation. The native
 objective uses the original waveforms and the same convolution
-dictionary, lambda selection and output shaping as the local control.
+dictionary, lambda selection and output shaping as the local control. Trial
+depths limit where spatial evidence can adjust the penalty. The native
+solve still includes its original near-zero lags for the direct P.
 
 .. code-block:: python
 
@@ -2540,8 +2542,9 @@ from the other partition, including single-station NS-GID and group
 sparse estimates. A common propagation correction can raise map
 correlation even when the depth disagreement is unchanged. Check both
 metrics, station permutations, and synthetic flat-interface controls.
-Restrict interpretation to the trial interval. The output omits arrivals
-outside it, including direct P when the search starts at mantle depths.
+Only the grid-based ``RFdecon_fresnel_events`` omits arrivals outside
+the trial interval. For example, it omits direct P when the trial grid
+starts at mantle depths.
 
 Signed sensitivity kernels
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2597,7 +2600,9 @@ relative penalty is centered on supported native lags. The threshold is in stand
 units. Use separate tiles for independent direction folds. The
 linearization is conditional on the supplied reference and uncertainty
 model. The prior and reference should be fixed independently of the
-target observations.
+target observations. A displacement sensitivity can peak on either side of the
+absolute phase arrival. To guide spike placement for a displaced phase,
+use the held-out model with a signed reference RF described below.
 
 For DGRtm regional velocity gathers, use
 ``mspasspy.algorithms.rf_dgrtm.DGRtmRFMeasurement``. Supply calibrated
@@ -2658,10 +2663,29 @@ less evidence as the local innovation approaches zero in noise units.
        lags=table.rays["lag"] + table.rays["dt"],
        training_events=training_source_ids,
        event_count=independent_counts,
+       reference_rf=reference_rf,
+       phase_depths=reference_horizons_km,
    )
    result = RFdecon_group_sparse_events(
        [event], [table], spatial_options={"model_prediction": tile}
    )
+
+For displaced phases, choose ``reference_horizons_km`` from the background
+model before fitting. Use distinct positive depths on the trial grid.
+Supply signed reference RFs in the same units as the innovations.
+Within each connected phase window, both the mean whitened
+forecast power and the reduction in whitened residual power must exceed
+one noise variance. The smaller excess controls the discount through
+``excess / (excess + threshold**2)``. These are window means and use no
+assumption of independent lags.
+
+A projection of the absolute forecast onto the signed reference sets
+the arrival location. The adapter lowers the penalty where the observed
+phase has consistent polarity. Overlapping phase windows use the largest
+supported discount. Missing samples and unsupported horizons retain
+unit weight. The window spans half the longest passband period around the
+reference lag on each side. Omit both arguments only for direct scattering
+with zero reference signal.
 
 The example assumes the waveforms and the ray table follow the original
 event member order and that the model was trained on the declared

@@ -109,7 +109,11 @@ class HeldOutRFModel:
     identities as used by event_key and the number supporting each
     prediction in event_count. The count can be a scalar or broadcast
     over the measurement grid. Counts and model provenance are supplied
-    by the caller.
+    by the caller. For displaced phases, supply paired reference_rf and
+    phase_depths. The reference RF is the signed, independent flat
+    measurement in original units. Each phase depth is a distinct positive
+    reference horizon on the trial grid in km. Without these fields, the
+    prediction describes direct scattering with zero reference signal.
     """
 
     innovations: np.ndarray
@@ -121,6 +125,9 @@ class HeldOutRFModel:
     lags: np.ndarray
     training_events: tuple
     event_count: np.ndarray | int
+
+    reference_rf: np.ndarray | None = None
+    phase_depths: tuple | list | set | np.ndarray | None = None
 
     def prepare(self, identities, bands, depths, lags, target_events):
         """Validate the prediction grid, training exclusions and noise units."""
@@ -190,7 +197,112 @@ class HeldOutRFModel:
             local, modeled = data / noise, prediction / noise
         if np.isinf(local).any() or np.isinf(modeled).any():
             raise ValueError("nonfinite standardized model prediction")
-        return local, modeled, count
+        if (self.reference_rf is None) != (self.phase_depths is None):
+            raise ValueError("reference_rf and phase_depths must be supplied together")
+        phase = None
+        if self.reference_rf is not None:
+            if not np.isrealobj(self.reference_rf):
+                raise ValueError("reference_rf must be real")
+            reference = np.asarray(self.reference_rf, dtype=float)
+            if reference.shape != shape or np.isinf(reference).any():
+                raise ValueError("reference_rf must match the measurement grid")
+            centers = (
+                sorted(self.phase_depths)
+                if isinstance(self.phase_depths, set)
+                else self.phase_depths
+            )
+            if not np.isrealobj(centers):
+                raise ValueError("phase_depths must be real horizons")
+            centers = np.asarray(centers, dtype=float)
+            if (
+                centers.ndim != 1
+                or centers.size == 0
+                or not np.isfinite(centers).all()
+                or np.any(centers <= 0.0)
+                or np.unique(centers).size != centers.size
+                or not np.isin(centers, depths).all()
+            ):
+                raise ValueError(
+                    "phase_depths must give distinct positive horizons on the depth grid"
+                )
+            phase = reference, noise, np.flatnonzero(np.isin(depths, centers))
+        return local, modeled, count, phase
+
+
+def _phase_power_gate(local, prediction, threshold):
+    """Weight a forecast by its excess power and actual residual reduction."""
+    scale = max(1.0, np.max(np.abs(local)), np.max(np.abs(prediction)), threshold)
+    x, y = local / scale, prediction / scale
+    power = np.mean(y**2)
+    improvement = np.mean(2.0 * x * y - y**2)
+    excess = min(power, improvement) - (1.0 / scale) ** 2
+    if excess <= 0.0:
+        return 0.0
+    return excess / (excess + (threshold / scale) ** 2)
+
+
+def _phase_support(
+    local, prediction, reference, noise, available, lags, center, half, threshold
+):
+    """Score lag support within connected, polarity-consistent waveform windows."""
+    output = np.zeros(lags.shape)
+    if not np.isfinite(lags[center]):
+        return output
+    with np.errstate(over="ignore"):
+        ref = reference / noise
+    valid = (
+        available
+        & np.isfinite(local)
+        & np.isfinite(prediction)
+        & np.isfinite(ref)
+        & (np.abs(lags - lags[center]) <= half)
+    )
+    # Accumulate from the center outwards in both directions within each band.
+    active = np.empty_like(valid)
+    active[:, center::-1] = np.logical_and.accumulate(valid[:, center::-1], axis=1)
+    active[:, center:] = np.logical_and.accumulate(valid[:, center:], axis=1)
+    active &= reference[:, center, None] != 0.0
+    if not active.any():
+        return output
+    gate = _phase_power_gate(local[active], prediction[active], threshold)
+    if gate <= 0.0:
+        return output
+
+    # Scale once per phase and branch. The positive scalar factors cancel
+    # when testing the observed sign and normalizing the modeled peak.
+    center_raw = np.where(active[:, center], reference[:, center], 0.0)
+    reference = np.where(active, ref, 0.0)
+    anchor = np.zeros_like(reference)
+    ratio = np.min(noise[active]) / noise[active]
+    anchor[active] = (
+        np.broadcast_to(
+            (center_raw / np.max(np.abs(center_raw)))[:, None], active.shape
+        )[active]
+        * ratio
+    )
+
+    def project(innovation):
+        x = np.where(active, innovation, 0.0)
+        scale = max(np.max(np.abs(x)), np.max(np.abs(reference)))
+        return np.sum(anchor * (x / scale + reference / scale), axis=0)
+
+    # A common positive rescaling of fitted coefficients leaves the
+    # normalized peak unchanged. Inactive or degenerate columns get zero.
+    norm = np.sum(anchor**2, axis=0)
+    good = np.isfinite(norm) & (norm > 0.0)
+    if not good.any():
+        return output
+    factor = np.min(norm[good])
+    with np.errstate(under="ignore"):
+        projected = np.divide(
+            factor * project(prediction), norm, out=output.copy(), where=good
+        )
+    peak = np.max(projected)
+    if peak <= 0.0:
+        return output
+    positive = good & (project(local) > 0.0) & (projected > 0.0)
+    output[positive] = min(1.0, gate) * (projected[positive] / peak) ** 2
+    return output
 
 
 def _predict_boundary(h, v, y, target, donors, distance_precision, transfer):

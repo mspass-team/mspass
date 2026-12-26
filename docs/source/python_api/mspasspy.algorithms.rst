@@ -157,7 +157,25 @@ rf_fresnel_event
 ----------------
 
 .. automodule:: mspasspy.algorithms.rf_fresnel_event
-   :members: RFdecon_fresnel_events, shape_spikes
+   :members: RFdecon_fresnel_events, RFdecon_group_sparse_events, shape_spikes
+
+rf_kernel_measurement
+---------------------
+
+.. automodule:: mspasspy.algorithms.rf_kernel_measurement
+   :members: RFKernelMeasurement
+
+rf_dgrtm
+--------
+
+.. automodule:: mspasspy.algorithms.rf_dgrtm
+   :members: DGRtmRFMeasurement
+
+rf_sensitivity
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_sensitivity
+   :members: SensitivityKernelTile, HeldOutRFModel
 
 rf_fresnel
 ----------

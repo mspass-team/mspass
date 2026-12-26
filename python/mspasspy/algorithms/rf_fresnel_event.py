@@ -23,6 +23,7 @@ from mspasspy.algorithms.rf_fresnel import (
 from mspasspy.algorithms.rf_ps import PsRayTable
 from mspasspy.algorithms.rf_sensitivity import (
     HeldOutRFModel,
+    _phase_support,
     SensitivityKernelTile,
     kernel_evidence,
 )
@@ -282,8 +283,10 @@ def _native_ray(table, member):
     return tuple(np.where(valid, x, np.nan) for x in (lag, lat, lon))
 
 
-def _native_penalty_grid(lag, agreement, available, native_clock, strength):
-    """Map localized evidence to the native lag clock and preserve its mean cost."""
+def _native_penalty_grid(
+    lag, agreement, available, native_clock, strength, *, center=True
+):
+    """Map contiguous evidence to the native lag clock."""
     scale = np.ones(native_clock.shape)
     covered = np.zeros(native_clock.shape, dtype=bool)
     evidence = np.zeros(native_clock.shape)
@@ -297,7 +300,32 @@ def _native_penalty_grid(lag, agreement, available, native_clock, strength):
             )
             covered |= selected
     if covered.any():
-        scale[covered] -= strength * (evidence[covered] - evidence[covered].mean())
+        active = evidence[covered]
+        scale[covered] -= strength * (active - active.mean() if center else active)
+    return scale
+
+
+def _arrival_penalty_grid(lag, clock, fields, centers, half, threshold, strength):
+    """Discount positive arrival support without crossing invalid native samples."""
+    local, forecast, reference, noise, supported = fields
+    scale = np.ones(clock.shape)
+    usable = np.flatnonzero(np.isfinite(clock))
+    runs = np.split(usable, np.flatnonzero(np.diff(usable) != 1) + 1)
+    for run in runs:
+        if not run.size:
+            continue
+        in_run = (lag >= clock[run[0]]) & (lag <= clock[run[-1]])
+        available = supported & in_run[None, :]
+        for j in centers[in_run[centers]]:
+            agreement = _phase_support(
+                local, forecast, reference, noise, available, lag, j, half, threshold
+            )
+            scale[run] = np.minimum(
+                scale[run],
+                _native_penalty_grid(
+                    lag, agreement, agreement > 0.0, clock[run], strength, center=False
+                ),
+            )
     return scale
 
 
@@ -402,13 +430,31 @@ def _native_penalties(
         events = np.asarray([row[0] for row in rows])
     if model_prediction is not None:
         chosen = np.array([row[2] for row in rows])
-        local, predicted, count = (x[chosen] for x in model_prediction)
+        z_local, z_predicted, counts, phase = model_prediction
+        local, predicted, count = (x[chosen] for x in (z_local, z_predicted, counts))
         supported = (
             (count >= min_events)
             & np.isfinite(evidence)
             & np.isfinite(local)
             & np.isfinite(predicted)
         )
+        if phase is not None:
+            reference, noise, centers = phase
+            half = 0.5 / edges[0, 0]
+            fields = zip(
+                local,
+                predicted,
+                reference[chosen],
+                noise[chosen],
+                supported,
+                strict=True,
+            )
+            return [
+                _arrival_penalty_grid(
+                    lag, row[6], data, centers, half, threshold, coherence_strength
+                )
+                for lag, row, data in zip(lags, rows, fields, strict=True)
+            ]
         agreement = _signed_agreement(local, predicted, threshold)
         agreement *= np.abs(local) / np.hypot(1.0, local)
     elif sensitivity_kernel is None:
@@ -471,12 +517,17 @@ def RFdecon_group_sparse_events(
     instead. Its training events must be disjoint from all live targets
     and its per-sample event count must reach min_events. Agreement is
     tapered continuously at small local innovations in noise units.
+    Supply reference_rf and phase_depths together on the model for
+    displaced phases. Windowed forecast power and residual reduction
+    above the noise variance gate a discount at the signed arrival.
 
     Outputs include local_ensembles and ensembles on identical input indices
     (event position, original member index). Unavailable rays and unsupported
     lags use unity weights. The weighted fit shares the local global lambda
-    rule and mean relative penalty. A failed weighted solve falls back to
-    its local trace and is labeled in RF_spatial_group_sparse and diagnostics.
+    rule. Displaced-phase evidence only discounts supported arrivals.
+    The other spatial evidence paths preserve the mean relative penalty.
+    If the weighted solve fails, the local trace is returned and labeled
+    in RF_spatial_group_sparse and diagnostics.
     """
     events, tables = list(ensembles), list(ray_tables)
     if (
