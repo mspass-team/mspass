@@ -61,3 +61,34 @@ def test_native_rotation_validation_and_station_order():
         DGRtmRFMeasurement(v, 0.5, lags, bands, rotation=np.ones((2, 3)))
     with pytest.raises(ValueError, match="nonzero"):
         DGRtmRFMeasurement(v, 0.5, lags, bands, horizontal_slowness=(0, 0))
+
+
+def test_relinearize_preserves_measurement_and_updates_derivative():
+    rng = np.random.default_rng(28)
+    reference, direction = rng.normal(size=(2, 121, 4, 3))
+    op = DGRtmRFMeasurement(
+        reference,
+        0.5,
+        np.tile([7.1, 11.3], (4, 1)),
+        [(0.064, 0.12)],
+        horizontal_slowness=(0.042, -0.018),
+    )
+    weights = rng.normal(size=op.prediction.shape)
+    prior_dual = op.adjoint(weights)
+    prediction = 4.0 * reference + direction
+    updated = op.relinearize(prediction)
+    np.testing.assert_array_equal(updated.prediction, op.measure(prediction))
+    np.testing.assert_array_equal(op.adjoint(weights), prior_dual)
+    assert not np.array_equal(updated.adjoint(weights), prior_dual)
+    step = 1.0e-5
+    finite = (
+        op.measure(prediction + step * direction)
+        - op.measure(prediction - step * direction)
+    ) / (2 * step)
+    tangent = updated.tangent(direction)
+    np.testing.assert_allclose(tangent, finite, rtol=1.0e-7, atol=1.0e-10)
+    np.testing.assert_allclose(
+        np.vdot(tangent, weights),
+        np.vdot(direction, updated.adjoint(weights)),
+        atol=1.0e-13,
+    )

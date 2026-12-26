@@ -2616,6 +2616,10 @@ maps the native velocity to the supplied reference, apply its transpose
 before writing the dual. Use the same RF measurement and fixed
 reference water level when preparing the observed RF. The native
 DGRtm shape and material gradients then include this receiver pullback.
+For nonlinear iterations, use ``measurement.relinearize(velocity)`` to
+obtain a new prediction, tangent and adjoint at the updated gather.
+The measurement grid, rotation and original reference water level are
+reused. Pass the same precision to each objective evaluation.
 
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

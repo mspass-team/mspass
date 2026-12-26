@@ -1,5 +1,7 @@
 """Bridge an RF waveform measurement to DGRtm's native receiver dual."""
 
+from copy import copy
+
 import numpy as np
 
 from mspasspy.algorithms.rf_kernel_measurement import RFKernelMeasurement
@@ -64,6 +66,7 @@ class DGRtmRFMeasurement:
         ):
             raise ValueError("rotation must give two independent rows per station")
         self.rotation = np.broadcast_to(r, (self.shape[1], 2, 3)).copy()
+        self.rotation.setflags(write=False)
         self.operator = RFKernelMeasurement(
             self._project(reference),
             dt,
@@ -75,6 +78,15 @@ class DGRtmRFMeasurement:
         )
         self.prediction = self.measure(reference)
         self.prediction.setflags(write=False)
+
+    def relinearize(self, reference):
+        """Return a new linearization at a predicted native velocity gather."""
+        projected = self._project(reference)
+        updated = copy(self)
+        updated.operator = self.operator.relinearize(projected)
+        updated.prediction = updated.operator.measure(projected)
+        updated.prediction.setflags(write=False)
+        return updated
 
     def _project(self, velocity):
         v = np.asarray(velocity)

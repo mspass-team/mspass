@@ -1,5 +1,7 @@
 """Finite-band RF measurements and their waveform-space linearization."""
 
+from copy import copy
+
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 
@@ -94,10 +96,22 @@ class RFKernelMeasurement:
         self.floor = water_level * power.max(axis=1, keepdims=True)
         if not np.isfinite(self.floor).all() or np.any(self.floor <= 0):
             raise ValueError("reference denominator needs finite positive power")
-        den = power + self.floor
+        for array in (self.floor, self.filters, self.rows, self.left, self.frac):
+            array.setflags(write=False)
+        self._set_linearization(u, v)
+
+    def _set_linearization(self, u, v):
+        den = abs(v) ** 2 + self.floor
         self.a = v.conj() / den
         self.b = -u * self.a**2
         self.c = u * (self.floor / den) / den
+
+    def relinearize(self, reference):
+        """Return a new derivative at reference using the original RF grid and floor."""
+        u, v = self._spectra(reference)
+        updated = copy(self)
+        updated._set_linearization(u, v)
+        return updated
 
     def _spectra(self, waves):
         x = np.asarray(waves)
