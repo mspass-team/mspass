@@ -2599,6 +2599,24 @@ linearization is conditional on the supplied reference and uncertainty
 model. The prior and reference should be fixed independently of the
 target observations.
 
+For DGRtm regional velocity gathers, use
+``mspasspy.algorithms.rf_dgrtm.DGRtmRFMeasurement``. Supply calibrated
+``(time, station, 3)`` velocity, with stations in the exact deck order
+and components up, east and north. Set ``horizontal_slowness=(pe, pn)``
+for radial and vertical, or specify a fixed two-row rotation that maps
+the native frame to the RF numerator and denominator. The default FFT
+length is twice the record length.
+
+``measurement.objective(observed_rf, precision=1.0)`` returns the
+weighted objective and a C-contiguous float64 receiver dual, in the
+same order as the input velocity. The adjoint uses both RF components
+and the transpose of the rotation. On the native saved time grid the
+dual is ready for the elastic replay. If preconditioning or resampling
+maps the native velocity to the supplied reference, apply its transpose
+before writing the dual. Use the same RF measurement and fixed
+reference water level when preparing the observed RF. The native
+DGRtm shape and material gradients then include this receiver pullback.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
