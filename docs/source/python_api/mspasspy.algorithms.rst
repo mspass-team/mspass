@@ -97,6 +97,137 @@ resample
     :undoc-members:
     :show-inheritance:
 
+rf_coherent
+-----------
+
+.. automodule:: mspasspy.algorithms.rf_coherent
+   :members: prepare_kernel, observe, prepare, pre_event_weights, noise_weights, station_subset, prepare_bag, fit_serial, fit_dask, with_reference, profiled_cost, receiver_functions, reference_information, illumination, select_damping, fit_directional, predict_path, select_damping_from_sectors, reduce_direction
+
+rf_spikes
+---------
+
+.. automodule:: mspasspy.algorithms.rf_spikes
+   :members: RFdecon_spikes, spike_band_rf
+
+rf_spike_power
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_spike_power
+   :members: spike_power, fit_spike_power
+
+rf_preprocess
+-------------
+
+.. automodule:: mspasspy.algorithms.rf_preprocess
+   :members: preprocess_rf_event
+
+rf_event
+--------
+
+.. automodule:: mspasspy.algorithms.rf_event
+   :members: audit_rf_input, prepare_rf_event, RFdecon_event, estimate_rf_source_duration, rf_event_precision
+
+rf_incident
+-----------
+
+.. automodule:: mspasspy.algorithms.rf_incident
+   :members: predict_incident_wavefield
+
+rf_ray3d
+--------
+
+.. automodule:: mspasspy.algorithms.rf_ray3d
+   :members: SphericalPerturbationGrid, trace_ps_legs
+
+rf_ps
+-----
+
+.. automodule:: mspasspy.algorithms.rf_ps
+   :members: PsRayTable
+
+rf_bandwidth
+------------
+
+.. automodule:: mspasspy.algorithms.rf_bandwidth
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+rf_fresnel_event
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_fresnel_event
+   :members: RFdecon_fresnel_events, RFdecon_group_sparse_events, shape_spikes
+
+rf_kernel_measurement
+---------------------
+
+.. automodule:: mspasspy.algorithms.rf_kernel_measurement
+   :members: RFKernelMeasurement
+
+rf_dgrtm
+--------
+
+.. automodule:: mspasspy.algorithms.rf_dgrtm
+   :members: DGRtmRFMeasurement
+
+rf_sensitivity
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_sensitivity
+   :members: SensitivityKernelTile, HeldOutRFModel
+
+rf_fresnel
+----------
+
+.. automodule:: mspasspy.algorithms.rf_fresnel
+   :members: fresnel_deconvolve
+
+rf_p_detection
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_p_detection
+   :members: PDetectionConfig
+
+rf_array_wavelet
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_wavelet
+   :members: estimate_array_wavelets, estimate_array_wavelet_consensus
+
+
+rf_array_weights
+----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_weights
+    :members:
+
+rf_quality
+----------
+
+.. automodule:: mspasspy.algorithms.rf_quality
+    :members:
+
+rf_array_decon
+--------------
+
+.. automodule:: mspasspy.algorithms.rf_array_decon
+   :members: RFArrayOperator, array_deconvolution, estimate_array_penalties
+   :show-inheritance:
+
+rf_array_spectral
+-----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_spectral
+   :members: array_spectral_deconvolution, predict_array_waveforms, fit_array_prediction_weights
+
+
+rf_array_subspace
+-----------------
+
+.. automodule:: mspasspy.algorithms.rf_array_subspace
+   :members: array_subspace_deconvolution
+
 signals
 -------
 

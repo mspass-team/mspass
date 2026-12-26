@@ -32,6 +32,8 @@ struct GroupSparseDeconResult {
   double active_threshold_quantile_value = 0.0; /*!< Value at the selected quantile. */
   double active_threshold_used = 0.0; /*!< Final threshold used by the solver. */
   double objective_initial = 0.0; /*!< Objective value before iteration. */
+  double proximal_objective = 0.0; /*!< Objective before thresholding. */
+  double relative_duality_gap = 0.0; /*!< Relative primal-dual gap before thresholding. */
   double objective_final = 0.0; /*!< Objective value after iteration. */
   double fractional_improvement_final = 0.0; /*!< Final fractional objective improvement. */
 };
@@ -105,11 +107,12 @@ std::vector<double> ThreeCAmplitudes(const mspass::utility::dmatrix &d);
 /*! Evaluate the group-sparse objective for a residual and spike list.
  *
  * The returned value is 0.5 times residual sum-of-squares plus lambda times
- * the sum of spike vector norms.
+ * the sum of spike vector norms, optionally scaled by sample-indexed weights.
  */
 double GroupSparseObjective(const mspass::seismic::CoreSeismogram &residual,
                             const std::list<ThreeCSpike> &spikes,
-                            const double lambda);
+                            const double lambda,
+                            const std::vector<double> &lag_scales = {});
 /*! Validate that a leaf inverse operator uses the enclosing GID window. */
 void ValidateGIDLeafWindow(const mspass::utility::AntelopePf &mdleaf,
                            const mspass::algorithms::TimeWindow &fftwin,
@@ -275,6 +278,9 @@ void RefitSpikeAmplitudes(
     const double condition_guard_relative_ridge = 0.0);
 /*! Solve the group-sparse GID sparse-spike inverse problem.
  *
+ * Positive lag scales multiply the group penalty on the existing spike
+ * dictionary. An empty vector uses unit scales.
+ *
  * \return residual, selected spikes, convergence state, and QC diagnostics.
  */
 GroupSparseDeconResult SolveGroupSparseDecon(
@@ -282,6 +288,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const std::vector<double> &actual_o_fir, const int actual_o_0,
     const double lambda, const int max_iterations, const double tolerance,
     const double active_threshold, const double active_threshold_scale,
-    const double active_threshold_quantile, const std::string &caller);
+    const double active_threshold_quantile, const std::string &caller,
+    const std::vector<double> &lag_scales = {});
 } // namespace mspass::algorithms::deconvolution
 #endif

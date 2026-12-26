@@ -498,6 +498,26 @@ def test_RFdeconProcessor_default_gid_uses_labeled_mtz_sensitivity_profile(alg):
     assert processor.dwin.end == pytest.approx(120.0)
     assert processor.md["shaping_wavelet_frequency"] == pytest.approx(0.125)
 
+    # The legacy short-record PF route uses the same physical output wavelet.
+    with _test_pfpath():
+        for mode in ("ns_gid", "group_sparse", "cnr"):
+            native = RFdeconProcessor(
+                alg=alg, pf="RFdeconProcessor.pf", deconvolution_type=mode
+            )
+            pulse = native.processor.output_shaping_wavelet()
+            samples = np.asarray(pulse.data)
+            freq = np.fft.rfftfreq(len(samples), pulse.dt)
+            assert freq[np.argmax(abs(np.fft.rfft(samples)))] == pytest.approx(
+                0.125, abs=freq[1]
+            )
+            assert np.max(abs(samples[np.r_[:8, -8:0]])) < 1e-7 * np.max(abs(samples))
+        custom = RFdeconProcessor(
+            alg=alg,
+            pf="RFdeconProcessor.pf",
+            gid_parameters={"shaping_wavelet_frequency": 0.25},
+        )
+    assert custom.md["shaping_wavelet_frequency"] == pytest.approx(0.25)
+
 
 def test_RFdeconProcessor_internal_presets_do_not_require_pfpath_or_repo_cwd(
     tmp_path, monkeypatch
@@ -515,6 +535,83 @@ def test_RFdeconProcessor_internal_presets_do_not_require_pfpath_or_repo_cwd(
     assert Path(gid.pf).name == "RFdeconGIDMTZ.pf"
     assert gid.md["rf_preset"] == DEFAULT_RF_PRESET
     assert gid.md["gid_workflow"] == "experimental_sensitivity"
+
+
+@pytest.mark.parametrize(
+    ("preset", "mode", "source_end", "wavelet_samples"),
+    [
+        ("mtz_ns_gid_80s", "ns_gid", 80, 1701),
+        ("mtz_group_sparse_65s", "group_sparse", 65, 1401),
+    ],
+)
+def test_frequency_domain_mtz_presets_on_native_data(
+    preset, mode, source_end, wavelet_samples, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PFPATH", raising=False)
+    monkeypatch.delenv("MSPASS_HOME", raising=False)
+
+    processor = RFdeconProcessor(alg="FrequencyDomainGID", preset=preset)
+    assert processor.is_3c_engine
+    assert processor.md["rf_preset"] == preset
+    assert processor.md["deconvolution_type"] == mode
+    assert processor.md["shaping_wavelet_frequency"] == pytest.approx(0.125)
+    assert (processor.dwin.start, processor.dwin.end) == (-10, 190)
+    assert (processor.waveletwin.start, processor.waveletwin.end) == (-5, source_end)
+    assert (processor.md["noise_window_start"], processor.md["noise_window_end"]) == (
+        -200,
+        -10,
+    )
+
+    datum = Seismogram(8201)
+    datum.set_t0(-200.0)
+    datum.set_dt(0.05)
+    datum.tref = TimeReferenceType.Relative
+    datum.set_live()
+    clock = datum.t0 + datum.dt * np.arange(datum.npts)
+    values = np.asarray(datum.data)
+    values[:] = np.random.default_rng(104).normal(0.0, 0.002, values.shape)
+    values[2] += np.exp(-0.5 * clock**2)
+    values[1] += 0.15 * np.exp(-0.5 * (clock - 43.0) ** 2)
+
+    restored = pickle.loads(pickle.dumps(processor))
+    assert restored.md["rf_preset"] == preset
+    # Exercise both public preset entry points without repeating the long solve.
+    if mode == "ns_gid":
+        result = RFdecon(datum, alg="FrequencyDomainGID", preset=preset)
+    else:
+        result = RFdecon(datum, engine=restored)
+    assert result.live and result.npts == 4001
+    assert np.isfinite(result.data).all()
+    qc = result["RFdecon_properties"]
+    assert qc["rf_preset"] == preset
+    assert qc["gid_wavelet_samples"] == wavelet_samples
+    if mode == "ns_gid":
+        assert qc["ns_gid_candidate_scan_policy"] == "first_decreasing"
+        assert qc["residual_fractional_improvement_floor"] == pytest.approx(1.0e-4)
+        assert qc["maximum_iterations"] == 800
+    else:
+        assert qc["group_sparse_output_mode"] == "penalized"
+        assert qc["group_sparse_lambda_scale"] == 1.0
+        assert qc["group_sparse_tolerance"] == pytest.approx(1.0e-4)
+        assert qc["group_sparse_max_iterations"] == 800
+
+
+def test_frequency_domain_mtz_presets_reject_incompatible_arguments():
+    with pytest.raises(ValueError, match="requires alg="):
+        RFdeconProcessor(alg="TimeDomainGID", preset="mtz_ns_gid_80s")
+    with pytest.raises(ValueError, match="requires 'group_sparse' mode"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            preset="mtz_group_sparse_65s",
+            gid_parameters={"deconvolution_type": "ns_gid"},
+        )
+    with pytest.raises(ValueError, match="specify either pf"):
+        RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            preset="mtz_ns_gid_80s",
+            pf="FrequencyDomainGIDDecon.pf",
+        )
 
 
 def test_RFdeconProcessor_scalar_timeseries_wavelet_preserves_independent_origin():
@@ -1308,7 +1405,7 @@ def test_RFdecon_gid_qc_namespaces_leaf_metadata(tmp_path):
     assert rf.live
     qc = rf["RFdecon_properties"]
     assert qc["shaping_wavelet_type"] == "ricker"
-    assert qc["shaping_wavelet_frequency"] == pytest.approx(1.0)
+    assert qc["shaping_wavelet_frequency"] == pytest.approx(0.125)
     assert qc["gid_leaf_shaping_wavelet_type"] == "butterworth"
     assert qc["gid_leaf_damping_factor"] == pytest.approx(1.0)
     assert "damping_factor" not in qc
@@ -2051,3 +2148,214 @@ def test_RFdeconProcessor_gid_dask_roundtrip_does_not_invalidate_state(tmp_path)
     assert dict(processor.processor.QCMetrics())["gid_processed"]
     actual_after = processor.processor.actual_output()
     assert np.allclose(np.asarray(actual_before.data), np.asarray(actual_after.data))
+
+
+_FRACTIONAL_WINDOWS = {
+    "signal_window": TimeWindow(-8.0, 20.0),
+    "noise_window": TimeWindow(-35.0, -5.0),
+}
+_FRACTIONAL_APPROACHES = [
+    ("TimeDomainGID", "TimeDomainGIDDecon.pf", TimeDomainGIDRFDecon),
+    ("FrequencyDomainGID", "FrequencyDomainGIDDecon.pf", FrequencyDomainGIDRFDecon),
+]
+_FRACTIONAL_WRAPPERS = [
+    (*row[:2], wrapper)
+    for row in _FRACTIONAL_APPROACHES
+    for wrapper in (row[2], RFdecon)
+]
+
+
+def _fractional_fixture(offset):
+    datum = _make_noise_stable_gid_fixture()
+    datum.set_t0(datum.t0 + offset)
+    source = ExtractComponent(WindowData(datum, -5.0, 20.0), 2)
+    assert datum.live and source.live
+    assert abs(source.t0 - (-5.0 + offset)) < 1e-10
+    return datum, source
+
+
+def _fractional_build(algorithm, pf, wrapper):
+    if wrapper is RFdecon:
+        processor = RFdeconProcessor(alg=algorithm, pf=pf)
+        return processor, processor.processor
+    engine = make_gid_engine(alg=algorithm, pf=pf)
+    return engine, engine
+
+
+def _fractional_decon(wrapper, data, engine, wavelet=None):
+    datum = Seismogram(data)
+    if wrapper is RFdecon:
+        return RFdecon(datum, engine=engine, wavelet=wavelet)
+    return wrapper(datum, engine, external_wavelet=wavelet, **_FRACTIONAL_WINDOWS)
+
+
+@pytest.mark.parametrize("algorithm,pf,wrapper", _FRACTIONAL_WRAPPERS)
+def test_aligned_fractional_external_wavelet_matches_native(algorithm, pf, wrapper):
+    datum, source = _fractional_fixture(-0.017 if wrapper is RFdecon else 0.017)
+    with _test_pfpath():
+        wrapped, _ = _fractional_build(algorithm, pf, wrapper)
+        native = make_gid_engine(alg=algorithm, pf=pf)
+        native.loadwavelet(source)
+        signal = (
+            wrapped._gid_signal_window()
+            if wrapper is RFdecon
+            else _FRACTIONAL_WINDOWS["signal_window"]
+        )
+        noise = (
+            wrapped.nwin if wrapper is RFdecon else _FRACTIONAL_WINDOWS["noise_window"]
+        )
+        assert native.load(Seismogram(datum), signal, noise) == 0
+        native.process()
+        reference = native.getresult()
+        result = _fractional_decon(wrapper, datum, wrapped, source)
+    assert reference.live and result.live, [
+        e.message for e in result.elog.get_error_log()
+    ]
+    np.testing.assert_array_equal(np.asarray(result.data), np.asarray(reference.data))
+    assert result.t0 == reference.t0
+    assert result.dt == reference.dt
+    assert result.npts == reference.npts
+    assert abs(result.t0 - round(result.t0 / result.dt) * result.dt) > 1e-3
+
+
+@pytest.mark.parametrize("algorithm,pf,wrapper", _FRACTIONAL_WRAPPERS)
+def test_rejected_fractional_external_wavelet_does_not_change_engine(
+    algorithm, pf, wrapper
+):
+    datum, source = _fractional_fixture(-0.017)
+    with _test_pfpath():
+        engine, native = _fractional_build(algorithm, pf, wrapper)
+        bad = []
+        off_grid = TimeSeries(source)
+        off_grid.set_t0(source.t0 + 0.25 * datum.dt)
+        bad.append((off_grid, "wavelet start"))
+        wrong_dt = TimeSeries(source)
+        wrong_dt.set_dt(source.dt * 2)
+        bad.append((wrong_dt, "dt does not match"))
+        bad_end = TimeSeries(source)
+        bad_end.set_dt(source.dt + 5e-7)
+        bad.append((bad_end, "wavelet endpoint"))
+        # The endpoint itself lands on the grid, one sample past the
+        # position implied by npts.  A close nominal dt alone is insufficient.
+        drift = TimeSeries(100_001)
+        drift.set_live()
+        drift.set_t0(source.t0)
+        drift.set_dt(source.dt * (1.0 + 1.0e-5))
+        drift.tref = source.tref
+        bad.append((drift, "endpoint does not match its sample count"))
+        too_far = TimeSeries(source)
+        too_far.set_t0(source.t0 + (2**31 + 10) * datum.dt)
+        bad.append((too_far, "signed-int grid limit"))
+        utc = TimeSeries(source)
+        utc.tref = TimeReferenceType.UTC
+        bad.append((utc, "TimeReferenceType"))
+
+        for invalid, match in bad:
+            rejected = _fractional_decon(wrapper, datum, engine, invalid)
+            assert rejected.dead()
+            assert any(match in e.message for e in rejected.elog.get_error_log())
+            assert not native.external_wavelet_is_loaded()
+            if wrapper is RFdecon:
+                assert not hasattr(engine, "wvector")
+
+        original = _fractional_decon(wrapper, datum, engine, source)
+        assert original.live
+        for invalid, match in bad:
+            rejected = _fractional_decon(wrapper, datum, engine, invalid)
+            assert rejected.dead()
+            assert any(match in e.message for e in rejected.elog.get_error_log())
+            assert native.external_wavelet_is_loaded()
+        # Each rejection kept the native source loaded. One final replay
+        # checks that the source values and effective engine state survived.
+        again = _fractional_decon(wrapper, datum, engine)
+        assert again.live
+        np.testing.assert_array_equal(again.data, original.data)
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_frequency_gid_raw_inverse_recovers_resolution_kernel(mode):
+    data = _make_noise_stable_gid_fixture()
+    with _test_pfpath():
+        processor = RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            pf=_gid_default_pf("FrequencyDomainGID"),
+            gid_mode=mode,
+        )
+        result = processor.apply_3c(Seismogram(data))
+    assert result.live
+    qc = dict(processor.processor.QCMetrics())
+    inverse = processor.inverse_filter()
+    actual = processor.actual_output()
+    assert inverse.npts == actual.npts == qc["gid_inverse_operator_nfft"]
+    assert inverse.t0 == 0.0
+
+    # Rebuild this fixture's local L source on the padded analysis grid.
+    start = data.sample_number(qc["gid_wavelet_t0"])
+    offset = round((qc["gid_wavelet_t0"] - qc["gid_analysis_t0"]) / data.dt)
+    count = qc["gid_wavelet_samples"]
+    assert 0 <= offset <= qc["gid_analysis_samples"] - count
+    source = np.zeros(inverse.npts)
+    source[offset : offset + count] = np.asarray(data.data)[2, start : start + count]
+    raw = np.fft.irfft(np.fft.rfft(source) * np.fft.rfft(inverse.data))
+    assert abs(raw[0]) == pytest.approx(qc["gid_leaf_raw_zero_lag_gain"])
+    assert abs(raw[0]) * qc["gid_inverse_domain_amplitude_scale"] == pytest.approx(1.0)
+    zero = actual.sample_number(0.0)
+    assert zero == inverse.npts // 2
+    centered = np.roll(raw, zero) / np.linalg.norm(raw)
+    np.testing.assert_allclose(centered, actual.data, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["ns_gid", "group_sparse"])
+def test_frequency_gid_equivalent_external_noise_power(mode):
+    from mspasspy.ccore.seismic import PowerSpectrum
+
+    data = _make_noise_stable_gid_fixture()
+    # Keep the noise penalty above the regularization floor in some bins.
+    pre = data.t0 + data.dt * np.arange(data.npts) < -5.0
+    longitudinal = np.asarray(data.data)[2]
+    amplitude = 0.02 * np.max(np.abs(longitudinal))
+    longitudinal[pre] = amplitude * np.sin(0.13 * np.flatnonzero(pre))
+    with _test_pfpath():
+        processor = RFdeconProcessor(
+            alg="FrequencyDomainGID",
+            pf=_gid_default_pf("FrequencyDomainGID"),
+            gid_mode=mode,
+        )
+        reference = RFdecon(Seismogram(data), engine=processor)
+        assert reference.live
+        qc = reference["RFdecon_properties"]
+        nfft = qc["gid_inverse_operator_nfft"]
+        first = data.sample_number(processor.nwin.start)
+        count = qc["gid_noise_samples_used"]
+        noise = np.asarray(data.data)[2, first : first + count]
+        power = np.abs(np.fft.rfft(noise, nfft)) ** 2
+
+        def spectrum(values):
+            return PowerSpectrum(
+                Metadata(),
+                DoubleVector(values),
+                1.0 / (nfft * data.dt),
+                "FFT power",
+                0.0,
+                data.dt,
+                count,
+            )
+
+        matched = RFdecon(Seismogram(data), engine=processor, noisedata=spectrum(power))
+        doubled = RFdecon(
+            Seismogram(data), engine=processor, noisedata=spectrum(2.0 * power)
+        )
+        assert doubled.live
+        assert (
+            doubled["RFdecon_properties"]["gid_leaf_raw_zero_lag_gain"]
+            < qc["gid_leaf_raw_zero_lag_gain"] - 1e-8
+        )
+    assert matched.live
+    external = matched["RFdecon_properties"]
+    assert external["gid_external_noise_spectrum_used"]
+    assert not qc["gid_external_noise_spectrum_used"]
+    assert external["gid_noise_samples_used"] == count > 0
+    assert external["gid_leaf_raw_zero_lag_gain"] == pytest.approx(
+        qc["gid_leaf_raw_zero_lag_gain"], rel=1e-10
+    )
+    np.testing.assert_allclose(matched.data, reference.data, rtol=1e-9, atol=1e-11)

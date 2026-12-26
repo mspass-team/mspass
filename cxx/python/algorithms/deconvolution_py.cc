@@ -595,6 +595,18 @@ PYBIND11_MODULE(deconvolution, m) {
     .def("changeparameter",&FrequencyDomainGIDDecon::changeparameter,
       "Change leaf inverse-operator parameters")
     .def("process",&FrequencyDomainGIDDecon::process,"Process previously loaded data")
+    .def("process_group_sparse_with_lag_scales",
+         [](FrequencyDomainGIDDecon &engine, py::iterable values) {
+           std::vector<double> scales;
+           for (auto value : values)
+             scales.push_back(py::cast<double>(value));
+           engine.process_group_sparse_with_lag_scales(scales);
+         }, py::arg("scales"),
+         "Process the loaded group-sparse record with positive penalty "
+         "scales by deconvolution sample index. Scales apply to this call.")
+    .def("group_sparse_lag_times",
+         &FrequencyDomainGIDDecon::group_sparse_lag_times,
+         "Return physical spike lag times for the loaded deconvolution window.")
     .def("loadnoise",py::overload_cast<const CoreSeismogram&,mspass::algorithms::TimeWindow>(&FrequencyDomainGIDDecon::loadnoise),
       py::arg("d"),
       py::arg("noise_window"),
@@ -668,6 +680,11 @@ PYBIND11_MODULE(deconvolution, m) {
       py::arg("t0parent"),
       "Return the time-domain inverse wavelet shifted to a parent time reference")
     .def("QCMetrics",&FrequencyDomainGIDDecon::QCMetrics,"Return QC metrics")
+    .def("_retry_configuration", [](const FrequencyDomainGIDDecon &self) {
+      return py::make_tuple(
+          self.configuration_pf_text(), self.leaf_parameters_have_changed(),
+          self.changed_leaf_parameters());
+    })
     .def(py::pickle(
       [](const FrequencyDomainGIDDecon &self) {
         return py::make_tuple(

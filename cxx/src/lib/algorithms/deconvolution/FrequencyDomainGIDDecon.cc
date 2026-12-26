@@ -126,6 +126,18 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
     AntelopePf md = mdtoplevel.get_branch("deconvolution_operator_type");
     AntelopePf mdgid = md.get_branch("frequency_domain_gid_deconvolution");
     decon_type = ParseGIDDeconType(mdgid, "FrequencyDomainGIDDecon");
+    group_sparse_output_mode = mdgid.is_defined("group_sparse_output_mode")
+                                   ? mdgid.get_string("group_sparse_output_mode")
+                                   : "refit";
+    if (group_sparse_output_mode != "refit" &&
+        group_sparse_output_mode != "penalized")
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode must be refit or penalized",
+                        ErrorSeverity::Invalid);
+    if (group_sparse_output_mode == "penalized" && decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode=penalized requires group_sparse",
+                        ErrorSeverity::Invalid);
     dwin = TimeWindow(GetDoubleRequired(mdgid, "full_data_window_start"),
                       GetDoubleRequired(mdgid, "full_data_window_end"));
     outputwin = dwin;
@@ -296,6 +308,16 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
         mdgid, "ns_gid_residual_noise_ratio_floor", 1.0);
     ValidateNonnegative(ns_residual_noise_ratio_floor,
                         "ns_gid_residual_noise_ratio_floor", base_error);
+    const string candidate_scan_policy =
+        mdgid.is_defined("ns_gid_candidate_scan_policy")
+            ? mdgid.get_string("ns_gid_candidate_scan_policy")
+            : "first_decreasing";
+    if (candidate_scan_policy != "first_decreasing" &&
+        candidate_scan_policy != "all_significant")
+      throw MsPASSError(base_error + "invalid ns_gid_candidate_scan_policy",
+                        ErrorSeverity::Fatal);
+    ns_scan_all_significant_candidates =
+        candidate_scan_policy == "all_significant";
     ns_max_spikes = GetIntDefault(mdgid, "ns_gid_max_spikes", 0);
     if (ns_max_spikes < 0)
       throw MsPASSError(base_error + "ns_gid_max_spikes must be nonnegative",
@@ -458,9 +480,12 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   group_sparse_lambda_used = 0.0;
   group_sparse_objective_initial = 0.0;
   group_sparse_objective_final = 0.0;
+  group_sparse_proximal_objective = 0.0;
+  group_sparse_relative_duality_gap = 0.0;
   group_sparse_fractional_improvement_final = 0.0;
   group_sparse_debiased_objective_final = 0.0;
   group_sparse_debiased_fractional_improvement_final = 0.0;
+  group_sparse_refit_attempted = false;
   group_sparse_refit_gram_condition_number = 0.0;
   group_sparse_refit_relative_ridge_beta = 0.0;
   group_sparse_refit_residual_l2_pre = 0.0;
@@ -752,6 +777,18 @@ int FrequencyDomainGIDDecon::load(const CoreSeismogram &draw, TimeWindow dwin,
   int iretn = this->loadnoise(draw, nwin);
   int iretd = this->load(draw, dwin);
   return iretn + iretd;
+}
+
+vector<double> FrequencyDomainGIDDecon::group_sparse_lag_times() const {
+  if (d_all.dead() || d_all.npts() <= 0)
+    throw MsPASSError("FrequencyDomainGIDDecon::group_sparse_lag_times: "
+                      "load a valid data window first",
+                      ErrorSeverity::Invalid);
+  const auto window = WindowData(d_all, fftwin);
+  vector<double> times(window.npts());
+  for (size_t i = 0; i < times.size(); ++i)
+    times[i] = window.time(i);
+  return times;
 }
 
 void FrequencyDomainGIDDecon::initialize_inverse_operator() {
@@ -1164,6 +1201,20 @@ void FrequencyDomainGIDDecon::update_lag_weights(
 }
 
 void FrequencyDomainGIDDecon::process() {
+  this->process_with_lag_scales({});
+}
+
+void FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales(
+    const vector<double> &scales) {
+  if (decon_type != GROUP_SPARSE)
+    throw MsPASSError(
+        "FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales: "
+        "requires group_sparse mode", ErrorSeverity::Invalid);
+  this->process_with_lag_scales(scales);
+}
+
+void FrequencyDomainGIDDecon::process_with_lag_scales(
+    const vector<double> &lag_scales) {
   const string base_error("FrequencyDomainGIDDecon::process: ");
   string process_stage("initialize inverse operator");
   this->invalidate_processing_state();
@@ -1264,6 +1315,7 @@ void FrequencyDomainGIDDecon::process() {
       throw MsPASSError(base_error + "input data residual is zero",
                         ErrorSeverity::Invalid);
     if (decon_type == GROUP_SPARSE) {
+      const bool refit_output = group_sparse_output_mode == "refit";
       process_stage = "group-sparse regularized solve";
       if (ns_peak_threshold <= 0.0)
         ns_peak_threshold = this->compute_ns_peak_threshold();
@@ -1277,8 +1329,10 @@ void FrequencyDomainGIDDecon::process() {
       GroupSparseDeconResult gs = SolveGroupSparseDecon(
           d_decon, actual_o_fir, actual_o_0, group_sparse_lambda_used,
           group_sparse_max_iterations, group_sparse_tolerance,
-          group_sparse_active_threshold, group_sparse_active_threshold_scale,
-          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon");
+          refit_output ? group_sparse_active_threshold : 0.0,
+          refit_output ? group_sparse_active_threshold_scale : 0.0,
+          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon",
+          lag_scales);
       spikes = gs.spikes;
       iter_count = gs.iterations;
       group_sparse_iterations = gs.iterations;
@@ -1286,27 +1340,32 @@ void FrequencyDomainGIDDecon::process() {
       group_sparse_converged = gs.converged;
       group_sparse_objective_initial = gs.objective_initial;
       group_sparse_objective_final = gs.objective_final;
+      group_sparse_proximal_objective = gs.proximal_objective;
+      group_sparse_relative_duality_gap = gs.relative_duality_gap;
       group_sparse_fractional_improvement_final =
           gs.fractional_improvement_final;
       group_sparse_active_threshold_quantile_value =
           gs.active_threshold_quantile_value;
       group_sparse_active_threshold_used = gs.active_threshold_used;
-      process_stage = "refit group-sparse amplitudes";
-      SpikeRefitDiagnostics refit;
-      RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
-                           ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
-      group_sparse_refit_gram_condition_number = refit.gram_condition_number;
-      group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
-      group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
-      group_sparse_refit_residual_l2_post = refit.residual_l2_post;
-      group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
-      group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
-      group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
-      group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
-      group_sparse_refit_fallback_reason = refit.fallback_reason;
-      spikes.remove_if([this](const ThreeCSpike &spk) {
-        return spk.amp <= group_sparse_active_threshold_used;
-      });
+      if (refit_output) {
+        group_sparse_refit_attempted = true;
+        process_stage = "refit group-sparse amplitudes";
+        SpikeRefitDiagnostics refit;
+        RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
+                             ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
+        group_sparse_refit_gram_condition_number = refit.gram_condition_number;
+        group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
+        group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
+        group_sparse_refit_residual_l2_post = refit.residual_l2_post;
+        group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
+        group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
+        group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
+        group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
+        group_sparse_refit_fallback_reason = refit.fallback_reason;
+        spikes.remove_if([this](const ThreeCSpike &spk) {
+          return spk.amp <= group_sparse_active_threshold_used;
+        });
+      }
       group_sparse_active_groups = static_cast<int>(spikes.size());
       process_stage = "recompute group-sparse final residual";
       r = d_decon;
@@ -1316,7 +1375,8 @@ void FrequencyDomainGIDDecon::process() {
       resid_linf_final = matrix_linf(r.u);
       ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
       group_sparse_debiased_objective_final =
-          GroupSparseObjective(r, spikes, group_sparse_lambda_used);
+          GroupSparseObjective(r, spikes, group_sparse_lambda_used,
+                               lag_scales);
       group_sparse_debiased_fractional_improvement_final =
           (group_sparse_objective_initial -
            group_sparse_debiased_objective_final) /
@@ -1669,10 +1729,11 @@ void FrequencyDomainGIDDecon::process() {
             ns_candidate_post_refit_residual_l2_history.back() =
                 resid_l2_before_candidate;
             ns_candidate_state_fractional_improvement_history.back() = 0.0;
-            /* A significant best candidate that reduces the residual but
-             * fails the fractional floor is the stopping decision.  Do not
-             * discard it and let a lower-ranked candidate bypass the floor. */
-            if (ns_found_fractional_floor_rejection)
+            /* Lag-weighted residual peaks need not rank candidates by FIR
+             * residual reduction. A failed trial can certify convergence
+             * only after the eligible scan is exhausted. */
+            if (!ns_scan_all_significant_candidates &&
+                ns_found_fractional_floor_rejection)
               break;
           }
           amps[imax] = 0.0;
@@ -1935,9 +1996,7 @@ void FrequencyDomainGIDDecon::process() {
       const vector<int> candidates = OrderedNoiseSignificantGIDCandidates(
           r.u, lag_weights, active_lags, ns_peak_threshold);
       for (const int lag : candidates) {
-        /* Match the main loop: nonfinite and nondecreasing trials can be
-         * skipped, but the first decreasing sub-floor candidate is the
-         * terminal decision and cannot be bypassed by a lower-ranked lag. */
+        // Apply the same pre-commit decision on the refitted residual.
         ThreeCSpike audit_spike(r.u, lag);
         this->rescale_spike(audit_spike);
         const double trial_l2 = trial_residual_l2(
@@ -1953,18 +2012,23 @@ void FrequencyDomainGIDDecon::process() {
         }
         if (!isfinite(trial_l2) || trial_l2 >= resid_l2_final)
           continue;
-        if (isfinite(improvement) &&
-            improvement > residual_improvement_floor) {
+        const bool clears_floor = isfinite(improvement) &&
+                                  improvement > residual_improvement_floor;
+        if (clears_floor) {
           ++ns_final_scan_global_acceptable_candidate_count;
           ns_final_scan_acceptable_candidate_remaining = true;
         }
-        if (!ns_audit_has_decreasing_trial) {
+        // In all_significant mode the first admissible candidate decides
+        // whether to resume. Keep the first decreasing failure for QC if
+        // every trial fails. The best trial is recorded independently.
+        if (!ns_audit_has_decreasing_trial ||
+            (ns_scan_all_significant_candidates && clears_floor &&
+             !ns_resume_after_refit)) {
           ns_audit_has_decreasing_trial = true;
           ns_final_scan_decision_candidate_lag = lag;
           ns_final_scan_decision_trial_residual_l2 = trial_l2;
           ns_final_scan_decision_trial_fractional_improvement = improvement;
-          if (isfinite(improvement) &&
-              improvement > residual_improvement_floor) {
+          if (clears_floor) {
             ns_final_scan_decision = "resume";
             ns_resume_after_refit = true;
           } else {
@@ -2313,6 +2377,8 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_boundary_candidates_rejected",
            max(0, static_cast<int>(d_decon.npts()) - valid_count));
     md.put("group_sparse_inverse_operator", string("ns_gid"));
+    md.put("group_sparse_output_mode", group_sparse_output_mode);
+    md.put("group_sparse_refit_attempted", group_sparse_refit_attempted);
     md.put("group_sparse_lambda_requested", group_sparse_lambda);
     md.put("group_sparse_lambda_scale", group_sparse_lambda_scale);
     md.put("group_sparse_lambda_used", group_sparse_lambda_used);
@@ -2332,6 +2398,8 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_active_groups", group_sparse_active_groups);
     md.put("group_sparse_objective_initial", group_sparse_objective_initial);
     md.put("group_sparse_objective_final", group_sparse_objective_final);
+    md.put("group_sparse_proximal_objective", group_sparse_proximal_objective);
+    md.put("group_sparse_relative_duality_gap", group_sparse_relative_duality_gap);
     md.put("group_sparse_fractional_improvement_final",
            group_sparse_fractional_improvement_final);
     md.put("group_sparse_refit_gram_condition_number",
@@ -2416,6 +2484,9 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
   }
   if (decon_type == NS_GID) {
     md.put("ns_gid_enabled", true);
+    md.put("ns_gid_candidate_scan_policy",
+           string(ns_scan_all_significant_candidates ? "all_significant"
+                                                     : "first_decreasing"));
     md.put("ns_gid_stop_reason", ns_stop_reason);
     md.put("ns_gid_provisional_stop_reason_before_final_refit",
            ns_provisional_stop_reason_before_final_refit);

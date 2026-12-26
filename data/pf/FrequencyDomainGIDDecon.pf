@@ -1,3 +1,5 @@
+# The outer GID RF output uses a 0.125 Hz Ricker.
+# Nested leaves retain their inverse-operator settings.
 # Parameter file for FrequencyDomainGIDDecon.
 
 deconvolution_operator_type &Arr{
@@ -22,6 +24,7 @@ deconvolution_operator_type &Arr{
         maximum_iterations 100
         residual_ratio_floor 0.01
         residual_fractional_improvement_floor 0.0001
+        ns_gid_candidate_scan_policy first_decreasing
         # Normally multiplies robust scalar-component MAD sigma RMS; zero or
         # roundoff MAD falls back to ordinary scalar-component RMS.  The
         # empirical vector-amplitude quantile remains a separate max guard.
@@ -42,6 +45,8 @@ deconvolution_operator_type &Arr{
         group_sparse_lambda_scale 1.0
         group_sparse_tolerance 1.0e-4
         group_sparse_max_iterations 200
+        # penalized keeps nonzero proximal groups without pruning or refitting.
+        group_sparse_output_mode refit
         group_sparse_active_threshold 0.02
         group_sparse_active_threshold_scale 1.0
         group_sparse_active_threshold_quantile 0.90
@@ -55,7 +60,7 @@ deconvolution_operator_type &Arr{
 
         shaping_wavelet_dt 0.05
         shaping_wavelet_type ricker
-        shaping_wavelet_frequency 1.0
+        shaping_wavelet_frequency 0.125
     }
     least_square &Arr{
         target_sample_interval 0.05

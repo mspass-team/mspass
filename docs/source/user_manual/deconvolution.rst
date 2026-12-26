@@ -93,9 +93,13 @@ Essential terms
     or ``resolution_kernel``.
 
 ``inverse_wavelet``
-    A diagnostic representation of the inverse filter itself.  It can be longer
-    than the returned receiver-function lag window because FFT-based operators
-    work on padded arrays internally.
+    A processor-specific diagnostic representation of the inverse filter.  For
+    the frequency-domain ``ns_gid`` and ``group_sparse`` modes, this is the
+    time-domain NoiseStableDecon inverse kernel with no output shaping applied.
+    It is unnormalized and returned in FFT/circular order, with zero lag at
+    sample index 0.  It is distinct from the source-wavelet resolution kernel
+    and from the final receiver function.  Other processor types have their
+    own ``inverse_wavelet`` behavior.
 
 ``sparse support``
     The lag samples retained as nonzero arrivals in the sparse impulse
@@ -201,6 +205,97 @@ group-lasso penalty or its default threshold.  QC records
 maximum amplitudes, and whether the guard or a pre-debias fallback was used.
 The fallback is used only for a nonfinite or residual-increasing refit.
 
+Inspecting frequency-domain GID inverse diagnostics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For frequency-domain ``ns_gid`` and ``group_sparse``,
+``RFdeconProcessor.inverse_filter()`` returns the configured
+NoiseStableDecon leaf inverse kernel in its time-domain FFT/circular order.
+The kernel has zero lag at sample index 0 and retains its inverse-domain
+amplitude. It contains no output shaping. The engine derives this kernel from
+the selected source wavelet and noise regularization. GID applies the shared
+leaf inverse to the three input components before selecting sparse lag groups.
+The kernel alone is therefore not the L/L trace and does not represent the
+full receiver function.
+
+The two related engine diagnostics have different scaling and time layouts.
+``actual_output()`` applies the inverse to the selected source wavelet,
+centers zero lag at the middle sample, and scales the response to unit
+L2 norm. The
+configured ``output_shaping_wavelet()`` is the wavelet convolved with sparse
+lag groups to form the final receiver function. In ``group_sparse`` mode, the
+group solver uses the same leaf inverse, then estimates the grouped sparse
+response. Before sparse fitting, GID scales the inverse-filtered data by the reciprocal
+of the absolute raw zero-lag source response. The QC fields
+``gid_leaf_raw_zero_lag_gain`` and ``gid_inverse_domain_amplitude_scale``
+record these two quantities. This scaling is separate from the unit L2
+normalization of the returned resolution kernel.
+
+With ``return_wavelet=True``, ``FrequencyDomainGIDRFDecon`` returns the
+receiver function, ``actual_output()``, and the configured output shaping
+wavelet. The Python convenience return does not include the sparse impulse
+response. The bound C++ engine exposes ``sparse_output()`` for low-level
+diagnostics after processing. Other processor types have their own
+``inverse_filter()`` behavior.
+
+Supplying an external noise spectrum
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Frequency-domain ``ns_gid`` and ``group_sparse`` also accept a
+``PowerSpectrum`` as ``noisedata``. To reproduce the internal noise-vector
+calculation, use the unnormalized power of the discrete Fourier transform.
+For an even operator FFT length ``nfft`` at least as long as the noise vector,
+construct
+the nonnegative-frequency spectrum with ``abs(rfft(noise, n=nfft))**2``.
+Leave the positive-frequency bins undoubled. The inverse operator queries
+the folded spectrum from DC through Nyquist. Set ``df = 1 / (nfft * dt)`` and
+``f0 = 0``. The last bin must reach the target Nyquist frequency
+``1 / (2 * dt)``. ``PowerSpectrum.power(f)`` interpolates linearly between
+bins and returns zero outside the stored frequency range. The GID loader
+checks that the spectrum covers DC, but does not check Nyquist coverage, so
+an undersized spectrum can silently supply zero noise power at high
+frequencies.
+
+For an equivalence check, use the configured noise component and the actual
+inverse FFT length reported by ``gid_inverse_operator_nfft``. Runtime padding
+can increase the configured length. Keep the three-component residual noise
+window available even when supplying an independent spectrum. GID applies
+the regularized inverse to those noise samples, so changing the spectrum
+can also change the spike threshold and the automatic ``group_sparse``
+regularization parameter.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.RFdeconProcessor import RFdecon
+   from mspasspy.ccore.seismic import DoubleVector, PowerSpectrum
+   from mspasspy.ccore.utility import Metadata
+
+   # `noise` is the one-dimensional vector from the configured noise window.
+   # Example sampling and runtime FFT length for the noise vector.
+   dt = 0.05
+   nfft = 8192
+   if len(noise) > nfft:
+       raise ValueError("Noise vector exceeds the inverse FFT length")
+   transform = np.fft.rfft(noise, n=nfft)
+   noise_spectrum = PowerSpectrum(
+       Metadata(),
+       DoubleVector(np.abs(transform) ** 2),
+       1.0 / (nfft * dt),
+       "raw_fft_noise_power",
+       0.0,
+       dt,
+       len(noise),
+   )
+   assert noise_spectrum.frequency(noise_spectrum.nf() - 1) >= 1.0 / (2.0 * dt)
+
+   receiver_function = RFdecon(
+       seismogram,
+       alg="FrequencyDomainGID",
+       gid_mode="group_sparse",
+       noisedata=noise_spectrum,
+   )
+
 The lower-level C++ engines do the numerical work.  They are useful for tests,
 diagnostics, and specialized processing tools, but they expect the caller to
 load the correct data, wavelet, and noise estimates.
@@ -273,6 +368,51 @@ legacy scalar test/example configuration rather than the public scientific
 default.  No-argument GID construction uses the matching long-window/Ricker
 profile and records ``gid_workflow=experimental_sensitivity``.  GID products
 remain useful sensitivity comparisons; they are not the primary MTZ default.
+
+The shipped time- and frequency-domain GID templates default to a
+0.125 Hz Ricker for RF output. The nested inverse operators retain their
+shaping settings. The short analysis and noise windows remain available
+for native single-record use. Explicit shaping settings in a user
+parameter file take precedence. Native ``sparse_output()`` returns raw
+lag coefficients. Selecting ``lag_weight_penalty_function="shaping_wavelet"``
+also uses the configured wavelet in the lag penalty. The event API defaults
+to the matched
+−30 to +120 s windows with the processing and input requirements
+described below. It can apply the full StationXML response and the
+free-surface transformation before conditioning those windows.
+
+Two opt-in presets for ``FrequencyDomainGID`` use measured settings for
+USArray mantle transition zone imaging. Supply response-corrected 20 Hz
+three-component data with P-relative time and valid samples over the analysis
+and noise intervals. Both presets use an analysis window of −10 to +190 s,
+a noise window of −200 to −10 s and a 0.125 Hz Ricker output wavelet.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Preset
+     - Source window
+     - Solver settings
+   * - ``mtz_ns_gid_80s``
+     - −5 to +80 s
+     - First-decreasing candidate policy, 0.995 empirical peak quantile,
+       fractional improvement floor 1e-4 and 800 iterations maximum
+   * - ``mtz_group_sparse_65s``
+     - −5 to +65 s
+     - Penalized output, automatic lambda with scale 1, tolerance 1e-4
+       and 800 iterations maximum
+
+For example::
+
+   ns = RFdecon(data, alg="FrequencyDomainGID", preset="mtz_ns_gid_80s")
+   gs = RFdecon(data, alg="FrequencyDomainGID", preset="mtz_group_sparse_65s")
+
+The shipped configurations have fixed solver modes. Other GID keyword
+overrides can be used for sensitivity checks. QC records the starting preset
+name and the resulting settings. The 80 s NS-GID window improved d410
+contrast on the matched array and gave lower d660 contrast than the historical
+window. The 65 s group-sparse window improved weak signed pulse recovery on
+the held-out events. Use the presets as starting points for comparable data.
 
 All image comparisons should hold the output Ricker wavelet fixed.  The
 negative side lobes of a symmetric Ricker wavelet are part of the point-spread
@@ -709,21 +849,37 @@ candidates to bypass a sub-floor best candidate.  The legacy audit fields are
 therefore diagnostic only; a post-acceptance floor stop is recorded as
 ``gid_stop_reason="fractional_improvement_floor"`` and
 ``gid_legacy_eq15_stop_detail="post_acceptance_fractional_improvement_floor"``.
-For ``ns_gid`` the same fractional floor is evaluated before committing its
-highest-ranked noise-significant candidate; a decreasing but sub-floor trial
-is recorded as ``fractional_improvement_floor_rejected`` and terminates that
-epoch without accepting a lower-ranked candidate.
+For ``ns_gid`` the same fractional floor is evaluated before committing each
+noise-significant candidate. A decreasing but sub-floor trial is recorded as
+``fractional_improvement_floor_rejected``. The historical
+``first_decreasing`` policy terminates that epoch. Frequency-domain NS-GID
+also supports ``ns_gid_candidate_scan_policy all_significant``, which tries
+the next eligible off-support lag in the same weighted order. Peak rank
+does not generally order residual reductions from subtracting shifted FIR
+responses. The first eligible trial that clears the configured floor can
+be committed. If every eligible trial fails, the solver checks again after
+any pending support refit. The noise significance threshold, fractional
+floor, and initial residual normalization are identical under both
+policies. The selected policy is recorded in QC.
+
+.. code-block:: python
+
+   RFdecon(
+       datum,
+       alg="FrequencyDomainGID",
+       gid_parameters={"ns_gid_candidate_scan_policy": "all_significant"},
+   )
 
 After a terminal NS-GID refit, ``ns_gid_final_scan_best_trial_*`` reports the
 best trial across the complete read-only candidate audit, while
 ``ns_gid_final_scan_acceptable_candidate_remaining`` and
 ``ns_gid_final_scan_global_acceptable_candidate_count`` report whether any
-audited candidate clears the floor.  These are deliberately distinct from the
-greedy decision: ``ns_gid_final_scan_decision_candidate_*`` and
-``ns_gid_final_scan_decision`` record the first decreasing ordered candidate,
-which alone controls resume versus the fractional-floor stop.  This prevents a
-later candidate from overriding a sub-floor greedy decision while retaining
-complete diagnostic visibility.
+audited candidate clears the floor. The ``ns_gid_final_scan_decision_candidate_*``
+and ``ns_gid_final_scan_decision`` fields report the trial that controls
+whether to resume. Under ``first_decreasing``, that is the first decreasing
+trial in weighted order. Under ``all_significant``, it is the first trial
+that clears the floor. If none qualifies, the audit retains the first
+decreasing trial for inspection, separately from the best trial.
 
 For compatibility, the frequency-domain legacy Eq. (15) floor stops at
 ``improvement <= floor``; the time-domain legacy implementation retains its
@@ -1344,7 +1500,7 @@ support thresholds migrate with the noise/coefficient scale; users carrying a
 fixed legacy value should retune it and retain the reported ``*_used`` QC
 fields with the result.
 
-The exported sparse support has a second adaptive decision rule.  The
+The default exported support has a second adaptive decision rule.  The
 regularized coefficient field can contain tiny numerical coefficients or small
 clustered sidelobe coefficients.  Let :math:`a_0` denote
 ``group_sparse_active_threshold``, :math:`s_a` denote
@@ -1378,6 +1534,303 @@ lag groups, the upper-tail quantile rises and prunes the leaked coefficient
 field.  Benchmark threshold sweeps are therefore important: disabling the
 adaptive upper-tail cutoff can leave many retained coefficients, while an
 overly large fixed floor can remove weak converted phases.
+
+Choosing the frequency-domain group-sparse output
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The default ``group_sparse_output_mode refit`` uses the support rule above,
+refits amplitudes on the selected lags and prunes refitted groups at the
+same threshold. Older parameter files without this key retain that behavior.
+
+To inspect the regularized solution before those steps, use
+``group_sparse_output_mode penalized`` in the frequency-domain GID branch.
+For example, with a P-relative event of calibrated SH, SV and L data:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   result = RFdecon_event(
+       event, method="group_sparse", min_p_snr=3.0,
+       gid_options={"gid_parameters": {"group_sparse_output_mode": "penalized"}},
+   )
+
+This option keeps every nonzero group on the valid lag grid. It uses
+the same proximal iterations, noise estimate, regularization and output
+shaping. The configured support thresholds remain visible in QC.
+``group_sparse_active_threshold_used`` is zero and
+``group_sparse_refit_attempted`` is false. Setting the two threshold
+parameters to zero in the default mode would still request a refit.
+
+An output with many retained groups may preserve weak arrivals and
+also pass more noise. Inspect signed perturbations, pre-P leakage, and
+independent image repeatability. A smaller residual alone can result
+from fitting more of the observed noise. Compare processed RFs at the
+same bandwidth and check the stop reason in both modes.
+
+
+Comparing a radial RF with a free-surface RF
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Check both the output component and the source component before using
+a published radial RF as a reference. For example, an RF estimated from
+radial motion with a vertical source (R/Z) can contain a strong direct P
+arrival. Free-surface separation puts most of that arrival on the
+longitudinal component L. Comparing the SV output from an L-source solve
+directly with R/Z can therefore penalize successful P removal.
+
+To isolate the output convention, form the radial projection of the
+three-component RF using the inverse of the **same station transform**
+applied to its input, followed by the rotation from geographic to radial
+coordinates. This projection still uses the L source. To test R/Z, run
+the solver again on transverse, radial and vertical inputs with the
+vertical component as the source. The noise estimate and the selection of
+active lags can change in this second solve. In particular, a rotation
+of the final samples cannot reproduce a new nonlinear solve in general.
+
+Keep the P reference, radial polarity, band and shaping conventions
+explicit. Report signed agreement separately for the direct P window and
+the later coda on common time support. A strong match at zero lag alone
+cannot establish how well weak conversions were recovered. Preserve the
+component convention expected by the migration operator.
+
+
+Matching Gaussian and Ricker output wavelets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Receiver-function lag zero describes the response to the source pulse.
+Two archives can have different absolute P picks while placing the
+direct response at the same lag. Read the lag origin and sample interval
+from each processing convention. Check signed direct arrivals before
+comparing the coda. Shifting each trace to maximize its correlation can
+hide timing and polarity errors.
+
+For a reference RF with Gaussian transfer
+:math:`G(f)=\exp[-(\pi f/a)^2]`, the comparison target may be a
+zero-phase Ricker pulse with peak frequency :math:`f_0`. In this
+convention :math:`f` is in Hz and :math:`a` is the Gaussian width
+parameter in inverse seconds. Applying another Ricker directly leaves
+the Gaussian factor in the reference. To replace it, combine the inverse
+and the target shaping in one frequency-domain operation. Up to a
+constant for the chosen wavelet normalization, the multiplier is
+
+.. math::
+
+   H(f)=(f/f_0)^2\exp\left[-(f/f_0)^2+(\pi f/a)^2\right].
+
+Use this expression only for a narrower target with
+:math:`f_0 < a/\pi` and reliable input bandwidth. Set DC to zero,
+preserve phase, pad the record and check the supported lag interval.
+Verify that a Gaussian test pulse maps to the intended Ricker pulse
+at zero lag. Never invert vanishing Gaussian samples in a separate
+unbounded step. As a check, smooth the local Ricker RF with the
+Gaussian and the reference RF with the Ricker. Both then have the
+same combined response. This check does not require inverse filtering.
+
+
+The following example takes one real RF with sample interval ``dt`` in
+seconds. It assumes the reference Gaussian has unit DC gain and scales
+the target Ricker to unit discrete energy. Use the archived width
+convention and a well sampled target. Check edge effects by increasing
+the padding and exclude unsupported lags. The output keeps the input
+sample times, including any fractional offset from zero.
+
+.. code-block:: python
+
+   import numpy as np
+   from scipy.fft import irfft, rfft, rfftfreq
+
+   def gaussian_to_ricker(samples, dt, a, f0):
+       x = np.asarray(samples, dtype=float)
+       if x.ndim != 1 or x.size < 2 or not np.isfinite(x).all():
+           raise ValueError("Expected a finite RF vector")
+       if not np.isfinite([dt, a, f0]).all() or dt <= 0:
+           raise ValueError("Check sampling interval and frequencies")
+       if not 0 < f0 < min(a / np.pi, 0.5 / dt):
+           raise ValueError("Choose a narrower, sub-Nyquist Ricker")
+       n = 2 * x.size
+       f = rfftfreq(n, dt)
+       u = (f / f0) ** 2
+       scale = np.linalg.norm(irfft(u * np.exp(-u), n))
+       if not np.isfinite(scale) or scale == 0:
+           raise ValueError("Target wavelet is unresolved")
+       h = u * np.exp(-u * (1 - (np.pi * f0 / a) ** 2))
+       return irfft(rfft(x, n) * (h / scale), n)[:x.size]
+
+For a zero-lag diagnostic, plot R/Z and Z/Z in station order beside the
+reshaped radial reference. Use a common lag grid without moving peaks.
+Normalize each trace over a fixed long interval for display only. A
+short source window can leave a later, stronger pulse in Z/Z and make
+the direct peak look small. Report how many traces lack a measurable
+positive peak and keep them in waveform comparisons where defined.
+
+
+Checking weak arrivals before changing weights
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A converged solve can still omit weak arrivals. To isolate support
+selection, compare the same record with the same regularization and
+iteration limit, changing only ``group_sparse_active_threshold`` to zero.
+This removes the absolute floor. The scaled quantile still applies.
+Inspect ``group_sparse_active_threshold_quantile_value``,
+``group_sparse_active_threshold_used`` and the final number of active
+groups. The floor and the injected amplitude are in different domains.
+Equal numerical values do not imply a detection boundary.
+
+A paired test can measure transfer through the complete processing chain.
+Add and subtract the same small, delayed copy of the local P wavelet on
+SV outside the source and noise windows. Preserve fractional delays and
+the original sample clock. For injected coefficient :math:`a>0`, compare
+the signed response :math:`(R_+ - R_-)/(2a)` with the expected shaped
+pulse. Also inspect :math:`(R_+ + R_-)/2 - R_0`, where :math:`R_0` is the
+unperturbed RF. A large even response indicates that a single linear
+gain does not describe the perturbation well.
+
+Use the solver's ``output_shaping_wavelet()`` for the reference. The native
+frequency-domain GID impulse response uses a unit L2 norm. If a synthetic
+reference has unit peak instead, correct the gain for that scale before
+interpreting amplitude loss. Keep station and event weights fixed from
+the original data and propagate the ideal pulse through the same geometry.
+
+For three live P-relative MsPASS RFs on the same grid, use
+``rf_probe_response`` to measure a single delay. The inputs can be three
+``Seismogram`` objects in SH/SV/L order or three SV ``TimeSeries`` objects.
+The reference is a ``TimeSeries`` with the **unit-coefficient** shaped
+pulse at the modeled lag, sampled on that same grid. Do not multiply
+the reference by the injected coefficient. The example assumes the
+positive and negative inputs used coefficients +0.02 and −0.02.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_probe_response
+
+   result = rf_probe_response(
+       original_rf, positive_rf, negative_rf, reference_pulse,
+       amplitude=0.02, window=(delay - 8.0, delay + 8.0),
+   )
+
+The closed window is in seconds. No shift or polarity is fitted. For
+reference samples :math:`h` and odd response :math:`D=(R_+-R_-)/(2a)`,
+``gain`` is the signed projection :math:`D^T h/(h^T h)` and
+``relative_error`` is :math:`\|D-h\|_2/\|h\|_2`. The even component
+``relative_even`` reports
+:math:`\|R_+ + R_- - 2R_0\|_2/(2a\|h\|_2)`.
+``npts`` counts the samples used. A gain near one can coexist with
+large waveform error. Check residual energy outside the window
+separately. Repeat with different incident pulse durations. An accurate
+longitudinal self response or agreement with a radial reference does
+not guarantee recovery on SV.
+
+For a nonlinear solver, pass ``one_sided=True`` to also measure the
+projection of each signed change relative to the unperturbed result.
+``positive_gain`` uses :math:`(R_+ - R_0)/a` and ``negative_gain`` uses
+:math:`(R_0 - R_-)/a`. Their mean is ``gain``. Both should be one for
+exact recovery. For example, gains of three and minus one also average
+to one, although the response to the negative injection has the wrong
+sign. Inspect both gains and the even waveform error. A small signed
+projection can hide energy orthogonal to the pulse, which can still
+contribute after migration. Propagate the signed responses and the
+reference pulse on identical paths before interpreting image gains.
+
+To test sensitivity without choosing a conversion time, replay the
+same measured pre-P noise segment with opposite signs in a broad
+post-P interval. Taper the edges. Keep the original pre-P noise
+estimate, source, component rotation, solver settings and sample
+clock fixed. Repeat the full solve separately for each sign, including
+spike selection. Reusing the original spike locations can force a
+linear response and hide instability in sparse support selection.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_perturbation_symmetry
+
+   check = rf_perturbation_symmetry(
+       original_rf, plus_noise_rf, minus_noise_rf, window=(10.0, 180.0)
+   )
+
+Use three live SV TimeSeries or three SH/SV/L Seismograms on one
+P-relative grid. Set the window to match the perturbation and recorded
+support. The odd response is half the difference of the perturbed RFs.
+The even response is their average minus the baseline. The function
+returns their RMS amplitudes and the fraction of total perturbation
+energy in the even response. If neither perturbation changes the
+output, the fraction is undefined and returned as ``None``.
+
+A linear solver gives a zero even response even when its output is
+very noisy. Check both RMS values. A single noise realization cannot
+calibrate a rejection threshold or guarantee better imaging. Test
+injected amplitude recovery separately on unseen earthquakes.
+
+A longer injected pulse can carry more energy at the same coefficient.
+To check whether that changes recovery, construct both probes on the
+original sample grid. Include the taper, shifts and all injected arrivals
+before taking their norms over the actual analysis samples. For nonzero
+short and long probes :math:`s` and :math:`l`, repeat the long injection
+with coefficients :math:`\pm a c`, where
+:math:`c=\|s\|_2/\|l\|_2`. Keep the deconvolution source fixed.
+Pass the positive magnitude ``a * c`` as ``amplitude`` to
+``rf_probe_response`` for that pair. Compare its gain to the original
+long-probe gain to check amplitude dependence. Multiply that gain by
+``c`` to compare the recovered projection with the short probe at equal
+input energy. Also compare energy in the shaping passband. Matching total
+energy leaves the spectra and the relative timing of the arrivals free
+to differ.
+
+For a time-limited source, the last sample needed to observe a full
+replica is its end time plus the conversion lag. A source ending at
+25 s and a conversion at 34 s therefore require data through 59 s.
+An isolated coefficient may still fit inside a shorter analysis window
+because the frequency-domain solver uses an effective inverse-filtered
+wavelet. Its support check cannot establish that the entire physical
+replica was recorded.
+
+Hold the source, noise window, output lag grid and pre-existing data
+fixed when testing a longer analysis window. Shift the source into the
+full available record before cutting either window. Extending a clipped
+probe with zeros can force a compensating spike where its missing echo
+would have arrived. Compare the two responses on common lags. Check
+``gid_analysis_samples`` and the actual last input sample because rounding
+a requested end time can include one extra sample.
+
+Finally compare unperturbed images across disjoint source families and
+adjacent background bands. Better pulse recovery alone cannot establish
+an improvement in the observed image.
+
+
+Can one RF distinguish two models?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A common background cancels in a paired injection test. It can still
+make an individual RF favor the wrong conversion time. Choose two
+physical models before looking at the RF. Compute their signed
+responses at the station's slowness with the same output shaping and
+sample clock. Keep the window fixed across models, data and controls.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_template_scores
+
+   # observed is an SH/SV/L Seismogram or an SV TimeSeries.
+   # Both predictions are P-relative TimeSeries on the observed grid.
+   bounds = (predicted_lag - 8.0, predicted_lag + 8.0)
+   scores = rf_template_scores(observed, nominal, deeper, window=bounds)
+   null = rf_template_scores(crust_only, nominal, deeper, window=bounds)
+
+For observation y and template h, the signed coefficient is their
+inner product divided by the energy of h. The explained fraction is
+the squared cosine with negative projections set to zero. It measures
+shape agreement after fitting a nonnegative amplitude. Contrast is
+the second fraction minus the first. Check the coefficients too.
+Weak noise can have a large cosine. A silent observation returns zero
+fractions and sets ``zero_energy``. A zero template is an error.
+
+A template cosine near +1 means amplitude fitting can make the two
+models nearly indistinguishable. Report ties and weak fits separately.
+Repeat the full processing on a model without the target interface,
+retaining crustal reverberations and representative pre-event noise.
+Include uncertainty in the reference velocity, source and pick. Test
+errors on held-out events before using any decision threshold.
+
 
 QC and interpretation
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1583,6 +2036,24 @@ Useful first-pass fields are:
   regularized objective evaluated after the debiased amplitude update on the
   selected support.  These fields are present only for
   ``deconvolution_type group_sparse``.
+* ``group_sparse_proximal_objective`` and ``group_sparse_relative_duality_gap``
+  describe the last proximal iterate **before** support thresholding or
+  amplitude refitting. Both time- and frequency-domain GID report these
+  fields for group-sparse solves. The existing convergence flag tests
+  the change in objective between iterations. A small change can occur
+  while the iterate still has room to improve.
+
+  For data :math:`y`, kernel matrix :math:`K`, and coefficient groups
+  :math:`x_j`, set :math:`r=y-Kx`. The primal objective is
+  :math:`P=\|r\|_2^2/2+\lambda\sum_j\|x_j\|_2`. The diagnostic maximizes
+  :math:`D=y^T u-\|u\|_2^2/2` along :math:`u=c r` subject to
+  :math:`\max_j\|K_j^T u\|_2\leq\lambda` on the valid lag columns.
+  The reported gap :math:`(P-D)/P` bounds the possible fractional
+  reduction of the objective, up to roundoff. A zero objective gives a
+  zero gap. A large bound can be loose. Even a small bound cannot
+  establish unique spike locations or reliable recovery of a weak
+  phase. Compare shaped waveforms and signed probes as well. This
+  diagnostic does not change the stopping rule.
 * ``ns_gid_gain_max_actual``, ``ns_gid_noise_amplification``, and
   ``ns_gid_effective_bandwidth_fraction`` help audit inverse-operator stability
   for ``deconvolution_type ns_gid``.
@@ -1614,6 +2085,2133 @@ Useful first-pass fields are:
   ``group_sparse_inverse_effective_bandwidth_fraction`` help audit the NS-GID
   inverse branch used internally by ``deconvolution_type group_sparse``.  These
   fields are absent for other GID modes.
+
+From a database event to receiver functions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Start with one processing version of a single earthquake. Use the event
+identifier as stored in MongoDB (often a BSON ObjectId). Read three-component
+records with the station codes and picks on each member. If these fields
+live in normalized collections, join them with the appropriate MsPASS
+normalizers on read or populate them before screening. Inspect read errors
+and compare the returned count with the query count. Indices in the report
+refer to the input ensemble, not to documents discarded during database I/O.
+
+Check raw samples before response removal, detrending, resampling or
+rotation. Any of these steps can obscure a zero-filled gap or a clipped
+peak. Apply ``audit_rf_input`` to each raw ``TimeSeries`` before bundling,
+or to an unfiltered ``Seismogram`` if its rows still represent the
+original channels. Supply a segment covering the processing windows and
+filter margins. Inspect the whole segment, including padded edges.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import audit_rf_input
+
+   query = {"source_id": source_id, "data_tag": "raw"}
+   cursor = db.wf_Seismogram.find(query).sort([("net", 1), ("sta", 1)])
+   raw = db.read_data(cursor, collection="wf_Seismogram")
+   reports = [audit_rf_input(d) for d in raw.member]
+   usable = [i for i, r in enumerate(reports) if r["decision"] == "accept"]
+   for i, report in enumerate(reports):
+       if report["decision"] != "accept":
+           print(i, report["decision"], report["reasons"], report["runs"])
+
+The function leaves data and metadata unchanged. Select the usable
+indices before estimating an event wavelet or applying neighborhood
+weights. Keep the other reports for review. For single-channel inputs,
+require all three channels to pass or resolve their flags before
+bundling. Record the original station and event identifiers with the
+reports when changing member order.
+
+Dead records, known gaps, invalid clocks or samples and entire flat
+components are rejected. The default review flags identify at least one
+second of identical samples on any channel, or at least four consecutive
+equal samples at a channel minimum or maximum. The longest run per
+component and flag uses a zero-based start and an exclusive stop.
+Adjust ``flat_seconds`` and ``extreme_samples`` for the acquisition system.
+Quantization can produce repeated values. Inspect the original counts
+and gap metadata before attributing a plateau to saturation. Filtered
+data can pass this check even when the original counts contained a gap.
+
+The extrema are relative to the supplied record. A larger excursion
+elsewhere can hide a short plateau near P. When checking the direct
+arrival, also audit a separate raw segment around the pick. Compare
+its indices to the start of that segment. This supplemental check
+does not replace the full-record audit. Preserve gap metadata through
+preprocessing. Both this check and ``prepare_rf_event`` recognize
+``has_gap``, ``has_gaps`` and the configured gap key (default ``gaps``).
+
+Matched preprocessing for transition-zone receiver functions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For an existing calibrated event, pass complete instrument-response-
+corrected traces in SH, SV, longitudinal order. The default event
+workflow uses the same P-relative −30 to +120 s data and incident
+wavelet window. It removes a linear trend within that window and applies
+a 5% cosine taper at each edge. The baseline NS-GID and group-sparse
+parameter files use a separate −200 to −30.05 s noise window and 20 Hz
+samples. The noise window uses the same calibrated amplitude units as
+the data. The matched NS-GID preset scans all significant candidates before
+stopping and retains the positive :math:`10^{-4}` improvement floor. An
+ensemble must cover the required windows for each station.
+Use anti-alias filtering before reducing the sample rate.
+
+For raw digitizer counts, supply a StationXML-derived ObsPy inventory
+with the matching channel responses and orientations. Provide the station
+back azimuth in degrees as ``back_azimuth`` and incident slowness in s/km
+as ``p_s_km``. Supply the three channel codes in stored component order
+as ``channels``, or provide a native orientation matrix that can be
+matched uniquely to StationXML. The event workflow uses the full
+instrument response to produce ground velocity, rotates to geographic
+axes and applies the free-surface transformation. It retains station
+metadata and reports failures by original member index.
+
+For native GID it also applies anti-alias filtering before decimating
+to the solver's sample interval. At 40 Hz, leave at least one second of
+raw samples on each side of the required output interval to support the
+filter. Set local surface velocities, metadata keys or pre-filter band
+through ``response_options``.
+
+.. code-block:: python
+
+   from obspy import read_inventory
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   # event is a SeismogramEnsemble read from the raw waveform collection.
+   result = RFdecon_event(
+       event,
+       inventory=read_inventory("stations.xml"),
+       arrival_key="Ptime",
+       min_p_snr=3.0,
+   )
+
+Leave ``inventory`` out when the traces already have the full correction
+and rotation. Check the input component order and direct P polarity.
+The optional ``bandpass`` is applied before the solver-window conditioning.
+An explicit full-record ``detrend`` setting replaces the default linear
+detrend within the solver window. For the previous event defaults, use
+``preprocessing="legacy"``. Calling with a custom GID processor or
+parameter file selects legacy conditioning. A named matched preset
+(``mtz_ns_gid_matched`` or ``mtz_group_sparse_matched``) selects matched
+conditioning through the event API. You can also select it explicitly
+with ``preprocessing="matched"``.
+
+This is the corresponding example for an existing calibrated event.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import prepare_rf_event, RFdecon_event
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+
+   query = {"source_id": source_id, "data_tag": "fst"}
+   cursor = db.wf_Seismogram.find(query).sort([("net", 1), ("sta", 1)])
+   event = db.read_data(cursor, collection="wf_Seismogram")
+   options = dict(arrival_key="Ptime", min_p_snr=3.0)
+   audit = prepare_rf_event(
+       event, data_window=(-30.0, 120.0), wavelet_window=(-30.0, 120.0),
+       noise_window=(-200.0, -30.05), window_detrend="linear",
+       taper_fraction=0.05, **options,
+   )
+   print(audit["status"], audit["indices"], audit["snr"], audit["rejected"])
+
+   # RFdecon_event repeats the screen and checks the GID parameter file.
+   result = RFdecon_event(event, method="ns_gid", source="robust", **options)
+   if result["ensemble"].live:
+       selected = select_receiver_functions(result["ensemble"])
+       if selected.live:
+           db.save_data(selected, collection="wf_Seismogram",
+                        storage_mode="gridfs", data_tag="rf_ns_gid")
+
+For UTC data, ``Ptime`` is the station arrival epoch in seconds. Relative
+clocks must already place P at zero. The routine works on copies. Optional
+detrending applies to each complete component before window extraction.
+For optional zero-phase filtering, pass
+``bandpass=(low_hz, high_hz)``. With a scalar threshold this affects both
+screening and inversion. For two-band detection it only filters the solver
+input. Pass calibrated samples to this filter. A previously filtered trace
+can already contain energy from the direct P in its pre-event window.
+
+With ``preprocessing="matched"``, data and source use the full filtered
+trace. The noise is filtered separately using samples through the end of
+its window, including any earlier available pre-roll. Full-trace detrending,
+if requested, fits a separate trend for that prefix. The noise window
+must end before the data, source and P screening windows, and the prefix
+must be long enough for filter padding. If the screening and native GID
+noise windows differ, each uses a prefix ending at its own last sample.
+The native GID noise window must end before its signal window. Legacy
+conditioning filters the full trace for every crop. In matched mode,
+two-band P detection also filters an independent noise prefix for each
+detection band, including when the solver uses unfiltered data.
+
+The example uses a **linear amplitude ratio** of 3 for demonstration.
+Choose the cutoff with independently reviewed events for the applicable
+passband. Compare retained counts and geographic coverage by event as well
+as the rejection reasons. A high longitudinal P-to-noise ratio alone does
+not establish a detectable SV conversion. Assess the resulting RFs separately.
+
+With the default settings, compare demeaned longitudinal RMS in −2 to +6 s
+with that in −195 to −65 s. Preserve enough data for all solver windows
+as well. The shipped long-window GID preset uses 0.05 s sampling and noise
+starting at −200 s. Supply a margin for off-grid picks. Pass the same configured GID ``engine`` to both functions
+for identical sample interval and window checks during the audit. Resolve duplicates
+before calling if multiple versions exist for one station. The screen
+excludes duplicate station identities and records with unusable samples,
+missing coverage or insufficient P signal before any shared wavelet fit.
+An event with fewer than three survivors by default returns a dead ensemble.
+Keep the report even for these events.
+
+Use ``method="group_sparse"`` for the other station-wise GID solver. Both
+GID modes can share information through the incident wavelet estimate.
+For a joint inversion of SV over the surviving array, provide a modeled
+delay vector for each receiver. For example, store P-relative delay times
+in seconds in the member field ``Ps_times``, evaluated on the same increasing
+depth grid with the appropriate station ray geometry.
+
+.. code-block:: python
+
+   joint = RFdecon_event(event, method="array", comparison_times_key="Ps_times",
+                         **options)
+   print(joint["status"], joint["rejected"])
+   if joint["status"] == "ok" and joint["ensemble"].live:
+       db.save_data(joint["ensemble"], collection="wf_TimeSeries",
+                    storage_mode="gridfs", data_tag="rf_joint_sv")
+
+This path returns scalar SV receiver functions in a ``TimeSeriesEnsemble``.
+It uses pre-P SV noise for automatic penalty estimation when no group
+penalty is supplied. Use equal-length noise and SV windows for that option.
+Check ``review_nonconvergence`` results before use. The three-component
+RF selector below needs the longitudinal component and
+cannot be applied directly to these scalar outputs.
+
+Effective passband for local-source GID
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use the optional ``effective_band`` mapping with local-source NS-GID or
+group sparse. MsPASS selects a contiguous passband for each trace from
+the longitudinal P and pre-P noise power spectra. Set the search limits in
+Hz and choose a P-centered window that resolves the frequencies of
+interest. Use the same window and threshold when comparing algorithms.
+A prolonged window can include receiver or path coda, so review its
+contents before using it as evidence about the source pulse.
+
+.. code-block:: python
+
+   def deconvolve_with_measured_band(event):
+       return RFdecon_event(
+           event, method="group_sparse", source="local", min_p_snr=3.0,
+           effective_band=dict(
+               limits_hz=(0.04, 0.30),
+               signal_window=(-8.0, 24.0),
+               min_power_snr=3.0,
+           ),
+       )
+
+   results = events.map(deconvolve_with_measured_band)
+
+The default spectral window is −4 to +20 s. It must fit inside the source
+window. The noise interval must end before it and provide at least one
+equal-length segment. The power test uses adjacent bins on the unpadded
+Fourier grid. The original window duration limits low-frequency
+resolution. The optional ``min_bandwidth_hz`` sets an additional minimum
+width. A high power ratio by itself provides no evidence for a conversion
+in SV.
+
+The initial P screening remains on the unfiltered input to this step.
+The selected zero-phase Butterworth filter is applied to all three
+components. With matched preprocessing the independently filtered noise
+prefix also supplies the native solver's noise window. Its
+``low_hz`` and ``high_hz`` are filter corners with transition regions.
+The output shaping wavelet is a separate choice. For a controlled
+benchmark, ``effective_band={"mode": "fixed", "limits_hz": (low, high)}``
+records an externally supplied band without spectral measurement.
+A fixed ``bandpass`` and ``effective_band`` are mutually exclusive.
+
+Use ``result["diagnostics"]["effective_band"]`` to review input-indexed
+reports, including rejected traces and actual spectral windows. Each
+accepted RF carries its own report in ``RF_effective_band``. Keep this
+metadata with the RF for frequency-dependent downstream selection.
+
+Cross-fitted incident waves and three-dimensional moveout
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+These experimental options leave the standard local-source workflow unchanged.
+Use a single calibrated SH/SV/L event with a common direct-P time reference.
+Supply east and north coordinates in km in each member's ``rf_xy_km`` metadata.
+Keep the entire available event aperture together through source estimation,
+even if only a subset of receivers will later contribute to an image.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   def incident_rf(event):
+       return RFdecon_event(
+           event, method="group_sparse", source="incident", min_p_snr=3.0,
+           wavelet_options=dict(bandwidth_km=180.0, coda_end=30.0),
+       )
+
+   results = events.map(incident_rf)  # one event per Dask Bag element
+
+The incident estimator aligns direct P pulses from other station folds.
+A spatially weighted stack of aligned longitudinal traces predicts the
+local pulse and early coda. The held receiver's own direct P sets only
+a signed gain. By default, the absolute cosine similarity of the demeaned
+direct pulses must reach 0.5 (``min_direct_correlation``). The RMS of the
+fitted pulse must equal or exceed the pre-P noise RMS (``min_direct_snr=1``).
+These checks prevent a nearly orthogonal fit from amplifying the RF.
+Set ``calibrate_gain=False`` to bypass fitting and both checks for a blind prediction,
+or ``include_coda=False`` for a direct-P control. Both are wavelet options.
+Screen the station diagnostics under ``result["diagnostics"]["wavelet"]``.
+The predicted lag is relative to the training template. Do not apply it
+a second time to a P-relative RF. Insufficient training support rejects
+the station unless ``unsupported="local"`` is explicitly requested.
+
+To incorporate three-dimensional propagation **inside the array inverse**,
+pass a station-keyed Ps delay table as the comparison-time callable.
+The following example assumes live, quality-screened members with
+``source_id``, ``net``, ``sta``, ``site_lat``, ``site_lon``, ``baz``
+(back azimuth in degrees) and ``p_s_km`` (horizontal slowness in s/km).
+The model arrays are ordered by increasing depth, latitude and longitude.
+Use fractional perturbations relative to the chosen radial reference.
+For inputs in percent, divide by 100 once.
+
+.. code-block:: python
+
+   import numpy as np
+   from obspy.taup import TauPyModel
+   from mspasspy.algorithms.rf_ps import PsRayTable
+   from mspasspy.algorithms.rf_ray3d import SphericalPerturbationGrid
+
+   model = SphericalPerturbationGrid(z_km, lat_deg, lon_deg, dvp, dvs)
+   reference = TauPyModel("iasp91").model.s_mod.v_mod
+   trials = np.arange(5., 701., 5.)
+   table = PsRayTable.trace(
+       event, model, reference.evaluate_below, trials,
+       radial_knots=reference.layers["top_depth"],
+   )
+   result = RFdecon_event(
+       event, method="array", source="incident", min_p_snr=3.0,
+       wavelet_window=(-8., 32.), comparison_times_key=table,
+   )
+
+Select a supported depth interval before solving. Inspect ``table.rays["valid"]``,
+``fill_p`` and ``fill_s``. Missing model cells have zero fractional perturbation.
+A failed or turning ray has no predicted conversion time and cannot be used
+in the inverse. The integration fixes the incident phase gradient at each
+trial depth and bends both receiver-side legs. It does not solve the
+source-to-array elastic wave equation or remove local multiples.
+
+For a successful fit, ``result["diagnostics"]["array_indices"]`` maps the
+reflectivity rows back to the input members. Use these indices to select
+the matching ``table.rays["lat"]`` and ``table.rays["lon"]`` conversion
+coordinates for each trial depth. The returned time-domain RFs already
+use the modeled arrival times. Avoid applying the same delay twice.
+For large surveys, cache model readers on workers and reuse precomputed
+ray tables. Compare disjoint source families and directions before
+interpreting improved image coherence as evidence of relief.
+
+Selecting spikes across earthquakes with local L wavelets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``RFdecon_fresnel_events`` when different earthquakes illuminate the
+same volume. Each receiver keeps its own longitudinal wavelet. The
+experimental solver pools evidence for a conversion across nearby Ps
+piercing points at each trial depth. A low-frequency band samples a
+wider neighborhood than a high-frequency band. The RF amplitude is
+estimated from that receiver's SV data. No station stack replaces L.
+
+The default bands are 0.025–0.06, 0.06–0.12 and 0.12–0.22 Hz. The
+circular footprint uses half a cycle of extra receiver-leg travel time
+at each geometric band center. With wavelength ``w`` and propagation
+length ``L`` in km its radius is ``sqrt(L*w + w*w/4)``. By default the
+code approximates length by depth and uses 5 km/s for S velocity.
+Pass ``solver_options`` to supply other bands, a shear speed or a
+station-by-depth array of receiver-leg lengths (``path_length_km``).
+This approximation omits finite-frequency scattering and focusing.
+
+At each depth up to four nearby stations per other earthquake contribute
+to an event average. The target earthquake is excluded from this step.
+The resulting signed scores stay fixed while the solver iteratively
+updates each local residual and refits its selected amplitudes. By
+default at least three other earthquakes must contribute to support
+a weak pick. Strong local picks can survive without neighbors. Check
+``result["diagnostics"]["fit"]["event_counts"]`` for actual support.
+If fewer than four earthquakes reach a tile, the joint result reduces
+to the local control with the default settings.
+
+To put spatial coherence directly into the objective, set
+``solver_options={"solver": "group_sparse"}``. Each frequency band fits
+the signed coefficients of local L wavelet convolutions to the bandpassed
+SV observations. The data terms are scaled by the pre-P matched-filter
+root mean square. A group penalty across frequency bands favors a common set of
+depths while allowing amplitudes to vary by band. A separate sparse
+penalty within each band can be lowered for the sign supported by both
+the receiver and other events. The maximum fractional discount is
+``coherence_strength``. The donor stack must exceed ``threshold`` with
+at least ``min_events`` contributing events in that band's footprint.
+``sparse_lambda`` scales the within-band and group penalties together.
+These settings are experimental and depend on the available independent
+illuminations and temporal bandwidth.
+
+Set ``band_support`` to a boolean matrix of records by bands to constrain
+the objective and donor evidence to externally vetted passbands.
+Record order follows the original event ensembles before screening.
+A band with no valid ray contributes no coefficient. An event with
+no other eligible events uses the local objective. The fit returns
+signed ``band_reflectivity`` and ``local_band_reflectivity`` arrays.
+The RF time series combines these coefficients with weights proportional
+to the band-specific local squared wavelet norm after noise scaling.
+Check ``sparse_converged``, ``sparse_iterations`` and
+``sparse_kkt_residual`` in diagnostics before comparing images. Their
+columns identify the joint and local fits. These values are also stored
+in the corresponding RF trace's ``RF_fresnel`` metadata. The default
+limit is 1500 proximal iterations. The stationarity residual checks
+all trial depths and is normalized by the larger of the absolute peak
+data correlation and the largest group penalty. For a controlled
+comparison, inspect flags in each arm on the same event and station
+support.
+
+Prepare one calibrated SH/SV/L ``SeismogramEnsemble`` per earthquake
+using the database workflow below. For each event, compute a
+``PsRayTable`` as above on the same increasing trial depths. Precomputed
+tables must also include ``rays["depth"]`` in km. Select a common interval
+supported by the data and the ray model. Searching only short intervals
+around expected discontinuities would bias the result.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_fresnel_events
+
+   def solve_tile(batch):
+       # Each item is a native event paired with its own ray table.
+       events, tables = zip(*batch)
+       result = RFdecon_fresnel_events(events, tables, shaping_frequency=0.125)
+       return result["ensembles"], result["local_ensembles"]
+
+   # Each Dask Bag element contains one spatial tile in one validation fold.
+   paired_results = batches.map(solve_tile)
+
+Keep each batch small enough to fit on a worker. Include a spatial halo
+for the widest Fresnel zone and write only the core receivers of a tile.
+The local control uses the same input traces and trial grid with no
+cross-event support. The shaping frequency in Hz controls the rendered
+RF. It does not set the frequencies used to detect spikes.
+
+Spatial regularization on the native lag grid
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``RFdecon_group_sparse_events`` with the same event ensembles and
+``PsRayTable`` objects to keep the FrequencyDomainGID group-sparse
+dictionary. The standard RFdecon_event options control QC, local source
+and noise windows, regularization and shaping. Both output lists
+contain three-component RFs on matching input stations and clocks.
+
+Bandpass copies of SV, L and pre-P SV noise estimate signed matched
+projections at trial Ps times. Other earthquakes contribute through
+frequency-dependent Fresnel footprints around the conversion points.
+A compatible local sign and a minimum fold of other earthquakes are
+required to lower the penalty at the corresponding native sample.
+The relative penalty is centered on supported lag samples so their mean
+remains one. Gaps and lags without ray or donor support retain unity.
+The bandpass copies enter only this penalty calculation. The native
+objective uses the original waveforms and the same convolution
+dictionary, lambda selection and output shaping as the local control. Trial
+depths limit where spatial evidence can adjust the penalty. The native
+solve still includes its original near-zero lags for the direct P.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
+
+   def solve_native_tile(batch):
+       events, tables = zip(*batch)
+       return RFdecon_group_sparse_events(
+           events,
+           tables,
+           min_p_snr=3.0,
+           spatial_options={
+               "bands": ((0.064, 0.085), (0.085, 0.12)),
+               "min_events": 2,
+               "coherence_strength": 0.5,
+           },
+       )
+
+   results = batches.map(solve_native_tile)
+
+Use independent direction folds to test repeatability. Each task
+conditions local evidence only on the other events supplied to that
+task. Trial depths should span the available lag range without targeting
+specific reflectors. Trace metadata ``RF_spatial_group_sparse`` records
+the scale range, native status and any fallback to the local waveform.
+The usual native ``RFdecon_properties`` includes the convergence diagnostics.
+``result["indices"]`` maps the two outputs back to their original event and
+member order, and ``result["rejected"]`` names any records lost during the
+unweighted solve. Geometry mismatches can be tested by permuting only the
+conversion-point coordinates within each event while leaving lag predictions
+and actual receiver locations fixed.
+
+
+For validation, separate earthquake families and incident directions
+**before** constructing batches. Never share evidence or select settings
+using the withheld data. Compare with independently deconvolved traces
+from the other partition, including single-station NS-GID and group
+sparse estimates. A common propagation correction can raise map
+correlation even when the depth disagreement is unchanged. Check both
+metrics, station permutations, and synthetic flat-interface controls.
+Only the grid-based ``RFdecon_fresnel_events`` omits arrivals outside
+the trial interval. For example, it omits direct P when the trial grid
+starts at mantle depths.
+
+Signed sensitivity kernels
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Supply a SensitivityKernelTile as the sensitivity_kernel spatial option to
+use signed wave-equation derivatives. Its original trace identities follow
+the order of the event ensemble members, using the metadata keys and order
+of each PsRayTable. Its depth and frequency axes match the solver. Jacobian
+rows use C order (trace, band, depth). Columns describe RF measurements
+per one prior standard deviation of a boundary or volume parameter.
+Use the same reference, windows and units for the innovations, noise and
+Jacobian.
+
+For a small tile, assemble the signed boundary Jacobian from wavefield
+perturbations and compute RF innovations as follows.
+
+.. code-block:: python
+
+   import numpy as np
+   from scipy.sparse import csr_matrix
+   from mspasspy.algorithms.rf_kernel_measurement import RFKernelMeasurement
+   from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile
+
+   measurement = RFKernelMeasurement(reference, dt, lags, bands)
+   innovation = measurement.measure(observed) - measurement.measure(reference)
+   boundary = csr_matrix(np.column_stack([
+       measurement.tangent(delta).ravel() for delta in boundary_wavefield_deltas
+   ]))
+   tile = SensitivityKernelTile(
+       boundary, innovation, noise_scale, identities, bands, depths,
+       volume=volume_jacobian,
+   )
+   result = RFdecon_group_sparse_events(
+       events, tables, min_p_snr=3.0, spatial_options={"sensitivity_kernel": tile}
+   )
+
+Each wavefield perturbation above is scaled by its parameter prior standard
+deviation. Build the optional volume Jacobian in the same measurement units.
+A misfit gradient includes a particular residual. Supply measurement
+derivatives before contraction with a residual. Estimate positive noise
+standard deviations in the measurement coordinates and use NaN innovations
+for unavailable rows.
+
+For each band, condition the target boundary prediction on innovations
+at other events' conversion points within the Fresnel radius. Donor
+covariance includes volume uncertainty and distance-tapered independent
+measurement noise. The target score divides the signed prediction by a
+standard deviation containing target noise, posterior boundary
+uncertainty and the full target volume prior variance. The latter
+is conservative when donors constrain the target's volume response.
+Agreement with the target innovation sign sets the evidence before the
+relative penalty is centered on supported native lags. The threshold is in standardized prediction
+units. Use separate tiles for independent direction folds. The
+linearization is conditional on the supplied reference and uncertainty
+model. The prior and reference should be fixed independently of the
+target observations. A displacement sensitivity can peak on either side of the
+absolute phase arrival. To guide spike placement for a displaced phase,
+use the held-out model with a signed reference RF described below.
+
+For DGRtm regional velocity gathers, use
+``mspasspy.algorithms.rf_dgrtm.DGRtmRFMeasurement``. Supply calibrated
+``(time, station, 3)`` velocity, with stations in the exact deck order
+and components up, east and north. Set ``horizontal_slowness=(pe, pn)``
+for radial and vertical, or specify a fixed two-row rotation that maps
+the native frame to the RF numerator and denominator. The default FFT
+length is twice the record length.
+
+``measurement.objective(observed_rf, precision=1.0)`` returns the
+weighted objective and a C-contiguous float64 receiver dual, in the
+same order as the input velocity. The adjoint uses both RF components
+and the transpose of the rotation. On the native saved time grid the
+dual is ready for the elastic replay. If preconditioning or resampling
+maps the native velocity to the supplied reference, apply its transpose
+before writing the dual. Use the same RF measurement and fixed
+reference water level when preparing the observed RF. The native
+DGRtm shape and material gradients then include this receiver pullback.
+For nonlinear iterations, use ``measurement.relinearize(velocity)`` to
+obtain a new prediction, tangent and adjoint at the updated gather.
+The measurement grid, rotation and original reference water level are
+reused. Pass the same precision to each objective evaluation.
+
+To use independently predicted RFs instead of an explicit Jacobian,
+supply a ``HeldOutRFModel`` from ``mspasspy.algorithms.rf_sensitivity``
+as the ``model_prediction`` spatial option. Provide signed observed and
+predicted innovations relative to the same reference RF, combined error
+standard deviations, original row identities, bands, depths and Ps lags
+including the ray-table corrections. Declare the training events and the
+independent event count per prediction. The training set must exclude
+every live target event, including records dropped by later quality
+control. A single target ensemble can use the model if the per-sample
+count reaches ``min_events``. The model supplies penalty evidence only.
+The inversion still uses the observed station waveform and its own L
+component. Supply either model predictions or sensitivity kernels.
+
+For a single target event the measurement arrays have shape
+``(station, band, depth)``. Both innovations use the same
+``RFKernelMeasurement`` object as the reference. The model contributes
+less evidence as the local innovation approaches zero in noise units.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
+   from mspasspy.algorithms.rf_sensitivity import HeldOutRFModel
+
+   reference_rf = measurement.measure(reference)
+   tile = HeldOutRFModel(
+       innovations=measurement.measure(observed) - reference_rf,
+       prediction=measurement.measure(modeled) - reference_rf,
+       noise_scale=combined_standard_deviation,
+       identities=tuple(
+           tuple(member[key] for key in table.keys) if member.live else None
+           for member in event.member
+       ),
+       bands=bands,
+       depths=table.rays["depth"],
+       lags=table.rays["lag"] + table.rays["dt"],
+       training_events=training_source_ids,
+       event_count=independent_counts,
+       reference_rf=reference_rf,
+       phase_depths=reference_horizons_km,
+   )
+   result = RFdecon_group_sparse_events(
+       [event], [table], spatial_options={"model_prediction": tile}
+   )
+
+For displaced phases, choose ``reference_horizons_km`` from the background
+model before fitting. Use distinct positive depths on the trial grid.
+Supply signed reference RFs in the same units as the innovations.
+Within each connected phase window, both the mean whitened
+forecast power and the reduction in whitened residual power must exceed
+one noise variance. The smaller excess controls the discount through
+``excess / (excess + threshold**2)``. These are window means and use no
+assumption of independent lags.
+
+A projection of the absolute forecast onto the signed reference sets
+the arrival location. The adapter lowers the penalty where the observed
+phase has consistent polarity. Overlapping phase windows use the largest
+supported discount. Missing samples and unsupported horizons retain
+unit weight. The window spans half the longest passband period around the
+reference lag on each side. Omit both arguments only for direct scattering
+with zero reference signal.
+
+The example assumes the waveforms and the ray table follow the original
+event member order and that the model was trained on the declared
+source IDs before predicting the target.
+
+Process calibrated events with Dask
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use one input query per earthquake and one processing version for the survey.
+The example assumes a connected MsPASS client and a batch of MongoDB event
+identifiers in ``source_ids``. Each input member is a response-corrected
+SH/SV/L seismogram with ``source_id``, ``net``, ``sta`` and the UTC P pick
+``Ptime``. For P-relative data, omit ``arrival_key`` and align P to zero
+before saving. The matched native GID presets use an output Ricker peak
+of 0.125 Hz. Each station needs calibrated samples from at least P−200
+to P+120 s. Include additional margins on the raw data for response
+removal, anti-alias filtering and off-grid arrivals.
+
+.. code-block:: python
+
+   from distributed import wait
+   from mspasspy.algorithms.rf_event import RFdecon_event
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+   from mspasspy.io.distributed import read_distributed_data, write_distributed_data
+
+   def deconvolve(event):
+       return RFdecon_event(event, method="ns_gid",
+                            arrival_key="Ptime", min_p_snr=3.0)
+
+   def summarize(result):
+       return {
+           "status": result["status"],
+           "n_solved": len(result["indices"]),
+           "rejected": result["rejected"],
+       }
+
+   def select(result):
+       return select_receiver_functions(result["ensemble"],
+                                        include=("accept", "review"))
+
+   client = mspass_client.get_scheduler()
+   db = mspass_client.get_database()
+   events = read_distributed_data(
+       [{"source_id": key} for key in source_ids], db,
+       collection="wf_Seismogram", data_tag="fst", scheduler="dask",
+       sort_clause=[("net", 1), ("sta", 1)],
+   )
+   solved = client.persist(events.map(deconvolve))
+   wait(solved)
+   reports = client.compute(solved.map(summarize)).result()
+   selected = solved.map(select).filter(lambda event: event.live)
+   write_distributed_data(
+       selected, db, collection="wf_Seismogram", data_are_atomic=False,
+       storage_mode="gridfs", data_tag="rf_ns_gid_001", dask_client=client,
+   )
+
+Use bounded batches so worker memory can hold their solved ensembles. Save
+the summaries alongside the ordered query list, and use a unique output tag
+per run. Apply your interpretation criteria to retained review records.
+
+Estimate an event source window
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When a later source pulse is stronger than the first P arrival, a short
+source window can leave that pulse in the RF. Inspect the incident
+longitudinal component across stations before changing the window.
+The optional estimator below proposes a common end time for one event.
+Each station still supplies its own source samples in local mode.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event, estimate_rf_source_duration
+
+   screen = dict(min_p_snr=3.0, arrival_key="Ptime")
+   estimate = estimate_rf_source_duration(event, **screen)
+   if estimate["status"] == "ok":
+       window = estimate["window"]
+       result = RFdecon_event(
+           event, method="ns_gid", source="local",
+           wavelet_window=window,
+           gid_options={"gid_parameters": {"wavelet_window_end": window[1]}},
+           **screen,
+       )
+
+Use the same screening and arrival metadata when processing a
+``SeismogramEnsemble`` read from a database. For P-relative data omit
+``arrival_key``. The window must match both the event preparation and
+the native GID configuration. The estimate describes which stations
+contributed to the duration. The solver screens the original ensemble
+again and reports its own input indices and rejections.
+
+The estimator measures longitudinal power in five-second intervals.
+It subtracts the pre-P median from the samples, then estimates background
+power from the larger of the median bin powers over −195 to −15 s and
+100 to 120 s. The first bin end containing 90 percent of cumulative
+positive excess energy from 0 to 100 s gives a station duration.
+The event end is the upper median duration plus five seconds, limited
+to 20 through 100 s. The start remains at −5 s.
+
+For a successful NS-GID or group sparse solve, check whether a
+conversion of interest could contain the complete source waveform.
+Use its modeled delay at each input station, in seconds relative to P.
+The example keeps the original ensemble indices, including when
+preparation rejected some stations.
+
+.. code-block:: python
+
+   if estimate["status"] == "ok":
+       for row in result["diagnostics"].get("stations", []):
+           if row["status"] != "ok":
+               continue
+           i = row["index"]
+           limits = row["full_source_lag_range_s"]
+           delay = modeled_delays[i]
+           covered = limits is not None and limits[0] <= delay <= limits[1]
+           print(i, limits, covered)
+
+Here ``modeled_delays`` contains one predicted delay per original member.
+The lower bound is the analysis start minus the wavelet start. The upper
+bound is the difference of their last sample times. Both use the actual
+sample grids of the final solve, including a retry. A single possible
+delay has equal bounds. Missing or invalid timing information or a
+source longer than the analysis interval yields ``None``. The diagnostic
+does not reject the station. Partial coverage may still include most of
+the source energy, and full coverage alone cannot establish RF quality.
+
+Inspect ``estimate["median_early_energy_fraction"]`` before comparing
+source windows. For each contributing station, the estimator subtracts
+the same pre-P longitudinal median and divides energy from −5 to 20 s
+by energy from −5 s to the proposed event end. These are sums of
+squared samples on closed intervals, without subtracting a noise floor.
+The station value is ``estimate["stations"][index]["early_energy_fraction"]``,
+where ``index`` refers to the original ensemble. The event summary is the
+ordinary median of defined station values. A zero denominator leaves the
+station fraction undefined. Without a usable event window or any defined
+fractions the summary is ``None``.
+
+A low fraction means that an early-only copy of the incident pulse
+omits much of the energy in the proposed window. Compare transfer of
+both short and extended pulses with the same station coverage and
+record the energy retained after shifting each probe. A fraction of one
+is automatic when the proposed end is 20 s. The fraction neither assigns
+a phase to late energy nor measures conversion quality. It does not
+change the source window or reject stations.
+
+A window reaching the upper limit can contain PP or other phases.
+A long window can also suppress shorter conversions. Compare matched
+short and long controls, inspect the full longitudinal peak, and test
+weak-signal recovery independently of zero-lag agreement. This estimate
+does not pick seismic phases or change the default source window.
+
+
+Retry stations that reach an iteration limit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A station flagged for nonconvergence may need a longer solve. With
+frequency-domain NS-GID or group sparse, set ``retry_max_iterations``
+to an integer greater than the configured limit. The example uses the
+same event and screening options as above. The limits are illustrative.
+
+.. code-block:: python
+
+   result = RFdecon_event(
+       event, method="ns_gid", source="robust", **options,
+       gid_options={"gid_parameters": {"maximum_iterations": 200}},
+       retry_max_iterations=800,
+   )
+   diagnostics = result["diagnostics"]
+   print(diagnostics["retried_indices"])
+   for row in diagnostics.get("stations", []):
+       if "initial_qc" in row:
+           print(row["index"], row["initial_qc"]["gid_stop_reason"],
+                 row["status"], row.get("qc", {}).get("gid_stop_reason"))
+   if result["ensemble"].live:
+       selected = select_receiver_functions(result["ensemble"])
+
+For group sparse, set ``method="group_sparse"`` and use
+``group_sparse_max_iterations`` in the parameter dictionary. A retry
+starts over once from the same prepared station data and source wavelet.
+The event screen and shared wavelet fit run only once. The supplied
+processor keeps its original iteration limit. By default no retry occurs.
+
+Only the native iteration-limit stop triggers a retry. Other stops,
+including a spike limit, do not. The indices refer to the original
+ensemble. Use the final solver diagnostics and waveform for selection.
+A second limit still calls for review. Check ``result["rejected"]``
+for failures. An increase in accepted stations can restore coverage
+without improving the image.
+
+
+Verify the instrument response before rotating
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A stored channel response or a nonunit ``calib`` value alone does not
+establish that a record has been deconvolved. Check the processing history
+of each input component before bundling. In particular,
+``ApplyCalibEngine.apply_calib`` scales samples by the inverse instrument
+sensitivity with a unit conversion. Frequency-dependent amplitude and
+phase can remain in those samples.
+
+For each original component, check the network, station, location and
+channel codes, sample rate, orientation and validity interval against
+the actual response payload as well as the database index. An epoch
+must cover the entire window being corrected. If location or sample rate
+disagrees, set the trace aside until the channel can be identified.
+Retain the three source channel IDs and response epochs when saving the
+processed seismogram. A single gain on the bundled record cannot describe
+three different instruments.
+
+When full response removal is needed, start from the original counts and
+apply each channel's response with consistent physical output units,
+tapering and a suitable frequency prefilter before rotating to geographic
+components. For samples already scaled by inverse sensitivity, account
+for that scaling exactly once. Applying the full inverse directly to
+gain-corrected samples can apply sensitivity twice. A response common to
+all three axes commutes with rotation, but equality of nominal gains
+alone does not establish equality of complex responses.
+
+For a paired comparison, fix the station set, time grid, detrending,
+taper, frequency prefilter, target units, rotation and RF solver settings.
+Apply the same prefilter to the gain-only reference. Record convergence
+and compare waveforms and RF coda separately. Reconstruct geographic
+components for migration with the inverse of the transform actually used
+to generate each RF.
+
+Checking direct P in two frequency bands
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A large short-period arrival can coexist with poor signal in the band
+used for the RF. To check both, replace the scalar threshold with a
+``PDetectionConfig``. The following example assumes an already calibrated,
+anti-aliased and free-surface transformed event. The frequency bands are
+illustrative. Choose them for the source, instrument and desired RF.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_p_detection import PDetectionConfig
+
+   detector = PDetectionConfig(target_band=(0.05, 0.25),
+                               timing_band=(0.5, 3.0), min_ratio=2.0)
+   settings = dict(arrival_key="Ptime", detrend="linear", p_detection=detector)
+   audit = prepare_rf_event(event, **settings)
+   for i, report in audit["p_detection"].items():
+       print(i, report["decision"], report.get("reason"),
+             report.get("target"), report.get("timing"))
+   result = RFdecon_event(event, method="group_sparse", source="robust",
+                           preprocessing="legacy",
+                          **settings)
+
+For archives that store UTC picks under ``arrival_time``, select P records
+with ``iphase="P"`` and set ``arrival_key="arrival_time"``. Query the actual
+processing tag if present. Check that the input is already in SH, SV, P
+order. For cardinal ENZ inputs, apply the current native free-surface
+transformation using the local propagation direction away from the source.
+Convert back azimuth in degrees to radians before evaluating trigonometric
+functions. Historical transforms can have different P/SV coupling.
+Compare direct P leakage using the same independently selected stations
+before trusting a previously transformed collection.
+
+The detector works on temporary copies of the longitudinal trace after
+optional detrending and before any solver filter. It applies a third-order
+Butterworth bandpass forward and backward to the full record for each band.
+Leave margins around the measurement windows. Zero-phase filtering can
+spread energy before the arrival, especially at low frequencies. Keep the
+noise window well separated from P and inspect matched pre-P control windows.
+
+Within each band, the detector compares demeaned P RMS to the median
+demeaned RMS of contiguous nonoverlapping noise blocks of equal sample
+count. It uses all complete blocks starting at the noise window's first
+sample, discards the remainder and requires at least six blocks. P RMS must
+exceed both the largest background RMS and ``min_ratio`` times the median.
+A long or transient-contaminated noise window can make the test stricter.
+
+Both bands passing gives ``accept``. One passing gives ``review``, excluded
+from the beam and inversion unless ``include_review=True``. Neither passing
+or an unmeasurable band gives ``reject``. Inspect ``rejected`` for structural
+failures before detection. The indexed reports are also available under
+``result["diagnostics"]["p_detection"]`` and on retained members in
+``RF_p_detection``. A subsequent solver failure can still remove a member.
+The two bands can be correlated. These decisions neither estimate a false
+alarm probability nor establish SV quality or migration resolution.
+
+Automatic screening of receiver functions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Run receiver-function screening after deconvolution and before stacking or
+migration. The screen expects a P-relative three-component receiver function
+with transverse, SV, and longitudinal (P) components in that order. Use the
+same preprocessing, sampling, and output shaping across records intended for
+the same image.
+
+Inspect a single ``Seismogram`` using ``rf_quality`` and select from a
+``SeismogramEnsemble`` using ``select_receiver_functions``. The ensemble
+selector preserves the input order and returns copies of the selected members.
+Use ``include=("accept", "review")`` to keep borderline members for inspection,
+or ``include=("accept", "review", "reject")`` to retain a complete annotated
+audit. The result is marked dead if the input ensemble is dead or if no live
+member remains. Selection preserves member live states.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import (
+       rf_quality,
+       select_receiver_functions,
+   )
+
+   # rf is one deconvolved Seismogram. rf_ensemble contains deconvolved members.
+   assessment = rf_quality(rf)
+   print(assessment["decision"], assessment["reasons"])
+   selected = select_receiver_functions(rf_ensemble)
+   review_set = select_receiver_functions(rf_ensemble, include=("review",))
+   for member in selected.member:
+       print(member["RF_quality"]["score"])
+
+Available solver diagnostics are read from ``RFdecon_properties``. Pass
+``solver_qc_key="FrequencyDomainGIDDecon_properties"`` when using the direct
+frequency-domain GID wrapper with its default metadata key. Specify the custom
+solver key if the deconvolution used one. The waveform checks also work
+without solver metadata. Use ``score_rf`` to assess a three-by-N NumPy array
+with a known P-relative time origin and sample interval.
+
+The report contains a schema version, decision, a score between zero and one,
+reason codes, measured diagnostics, and the configuration used. Keep the
+metrics and reasons with the score when auditing selections. The score is the
+mean of three terms. With absolute P lag :math:`a`, lag limit including the
+half-sample tolerance :math:`a_0`, longitudinal energy concentration
+:math:`c`, pre-event SV leakage :math:`r`, and leakage limit :math:`r_0`, the
+terms are :math:`1/(1 + a/a_0)`, :math:`c`, and :math:`1/(1 + r/r_0)`.
+The score ranks these waveform diagnostics. Decisions come from individual
+checks, and solver flags can send a record to review at any score.
+
+The default checks use these measurements.
+
+* The direct-P lag is the time of the largest absolute longitudinal sample
+  within ±2 s of zero. A lag more than 0.75 s from zero, with a half-sample
+  tolerance, calls for review.
+* The longitudinal energy concentration is the energy within ±0.80 s of zero
+  divided by the energy within the ±2 s search window. An energy fraction
+  below 0.55 calls for review.
+* The pre-event SV leakage is the RMS amplitude from −8 to −2.5 s divided by
+  the absolute longitudinal peak in the P search window. A ratio above 1.0
+  calls for review. The report also gives the pre-zero fraction of total SV
+  energy for inspection.
+* Solver metadata, when available, adds fit and convergence diagnostics.
+  Residual energy above 0.90 of the starting energy or a solver that stops
+  at its iteration limit calls for review. Reported nonconvergence also
+  calls for review. A supplied residual fraction that is nonfinite, negative,
+  or otherwise invalid also calls for review when the residual check is
+  enabled. An absent optional residual field leaves the waveform checks
+  active. Set ``max_residual_energy_fraction=None`` in ``RFQualityConfig`` to
+  disable residual flags. Fit fractions depend on the operator and its
+  windows, so compare them within a common setup.
+* Three consecutive identical samples with the largest absolute amplitude in the
+  direct-P search can indicate clipping.
+  Inspect the traces flagged by this check, particularly when acquisition or
+  export quantizes amplitudes.
+* ``possible_zero_fill`` calls for review when all three components are
+  exactly zero for at least one second in the interior of the record, with
+  abrupt edges on both sides in at least two of the same components.
+  Each edge sample next to the zero run must reach 30% of the peak amplitude
+  in its local context and exceed six times that context's median absolute
+  first difference. Each context spans about half a second and uses at least
+  three samples. The flag leaves the waveform score unchanged. Edge padding,
+  tapered gaps, and gaps with residual values can escape detection.
+  A valid sparse result can also meet the rule. Consult source gap
+  information before discarding a flagged trace.
+
+Inspect the source response over the full RF as well as near P. For
+example, a strong later packet outside the source window can dominate
+the longitudinal RF even if the local P-window peak is well centered.
+For a P-relative three-component RF, inspect these diagnostics before
+choosing a different source interval:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_quality
+
+   report = rf_quality(rf)
+   metrics = report["metrics"]
+   print(metrics["longitudinal_global_peak_lag_s"],
+         metrics["longitudinal_global_peak_sign"],
+         metrics["longitudinal_p_to_global_peak"])
+
+The first two values locate the largest absolute longitudinal sample
+in the entire supplied RF and report its sign. Ties favor the sample
+nearest zero. The third value divides the absolute peak in the P search
+window by the global absolute peak. It ranges from zero to one when
+both windows are measurable and the global peak is nonzero. An
+unavailable value is returned as ``None``. These diagnostics leave the
+score and decision unchanged. Compare identical output windows and
+sample rates.
+
+For an L/L self-response check, compare ``score_rf(samples, dt, t0)``
+on the full solve with ``score_rf(samples[:, first:stop], dt, t0 + first*dt)``
+on the exact samples sent to migration. The third row must contain the
+longitudinal L/L response. The P-relative start time is unchanged when
+``first == 0``. A dominant packet that falls outside the migration
+window warrants inspection of the source estimate before excluding the RF.
+
+A longer source estimate can include the same late
+energy as the data, producing a strong zero-lag response through
+self-correlation. Check the raw source component, independent weak
+perturbations and the migrated images before adopting a new window.
+
+The direct-P measurement uses absolute amplitude and supports either
+longitudinal polarity. The screen requires usable longitudinal and SV data
+on a valid time grid with enough samples for both windows. If output windows
+or shaping change, check the effect of window sizes and thresholds on real
+and controlled test data. Use an ``RFQualityConfig`` instance to customize the
+configuration and record those settings with the selection.
+
+* ``accept`` indicates that the available checks passed.
+* ``review`` flags measurements that warrant inspection before deciding how to
+  use the record.
+* ``reject`` marks unusable input, such as a dead or nonfinite waveform, a
+  NumPy array with masked samples, too little time support, or missing
+  longitudinal P or SV signal. Rejected traces receive a score of zero.
+  Check gap and padding information upstream. A zero-filled gap in a
+  ``Seismogram`` can resemble valid sparse output.
+
+Optional stability check with repeated solves
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To test sensitivity to noise selection, solve a candidate record twice using
+disjoint noise segments for inverse estimation. Keep the same station, event,
+input waveform, source wavelet, solver settings, and stopping noise wherever
+the workflow permits. Retain the P reference, sample grid, gain convention,
+and polarity. Pair results by validated record identity, and verify the
+start time, sample interval, and sample count before comparing. Waveform
+array order by itself conveys no identity or timing.
+
+Pass the two one-dimensional SV output arrays as ``replicates`` to
+``rf_quality`` or ``score_rf``. For standalone comparison, call
+``rf_stability`` with those arrays.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_quality, rf_stability
+
+   # sv_a and sv_b are verified same-grid outputs from the same record.
+   stability = rf_stability(sv_a, sv_b)
+   assessment = rf_quality(rf, replicates=(sv_a, sv_b))
+   print(stability["decision"], assessment["reasons"])
+
+The comparison uses the L2 norm of the difference divided by the root mean
+square of the two L2 norms. It ranges from zero for identical nonzero
+waveforms to two for equal and opposite waveforms. The calculation uses
+the supplied samples without time shifts, gain adjustment, or polarity
+flips.
+
+The default maximum distance is 1.0. Use ``max_distance`` in ``rf_stability``
+or ``max_stability_distance`` in the single-record QC call to change it.
+The nested ``stability`` result records the distance, the threshold used,
+and, when applicable, a reason for review. Preserve it with the report
+version for an auditable decision. A distance above the threshold
+or an unusable pair calls for review of an otherwise accepted record.
+The waveform score and any rejection are preserved. Review reasons for
+unusable pairs include invalid shape, masked or nonfinite samples,
+zero output, and differing lengths.
+
+Repeats require extra solves. Apply them where the added cost is warranted,
+such as borderline records or a validation sample. The ensemble selector
+uses the single-record waveform screen. Compute and store repeated-solve
+diagnostics separately when assembling an ensemble audit. Agreement measures
+sensitivity to the tested perturbation. Systematic errors or coherent
+multiples can persist in both repeats.
+
+Verify the selection at the scale of the downstream analysis. Track the
+events, stations, back azimuths, and ray parameters retained by the filter
+and inspect groups with substantial losses. Compare against a baseline
+selection using the same preprocessing. Tightening thresholds can reduce
+spatial or directional coverage.
+
+For a crustal check, form H–κ stacks by station with documented P velocity,
+phase weights, and polarity. Check stability across independent events and
+compare the combined Ps and multiples stack with a Ps-only result. A sharp
+H–κ maximum can reflect strong reverberations or assumptions of the crustal
+model. Use H–κ as a station-level diagnostic. For d410 and d660, compare
+independent migrated images and nearby background windows under comparable
+coverage. An individual positive-lag pulse cannot establish a mantle
+conversion.
+
+Testing crustal phase predictions across events
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For a P-relative radial receiver function, ``rf_hk_phase_scores`` samples
+Ps, PpPs and the combined PpSs/PsPs arrival at the delays predicted by
+a flat crust. Supply an outward radial ``TimeSeries`` or a T/R/Z
+``Seismogram`` containing the radial RF on component 1. The sampler
+does not verify orientation metadata or rotate the data. An SV/L receiver
+function has a different polarization convention. Supply the horizontal
+P slowness at the receiver in seconds per kilometer. A travel-time
+prediction in seconds per degree or per radian requires conversion first.
+
+The following example assumes that ``training`` contains independent
+earthquakes recorded at one station. Each item pairs a radial RF with
+its own slowness. Keep a separate earthquake for validation.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_quality import rf_hk_phase_scores
+
+   h = np.arange(20.0, 61.0)[:, None]
+   kappa = np.arange(155, 206)[None, :] / 100.0
+   stack = np.mean(
+       [
+           rf_hk_phase_scores(rf, p, h, kappa, vp_km_s=6.3)["score"]
+           for rf, p in training
+       ],
+       axis=0,
+   )
+   i, j = np.unravel_index(np.argmax(stack), stack.shape)
+   prediction = rf_hk_phase_scores(
+       held_out_rf, held_out_p, h[i, 0], kappa[0, j], vp_km_s=6.3
+   )
+
+Use a common shaping wavelet and normalization window. Average repeated
+observations from the same earthquake family before combining families.
+Inspect the separate signed phase contributions and flag maxima on the
+search boundary. To test station specificity, rescore the held-out RF with
+models from nearby stations while keeping its own slowness fixed. Compare
+the differences by earthquake. Success on this test alone does not justify
+giving a trace more weight in mantle migration.
+
+For a single-station gather read from a database, pass a radial
+TimeSeriesEnsemble or a T/R/Z SeismogramEnsemble directly. First attach
+the same physical station identifier, the appropriate earthquake family
+identifier and the local ray parameter in seconds per kilometer to each
+live member. The field names in this example are user-selected. Use
+source_id as a family key only if each source represents an independent
+earthquake family.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_quality import rf_hk_station_stack
+
+   trial = rf_hk_station_stack(
+       gather, h.ravel(), kappa.ravel(),
+       station_key="site_id", family_key="family_id",
+       ray_parameter_key="p_s_km", exclude_family=held_out_family,
+   )
+   for index in trial["excluded_indices"]:
+       test = gather.member[index]
+       result = rf_hk_phase_scores(
+           test, test["p_s_km"], trial["thickness_km"], trial["vp_vs"]
+       )
+
+Repeated records of one family contribute one family mean. A live
+gather must contain at least two retained families. Check the dead and
+excluded member indices. An explicit exclusion must match a live member.
+The first maximum is returned for ties. Inspect the
+boundary and tied flags before interpreting the model. To compare two
+stations, use matching training families at both and score both models
+on the same held-out waveform. An advantage over a neighboring station
+can reflect repeatable receiver effects even when H and Vp/Vs are poorly
+resolved. Do not use this score alone to remove late energy or weight
+mantle images.
+
+
+Comparing receiver functions with an external reference
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Before comparing an archived receiver function with a new solve, verify that
+both represent the same component and polarity convention. Match their
+effective shaping wavelets, gain convention, sample interval, and P-relative
+lag grid. If both shaping filters are known, cross-convolve each RF with the
+other record's shaping wavelet. A common target wavelet is another option
+when the transfer to that target is stable over the retained frequency band.
+Do not align RF peaks by shifting traces.
+
+UTC identifies when a waveform was recorded. An RF lag is time relative to
+the direct-P reference used by its solve. A difference between UTC picks and
+an RF lag therefore does not, by itself, specify a shift to apply to the RF.
+Compare measured arrivals on a common P-relative grid and record how the
+direct-P reference was selected.
+
+Equal sample counts do not guarantee equal usable support. Check the time
+coordinates, finite or masked samples, gaps, and any zero padding or tapering
+in the original records. Inspect padding before applying a shaping filter,
+since filtering across a padded edge can alter nearby samples. Choose the
+common comparison window from the support available in all records before
+scoring them, and repeat the comparison with an earlier end time. Report how
+the result changes with that cutoff. Quiet coda alone is not evidence that a
+record is unusable.
+
+Array weights for a single-event receiver-function gather
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``rf_array_weights`` to compute optional station weights for one event
+after screening the individual receiver functions. The input is an array of
+SV waveforms, with one row per retained station. Nearby stations contribute
+to each row's measurement of signed waveform coherence in the coda. A
+station's own waveform is excluded from its neighborhood average. The
+calculation interpolates recorded P-relative times onto a common grid.
+Rows without usable support across the configured coda receive a neutral
+coherence factor. They can still receive an illumination adjustment. Use
+a common sample interval, output shaping, gain convention, and SV polarity.
+The sampling intervals of usable rows must agree to within one part per
+million relative to the largest interval.
+
+For example, start with a ``SeismogramEnsemble`` of receiver functions queried
+for one ``source_id``. Resolve station coordinates with MsPASS site
+normalization. Resolve any duplicate station records before the weighting
+step. The example keeps usable records awaiting review to preserve coverage.
+If you keep only records that pass QC, check how the smaller aperture affects
+coverage and effective fold. The retained records here have equal sample
+counts, and component 1 is SV.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_weights import (
+       combine_aperture_weights,
+       rf_array_weights,
+   )
+   from mspasspy.algorithms.rf_quality import select_receiver_functions
+
+   gather = select_receiver_functions(rf_ensemble, include=("accept", "review"))
+   rows = list(gather.member)
+   if not rows:
+       raise ValueError("The single-event gather has no accepted or review records")
+   if len({row["source_id"] for row in rows}) != 1:
+       raise ValueError("Use one event per gather")
+   estimate = rf_array_weights(
+       np.stack([np.asarray(row.data)[1] for row in rows]),
+       [row.dt for row in rows],
+       [row.t0 for row in rows],
+       [row["site_lat"] for row in rows],
+       [row["site_lon"] for row in rows],
+   )
+
+The default coda window runs from +30 to +100 s. Each supported coda has
+its mean removed and its L2 norm set to one. Neighbor weights taper as a
+Gaussian of station distance, with a 105 km bandwidth and a cutoff at 205 km.
+The resulting signed coherence is shrunk toward zero by the factor
+:math:`n_{\rm eff}/(n_{\rm eff} + 3)`, where :math:`n_{\rm eff}` is the
+effective number of contributing neighbors. The coherence factor is the
+exponential of three times this shrunk coherence. Sparse neighborhoods have
+less influence on the weight. Inspect the effective neighbor count and
+coherence before interpreting the feature. An isolated station has no
+measured neighborhood agreement.
+
+Before normalization, the demeaned coda RMS must reach
+``min_coda_relative_rms`` times a robust amplitude of the full SV trace.
+The default relative floor is 1e-8. The reference is the nearest-rank
+95th percentile of absolute amplitudes, capped at the second-largest
+value. A zero reference falls back to the second-largest value, then
+to the largest value for a trace with a single nonzero sample. This
+prevents numerical tails from generating apparent coherence. Such
+traces have ``coda_valid=False`` with a neutral coherence factor and
+remain eligible for illumination weighting. Set the floor to zero to
+disable this relative amplitude check.
+
+Pass complete SV traces to ``rf_array_weights`` and select the comparison
+window with ``RFArrayWeightConfig(window=(30.0, 70.0))`` or
+``comparison_times``. Cropping first lets a numerical tail set its own
+amplitude reference. It can then pass the relative floor and affect
+neighboring stations' weights. Check ``coda_valid`` to identify the
+traces contributing to coherence. The ``valid`` flag alone checks the
+input samples, timing and geometry before applying the station mask.
+
+For an optional moveout-aware comparison, supply ``comparison_times``
+with one row per SV trace and at least three columns. Each column is the
+modeled P-relative Ps delay in seconds at the same depth for every row, in
+increasing depth order. A broad 300–750 km grid can use delays predicted
+from the P incidence and S conversion path for each station and event.
+The following example assumes ``modeled_ps_delays_seconds`` contains
+these predictions in the order of ``rows``, with unavailable delays
+masked or filled with NaN.
+
+.. code-block:: python
+
+   estimate = rf_array_weights(
+       np.stack([np.asarray(row.data)[1] for row in rows]),
+       [row.dt for row in rows],
+       [row.t0 for row in rows],
+       [row["site_lat"] for row in rows],
+       [row["site_lon"] for row in rows],
+       comparison_times=modeled_ps_delays_seconds,
+   )
+
+Similarity uses the supplied depths in place of the configured coda
+time window. Delays must be nonnegative and strictly increasing within
+each complete row. ``comparison_time_valid`` marks rows with complete
+predictions. ``coda_valid`` additionally requires full waveform support
+and sufficient signal amplitude. An incomplete row or one extending
+outside the recorded time span has neutral coherence, contributes no
+neighbor comparisons, and remains eligible for illumination weighting.
+The report identifies the modeled grid source and sample count. Migrate
+the original SV records with the returned weights and the migration
+operator's own travel times. Interpret any apparent improvement using
+target and nearby background in the migrated image.
+
+An RF can extend beyond the delays for which the original analysis
+window contained the entire shifted source. To require that extra
+condition for spatial comparison, pass one inclusive pair of lag
+bounds per trace in ``full_source_lag_ranges``. The following example
+uses the native ``RFdecon_event`` result before further selection or
+reordering. Supply the station coordinates on the input members.
+The output index list maps each surviving RF to its original member.
+These bounds are P-relative lag limits measured from the solve's source
+and analysis-window metadata. They describe modeled full-source support,
+not a check that every original input sample was observed. For older RF
+archives without those diagnostics, the source-support condition cannot be
+verified by ``rf_array_weights``. Omit ``full_source_lag_ranges``. Check the
+original input and its validity metadata separately. Cropped RF endpoints do
+not establish whether the input had complete source support.
+
+.. code-block:: python
+
+   by_input = {
+       item["index"]: item["full_source_lag_range_s"]
+       for item in result["diagnostics"]["stations"]
+       if item["status"] == "ok"
+   }
+   members = list(result["ensemble"].member)
+   if not members:
+       raise ValueError("No receiver functions to compare")
+   limits = [by_input[i] for i in result["indices"]]
+   estimate = rf_array_weights(
+       np.stack([np.asarray(m.data)[1] for m in members]),
+       [m.dt for m in members],
+       [m.t0 for m in members],
+       [m["site_lat"] for m in members],
+       [m["site_lon"] for m in members],
+       full_source_lag_ranges=limits,
+   )
+
+To keep the original row order while applying a QC or operator selection,
+pass ``station_mask=accepted`` to ``rf_array_weights``. Construct
+``accepted`` as a Boolean vector with one entry per output member. If
+the mask was built on the input ensemble before deconvolution, index it
+with ``result["indices"]`` before passing it here. Align illumination,
+modeled delays, source lag limits and the migration aperture with these
+same output members. False rows have zero weight and take no part in
+sample-interval matching, neighbor comparisons, proxy station density
+or estimation of the median predicted illumination. The returned
+``station_mask`` records this selection independently of input
+``valid``. Apply the mask during estimation to keep rejected waveforms
+from influencing their neighbors.
+
+Check ``full_source_supported`` alongside ``coda_valid``. A missing
+range or a comparison grid extending outside the range gives neutral
+coherence and excludes that station from comparisons by its neighbors.
+The same rule applies to a modeled delay grid. The waveform remains
+eligible for illumination weighting. If all stations share a long
+source window, the entire event may lose its coherence adjustment.
+Partial source coverage can still capture most of the energy. Omit
+the optional argument to leave this check disabled.
+
+An optional ``illumination`` vector supplies nonnegative relative coverage
+predicted for the same event, station order, and configuration by the
+imaging operator. Supply it only if it measures the sampling or sensitivity
+you intend to balance, on a comparable scale across the gather. The
+illumination factor uses the square root of the ratio of median positive
+illumination to a station's illumination, bounded to [0.5, 2.0] by default.
+An explicit zero or an invalid value gives zero migration weight. A
+station with usable coda samples can still contribute to its neighbors’
+coherence even when it has no illumination. With no supplied vector,
+illumination is approximated as one plus the sum of Gaussian
+neighbor weights from structurally valid traces. The fraction of this density
+supplied by the neighbors controls how much of the adjustment away from one
+is applied. An isolated station's factor is one. The proxy describes
+geographic clustering, independent of ray paths, the subsurface velocity
+model, or target depth. The report identifies the source of the values, coda
+validity, and coverage. The returned station factors combine the coherence
+and illumination terms. Structurally invalid records get zero weight.
+
+Apply the factors within each actual aperture used by the imaging operator.
+Keep the native taper, masks, and record order for each bin or time sample.
+For example, if ``native_aperture`` has stations on its last axis in the
+same order as ``rows``, combine the weights as follows.
+
+.. code-block:: python
+
+   adjusted = combine_aperture_weights(native_aperture, estimate["weights"])
+   aperture_weights = adjusted["weights"]
+   effective_fold = adjusted["effective_fold"]
+
+The multiplication preserves the total native weight within each aperture
+when the product has positive support. Zero weight outside the native
+aperture stays zero. If the combined support vanishes, the returned weights,
+sum, and fold are zero. Check for such bins before migration. Effective fold
+is :math:`(\sum_i w_i)^2 / \sum_i w_i^2` and falls when a small subset carries
+most of the weight. The diagnostics include the native sum and effective fold
+for comparison.
+
+Matching the output rays alone can leave a different set of stations
+inside each stack. To isolate weighting from station selection, apply
+the same Boolean acceptance mask to the native taper before normalizing
+either arm. With the last axis of ``native_aperture`` following the
+order of the rows used to compute ``estimate``, use
+
+.. code-block:: python
+
+   import numpy as np
+
+   factors = np.asarray(estimate["weights"])
+   keep = estimate["station_mask"] & (factors > 0)
+   common = np.where(keep, native_aperture, 0.0)
+   control = combine_aperture_weights(common, np.ones_like(factors))
+   candidate = combine_aperture_weights(common, factors)
+
+Check the minimum station count in each masked aperture and use only
+rays supported by both stacks. The control retains the native taper on
+the common stations. Zeroing rejected quality factors alone preserves
+the original aperture sum whenever any positive product remains. It can
+therefore change the normalization relative to a stack formed from
+accepted stations alone. To measure the effect of restoring rejected
+stations, run a separate full-aperture comparison on the same rays.
+
+A common positive multiplier on all station factors for an event cancels
+during aperture normalization. To weight entire events, first form the
+individual normalized event images. At each image sample, average only
+the events that illuminate it, dividing by the sum of their event weights.
+Mark samples with zero total weight as unsupported. Recompute this sum
+after each event deletion or split. Compare effective fold at both the
+station and event levels.
+
+Recheck spatial and directional coverage, station leverage, and effective
+fold along with the image. A change in weights can concentrate estimated
+sensitivity in part of the aperture. Nearby records may share coherent noise,
+source errors, or strong crustal multiples. A high coherence weight can
+therefore agree with an artifact. Calibrate the neighborhood scales and
+compare to the native aperture on independent events before using propagated
+weights in production. Compare target and nearby background in the migrated
+image under comparable fold and coverage.
+
+
+Testing a stack against noise
+"""""""""""""""""""""""""""""
+
+A weight estimated from the same coda samples that enter a stack can
+amplify chance agreement. Hold out complete events or disjoint station
+groups when selecting windows and weights. Keep the support, taper,
+shaping, gain and polarity fixed in every comparison. Always include a
+uniform-weight control and propagate independent pre-P noise through the
+same processing. Repeating a trace under another identifier adds no
+independent information.
+
+* Use :func:`~mspasspy.algorithms.rf_array_weights.rf_moveout_resolution`
+  with predicted delays, a sampled shaping pulse, and the actual aperture
+  to check whether the array resolves differential moveout.
+* :func:`~mspasspy.algorithms.rf_event.rf_event_precision` estimates a
+  whole-event precision from transverse energy and migration leverage.
+  Transverse energy can include coherent scattering. Check the estimate
+  against migrated noise before using it to pool events.
+* :func:`~mspasspy.algorithms.rf_array_weights.rf_migration_noise_weights`
+  uses normalized signed noise images, the original denominator, a fixed
+  support mask and a depth-window RMS floor. Give unsupported cells zero
+  contribution in both numerator and denominator. Retain an explicit
+  support mask so a missing cell cannot be mistaken for zero signal.
+* Use :func:`~mspasspy.algorithms.rf_array_weights.limit_weight_concentration`
+  along the station or event axis to preserve a chosen fraction of the
+  original effective fold. Inspect the largest weight and the number of
+  independent earthquakes as well as the nominal fold.
+
+For independent zero-mean noise with variances :math:`v_e`, the variance
+of a normalized stack is :math:`\sum_e w_e^2 v_e/(\sum_e w_e)^2`. Shared
+noise adds cross terms. Compare signed images from disjoint events and
+measure false peaks on the full search grid. A large local maximum inside
+a weakly illuminated region can also occur on a flat reference model.
+
+
+Estimating a P source wavelet from an array
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The experimental ``estimate_array_wavelets`` function constructs an
+incident P wavelet for each receiver in one earthquake gather. It can
+supply external wavelets to NS-GID and group-sparse GID. For a single
+common inverse, ``CNRArrayDecon`` accepts a beam from the caller.
+``MCXcorStacking.align_and_stack`` supports alignment and robust stacking.
+Here the shared estimate excludes a group of receivers at a time and
+each receiver gets its own residual timing, signed amplitude and
+frequency-dependent mixture of local and shared waveforms.
+
+Correct instrument response, align on P and check the component convention
+before calling this function. For particle motion with appreciable
+inclination, an observed vertical trace can contain both P and SV.
+Where a free-surface transform is appropriate, use each station's
+backazimuth, incident slowness and near-surface velocities to obtain
+longitudinal L first. An aligned vertical trace is another possible input
+when it is a suitable proxy for the source. Use consistent units, sample
+rates, filtering and polarity conventions across the array. Keep the
+noise segment in the same component and units as the direct wavelet.
+
+Let the incident signal at receiver i be a signed, delayed and scaled
+version of a common pulse plus receiver-specific structure and noise.
+For each held group, the other stations supply a robust template. The
+algorithm starts from the most representative trace by absolute waveform
+correlation, then alternates between bounded sub-sample alignment, gain
+fitting and residual-based reweighting. The held receiver's early P
+window sets the lag and signed gain used to map the template back to
+that receiver's original grid. A positive lag means a later arrival.
+The sign is relative to the training beam, whose orientation can vary
+between folds. A reversal warrants a check of geometry and polarity.
+
+Scale and center the held receiver's early samples independently
+of its complete wavelet. In a long source window the end taper can
+overlap the fit interval. Centering the whole record before applying
+that taper would allow a late pulse to affect the early gain and lag.
+The held fit therefore uses untapered early samples. The training
+beam and local wavelet keep their original taper.
+
+For a simple control use ``mean``, the arithmetic average of the
+normalized training traces on their common P grid. It uses neither
+a fitted residual shift nor a polarity correction at the held station.
+Its scale matches the centered RMS of the held early samples on the
+overlap with the training grid. Samples outside the fit interval
+cannot set the amplitude of this control. A flat early target, a
+constant training mean in the overlap or insufficient overlap gives
+a zero control. Exclude such rows when computing normalized similarity.
+
+To test a forecast on later samples, use ``shared`` and exclude rows
+marked ``fallback``. A fallback copies the local waveform and would
+give spurious agreement. The blended ``robust`` output uses later
+samples from the receiver by design. Choose a prediction interval
+outside the alignment window and inside the flat part of the taper.
+Report support and check how the result changes when nearby stations
+are also excluded from training. Coherent later arrivals can include
+energy unrelated to the earthquake source.
+
+The blended output moves the local spectrum toward the template most
+where early alignment is reliable and the spectral difference can be
+explained by pre-event noise. A strong local difference relative to
+noise reduces that contribution. This is a noise model for estimating
+an incident wavelet. Shared depth phases and coherent noise can also
+enter the template. The lag bound should reflect the uncertainty after
+initial alignment. A wide search can align a different cycle.
+
+The example uses short synthetic direct P records. Keep all channels
+for a given station in the same fold and keep row order consistent.
+Supply actual first-sample times relative to the picks, including any
+fractional offset. The estimator does not shift the seismograms.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_wavelet import estimate_array_wavelets
+   from mspasspy.ccore.seismic import TimeReferenceType, TimeSeries
+
+   dt = 0.05
+   rng = np.random.default_rng(103)
+   n = 12
+   starts = -5.0 + rng.uniform(-0.02, 0.02, n)
+   time = starts[:, None] + dt * np.arange(501)
+   shift = rng.uniform(-0.25, 0.25, (n, 1))
+   pulse = (time - shift) / 0.45
+   direct = pulse * np.exp(-0.5 * pulse**2) + rng.normal(0, 0.03, time.shape)
+   noise = rng.normal(0, 0.03, (n, 2000))
+   groups = np.arange(n) % 3
+   estimate = estimate_array_wavelets(direct, noise, dt, starts, groups)
+   assert estimate["robust"].shape == direct.shape
+
+   def external_source(i):
+       samples = estimate["robust"][i]
+       source = TimeSeries(len(samples))
+       source.set_dt(dt)
+       source.set_t0(float(starts[i]))
+       source.tref = TimeReferenceType.Relative
+       source.set_live()
+       for j, value in enumerate(samples):
+           source.data[j] = float(value)
+       return source
+
+   assert external_source(0).t0 == starts[0]
+
+For a real gather, replace the synthetic inputs with the corresponding
+station windows. With the matching P-relative three-component record
+``seis``, use the returned ``TimeSeries`` as follows.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.RFdeconProcessor import RFdecon
+   from mspasspy.ccore.seismic import Seismogram
+
+   def receiver_function(seis, i, mode="ns_gid"):
+       return RFdecon(
+           Seismogram(seis), alg="FrequencyDomainGID",
+           deconvolution_type=mode, wavelet=external_source(i),
+       )
+
+Select ``mode="group_sparse"`` to use the alternative solver. Configure
+the GID sample interval and windows for the actual data. Inspect the
+returned object's live state and error log. The external wavelet and
+record must lie on the same physical sample grid. A requested analysis
+window can start between samples. The validator uses the nearest datum
+sample as the native analysis origin. A fractional mismatch between
+the external wavelet and that grid requires explicit resampling.
+
+Compare ``robust`` against ``local`` (preprocessed single station),
+``mean`` (normalized arithmetic stack) and ``shared`` (fitted template).
+Inspect ``fallback``, ``training_ess``, ``correlation`` and
+``shared_fraction``. A local fallback cannot count as a successful
+independent prediction. Check waveform stability with noise
+perturbations and compare migration on the same geometric support
+before changing production settings.
+
+
+Checking the beam with disjoint station groups
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:func:`~mspasspy.algorithms.rf_array_wavelet.estimate_array_wavelet_consensus`
+uses five populated station groups. For each held group it splits the
+remaining four groups into two pairs in all three ways. Compare the two
+incident predictions at each held receiver before using the shared
+wavelet. Failed predictions and boundary lags contribute zero agreement.
+Keep repeated records from a physical station together. Each prediction
+uses that station's early P for gain and time alignment, so a positive
+consensus score alone cannot rule out coherent source coda.
+
+
+Joint array deconvolution for a single event
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The experimental ``array_deconvolution`` function fits the observed SV
+waveforms of an entire event jointly. A penalty on the vector of
+coefficients at each shared conversion coordinate favors support that
+recurs across the array. A separate L1 penalty can suppress individual
+station coefficients within that coordinate. Amplitude and polarity are
+free at each station.
+
+Before inversion, select one event, resolve duplicate stations, and align
+the SV, L, coordinates, and modeled delay rows in the same order. Use
+consistent rotation, filtering, gain and polarity. Resample to one sample
+interval with antialias filtering as needed. Screen out records with
+structural gaps or masked samples. Supply the paired SV and L waveforms
+from before deconvolution, including the SV coda to be fitted. The method
+models that SV as convolution of the station's L source wavelet with its
+SV reflectivity.
+
+For the sparse and subspace inverses, inspect the direct L source window for a
+constant offset. As a preprocessing comparison, remove the mean of each
+station's L source window, SV window, and independent pre-P noise
+segment separately before fitting and calibrating on the comparably
+processed data. Both solvers use the supplied samples directly.
+Window-specific demeaning changes the wavelet and fitted data, so compare
+the resulting fits and injection recovery under the same window choices.
+
+The input SV and source wavelets may have different sample counts but use
+the same sample interval ``dt``. Supply one P-relative SV start time per
+station, or a scalar for a shared start time. Cut the source wavelets so
+``wavelet_zero`` is the same integer index of time zero in all rows.
+Station-specific time origins and any source timing corrections should be
+accounted for consistently in the modeled delays. Each column of
+``comparison_times`` contains one P-relative delay in seconds per station
+at the same conversion coordinate, such as an ordered depth in an
+external velocity model. Times in every row must be finite and strictly
+increasing. The same externally supplied coordinates define the full
+comparison domain throughout inversion.
+
+At station :math:`i`, the linear operator :math:`A_i` scatters each
+coefficient :math:`X_{ik}` to the two adjacent native samples at
+:math:`(\tau_{ik}-t_{0,i})/\Delta t` with linear weights. It applies
+linear convolution with the station's L wavelet divided by its L2 norm.
+The result is cropped to the native SV sample range using
+``wavelet_zero``. The observed SV :math:`d_i` is divided by the same
+wavelet norm to form :math:`\tilde d_i`. Unsupported coefficients are
+fixed at zero. The minimized objective is
+
+.. math::
+
+   \frac{1}{2}\sum_i q_i\,\lVert A_i X_i-\tilde d_i\rVert_2^2
+   + \frac{\gamma}{2}\sum_k X_{:k}^{\mathsf T} L_k X_{:k}
+   + \lambda_{\mathrm{group}}\sum_k\lVert X_{:k}\rVert_2
+   + \lambda_{\mathrm{L1}}\sum_{i,k}|X_{ik}|.
+
+The optional positive weights :math:`q_i` are normalized to mean one and
+are one by default. The graph at coordinate :math:`k` includes only
+edges between stations that support that coordinate. Its Laplacian
+:math:`L_k` is normalized by the maximum degree in the original
+adjacency matrix. Supply symmetric nonnegative adjacency with zeros on
+the diagonal when using a positive spatial penalty :math:`\gamma`.
+Choose edges based on the spatial scale and geometry over which amplitudes
+can reasonably be smoothed. An isolated station still participates in
+the group penalty at each supported coordinate.
+
+Pass ``group_penalty``, ``sparsity_penalty``, and ``spatial_penalty``
+as objective coefficients. The solver does not estimate them implicitly.
+The optional ``estimate_array_penalties`` helper uses an independent
+pre-P noise segment for each station with the same processing, sample
+interval, and sample count as the target SV. Supply noise in original SV
+units. The helper projects normalized noise into the modeled coordinate
+grid using the weighted adjoint. Only columns whose wavelet-convolved
+atoms fit fully in every station's recording contribute to its estimates.
+The helper returns an empirical group penalty, an L1 penalty for the
+joint solver, and a scalar-only L1 penalty for a comparison. It raises
+``ValueError`` if there are no complete calibration columns or no
+nonzero projected noise scale. Inspect the inputs before choosing
+alternative calibration data or passing explicit penalties. A station
+with strong projected pre-P noise can dominate the group calibration.
+Inspect ``station_projected_noise_share``, the fraction of squared
+weighted noise projection on the complete columns for each station.
+The group threshold can produce a converged all-zero fit for an entire
+event and suppress weak conversions. Before applying these penalties to
+field data, test recovery with independent events and signed waveform
+injections through the expected conversion paths, using the same
+pre-event noise calibration. Compare injected-signal recovery against
+background and examine the fraction of all-zero events.
+
+The example below creates a small synthetic event from a prescribed
+reflectivity, including a local conversion and one unsupported station at
+the last coordinate. It uses a graph edge between the first two stations
+and noise separate from the synthesized observations.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_decon import (
+       RFArrayOperator,
+       array_deconvolution,
+       estimate_array_penalties,
+   )
+
+   dt, sample_count, wavelet_zero = 0.25, 200, 4
+   starts = np.array([-5.0, -4.9, -5.1])
+   pulse_time = dt * (np.arange(9) - wavelet_zero)
+   pulse = np.exp(-(pulse_time / 0.3) ** 2)
+   wavelets = np.array([1.0, 0.95, 1.12])[:, None] * pulse
+   delays = np.array([
+       [8.0, 16.0, 24.0, 32.0, 40.0],
+       [8.2, 16.3, 24.5, 32.6, 40.8],
+       [8.4, 16.5, 25.0, 33.0, 46.0],
+   ])
+   adjacency = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+   operator = RFArrayOperator(
+       wavelets, dt, starts, wavelet_zero, delays, sample_count
+   )
+   injected = np.zeros_like(delays)
+   injected[:, 1] = [1.0, 0.9, 0.8]
+   injected[2, 2] = -0.7
+   rng = np.random.default_rng(8124)
+   pre_p = rng.normal(0.0, 0.01, operator.data_shape)
+   sv = operator.forward(injected) * operator.wavelet_norms[:, None]
+   sv += rng.normal(0.0, 0.01, sv.shape)
+   penalties = estimate_array_penalties(
+       pre_p, wavelets, dt, starts, wavelet_zero, delays
+   )
+   result = array_deconvolution(
+       sv, wavelets, dt, starts, wavelet_zero, delays,
+       group_penalty=penalties["group_penalty"],
+       sparsity_penalty=penalties["sparsity_penalty"],
+       spatial_penalty=0.1, adjacency=adjacency,
+   )
+   rf = result["receiver_functions"]
+   assert result["converged"]
+   assert result["available_support"][-1] == 2
+   assert result["reflectivity"][2, 2] < -0.5
+
+The ``reflectivity`` matrix has station rows and model-coordinate
+columns. The ``receiver_functions`` array places these unshaped signed
+estimates on the original per-station time grids. Predicted SV and
+residual are returned in the original SV units. Review ``iterations``,
+``converged``, ``optimality`` and ``objective_history`` before using
+a fit. The per-column ``support`` counts nonzero coefficients,
+``available_support`` counts eligible stations, and ``coherence``
+measures polarity agreement among nonzero amplitudes. These are fit
+diagnostics. When ``zero_model`` is true, the fitted RFs are all zero.
+This can be a converged solution when the data do not overcome the
+penalty threshold. Compare model assumptions, signal and pre-P noise
+scales, and native support before changing penalties. Validate inferred
+structure on held-out events with the applicable forward imaging
+geometry, including nearby background, coverage, and independent
+waveform or imaging baselines.
+
+
+Alternatives for one event
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use :func:`~mspasspy.algorithms.rf_array_subspace.array_subspace_deconvolution`
+for a smooth comparison with the sparse inverse. Supply an orthonormal
+station-by-mode basis in waveform order and a positive ridge penalty.
+Check temporal support before interpreting the original-grid, unshaped RFs.
+
+For station holdout, :func:`~mspasspy.algorithms.rf_array_spectral.predict_array_waveforms`
+predicts held SV using training SV, direct wavelets and modeled conversion
+times. Withhold the target station's SV and noise when estimating the
+prediction. Fit mixture weights with
+:func:`~mspasspy.algorithms.rf_array_spectral.fit_array_prediction_weights`
+on out-of-fold predictions. Use
+:func:`~mspasspy.algorithms.rf_array_spectral.array_spectral_deconvolution`
+for the subsequent RF estimate. Use a common delay coordinate, keep
+station-specific travel times and restrict interpretation to supported
+lags. Compare held-out prediction errors before choosing a solver.
+
+Coherent inversion across events with Dask
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use :mod:`mspasspy.algorithms.rf_coherent` when a forward solver supplies
+a reference three-component wavefield and sensitivities for each event.
+Each column must refer to the same physical parameter in every event.
+For example, perturb a common interface basis and divide the waveform
+difference by the signed depth step. Keep source initialization, receiver
+order, units, boundaries and reference structure consistent. A changed
+illumination pattern generally requires new sensitivities.
+
+The solver fits a common real model in RF space. For each event it
+estimates a complex spectrum and two delays per station, one for the
+whole waveform and an additional delay for the coda. It eliminates those
+unknowns locally and sums signed, noise-weighted normal equations across
+events before solving for the model. Independent noise can cancel while
+a conversion with consistent moveout reinforces the shared response.
+Common source coda, correlated noise and forward-model errors can also
+stack coherently. A source-wide phase ramp and a common clock shift
+are not separately identifiable.
+
+Input conventions
+^^^^^^^^^^^^^^^^^
+
+* Read one live, calibrated east/north/up ``SeismogramEnsemble`` per
+  earthquake on a relative clock. Provide ``source_id`` on the ensemble
+  and members, plus ``record_id``, ``net`` and ``sta`` on each member.
+  Resolve gaps, sensor orientation, duplicate stations and mixed versions
+  before submitting the event.
+* Forward arrays use **up/east/north** order. A reference has dimensions
+  station, component, time. Derivatives add a leading model axis. Supply
+  a unique record ID and a direct-P arrival in seconds for each row.
+  Use the east and north components of horizontal propagation slowness
+  in s/km, with the near-surface shear speed in km/s.
+* Specify the sample interval, start time, FFT length, frequency band
+  and shaping peak for the acquisition. Defaults describe a low-frequency
+  simulation. Check the available direct-P spectrum and the recording
+  margins before adopting them. The event model uses one incident
+  slowness and a smooth early/coda transition 18 to 42 seconds after P.
+* Pass independent pre-P samples to ``pre_event_weights`` in east/north/up
+  order on the observation scale. Keep the noise segment separate from
+  the converted phases used in the fit. When a compatible independent
+  reference spectrum is available, specify it through ``background``.
+
+Use the Dask client returned by ``mspass_client.get_scheduler()`` so the
+MsPASS MongoDB worker plugin can open a connection on each worker. A
+standalone Dask client needs ``MongoDBWorker(mspass_client)`` registered
+before reading database ensembles.
+
+The example assumes a connected ``db``, that distributed ``client``,
+and a shared directory containing one NumPy archive per source. Each
+archive includes a common array of parameter labels ``modes``, with rows
+(interface, east cosine order, north cosine order). The noise rows follow
+the reference record order. Use ``penalty`` to specify a positive diagonal
+regularizer for a different parameterization.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms import rf_coherent as rf
+   from mspasspy.io.distributed import read_distributed_data
+
+   def prepare_event(ensemble):
+       if ensemble.dead() or not len(ensemble.member):
+           raise ValueError("empty or unreadable event")
+       source = ensemble.member[0]["source_id"]
+       ensemble["source_id"] = source
+       with np.load(f"/shared/elastic/{source}.npz") as a:
+           if not np.array_equal(a["modes"], modes):
+               raise ValueError("inconsistent model parameter order")
+           kernel = rf.prepare_kernel(
+               a["reference"], a["derivatives"], a["record_ids"],
+               a["p"], a["arrivals"], dt=float(a["dt"]), t0=float(a["t0"]),
+               vs=float(a["vs"]), band=a["band"], peak=float(a["peak"]),
+               nfft=int(a["nfft"]),
+           )
+           return rf.pre_event_weights(rf.observe(kernel, ensemble), a["noise"])
+
+   with np.load(f"/shared/elastic/{source_ids[0]}.npz") as a:
+       modes = a["modes"]
+   events = read_distributed_data(
+       [{"source_id": key} for key in source_ids], db,
+       collection="wf_Seismogram", data_tag="calibrated", scheduler="dask",
+   )
+   inputs = rf.prepare_bag(client, events.map(prepare_event))
+   model, fitted, history = rf.fit_dask(client, inputs, modes)
+   responses = [client.submit(rf.receiver_functions, e) for e in fitted]
+
+Load arrays on workers and keep each event in a manageable partition.
+The reduction transfers a small matrix per event. Its size grows
+quadratically with the number of parameters, so use a compact shared
+basis. Persist or write the resulting SV ``TimeSeriesEnsemble`` objects
+on workers. Use ``fit_serial`` on a small subset to check event ordering,
+clock conventions and polarity.
+
+The fit uses the ``prepare_kernel`` band and Ricker peak to weight the
+residual. Set ``peak=None`` in ``prepare_kernel`` or ``prepare`` to fit
+with the band and stabilized inverse alone. To compare output wavelets for
+the same fit, export RFs from
+the same fitted events with different output options.
+
+.. code-block:: python
+
+   unshaped = [client.submit(rf.receiver_functions, e, shaping="unshaped")
+               for e in fitted]
+   shaped = [client.submit(rf.receiver_functions, e,
+                           shaping="ricker", frequency=0.045)
+             for e in fitted]
+
+Use ``shaping="gaussian"`` to set its 1/e spectral frequency in Hz.
+The default RF retains the fitting choice. Each output trace records
+its wavelet and, when used, its frequency in Hz. All export modes retain
+the selected band and fitted source and path values. Unshaped output
+still uses the original stabilized reference inverse. It cannot restore
+frequencies outside the fitted band or compensate for poorly resolved
+source energy.
+
+Finite source duration and directional coverage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A shifted pulse can enter or leave a finite analysis window. Applying
+only a phase rotation to a tapered spectrum also shifts the taper.
+This matters when different ray directions place strong arrivals near
+a window edge. For a short incident correction use the optional
+``source_lags`` argument to ``prepare_kernel``. It estimates real filter
+coefficients at the given integer sample offsets. Include zero and use
+strictly increasing offsets shorter than the trace. For example, at
+0.8 s sampling, ``np.arange(-4, 25, 4)`` spans -3.2 to +19.2 s. Choose
+the range using the incident wave and the passband before looking at
+the target image. The default retains the independent complex
+correction at each frequency.
+
+In this option, the reference pulse is shifted with zero extension
+before tapering. The direct time derivative includes a taper boundary
+term. The coda derivative also accounts for the transition window.
+Structural perturbations still use the linearized propagation operator.
+The event's ``source_taps`` stores the estimated coefficients. Validate
+the correction on independent waveforms with different source duration
+and incidence, particularly where propagation times approach the ends
+of the recording.
+
+Choosing damping with independent directions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use incident propagation azimuths from the acquisition geometry, in
+the same order as the input event futures. Keep repeated directions
+together. For example, for 30-degree sectors and azimuths measured
+clockwise from north:
+
+.. code-block:: python
+
+   sector_labels = np.floor((np.asarray(azimuths) % 360) / 30).astype(int)
+   cv = rf.select_damping(inputs, modes, sector_labels, client=client)
+   model, fitted, history = rf.fit_dask(
+       client, inputs, modes, damping=cv["damping"]
+   )
+
+For serial processing, pass prepared events without a client and use
+the same damping in ``fit_serial``. The selector profiles event nuisance
+parameters at zero structure, then solves one linearized training
+problem for each held sector and candidate. Only training sensitivity
+sets the penalty scale. Positive scores measure the fractional decrease
+in the held sector's reference energy. Each direction gets one vote,
+even if it contains many earthquakes. Inspect ``scores``, ``sectors``
+and ``sector_event_counts`` alongside the winning value. A negative
+best score warns that the reference predicts better. Refit the selected
+model on all inputs for imaging. To measure predictive performance,
+reserve independent directions outside the entire selection procedure.
+
+Separating a direction-dependent path response
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If the forward model provides separate receiver and path sensitivities,
+accumulate one weighted normal equation per sector on the workers.
+For a whitened design ``A = [X, P]`` and observations ``y``, sum
+the real parts of ``A.conj().T @ A``, ``A.conj().T @ y`` and
+``np.vdot(y, y)`` over events. The first columns describe a common
+receiver model in conversion-point coordinates. The remaining columns
+can describe a time-lag basis tied to the incident P wave. Its
+coefficients are shared only within a sector. Keep column units,
+order and reference times consistent when reducing the blocks.
+
+.. code-block:: python
+
+   result = rf.fit_directional(
+       sector_normals, sector_rhs, sector_energy,
+       nshared=X.shape[1], path_precision=precision,
+   )
+   receiver = result["model"]
+   path_by_sector = result["paths"]
+   damping = result["selection"]["damping"]
+
+The path precision is an absolute positive ridge penalty in the units
+of the path normal matrix. Specify it independently of the target
+image. The solver eliminates these coefficients with a Schur complement
+before choosing receiver damping. Held scores therefore allow an
+independent path fit in the held direction. For a stricter prediction
+of a new direction, evaluate the shared model alone on an outer fold.
+The ordinary event selector above has no separate path design.
+Use ``reduce_direction`` and ``select_damping_from_sectors`` directly
+for other path subspaces or custom linearized forward operators.
+To compare absolute diagonal penalties, pass ``penalty_candidates`` to
+``select_damping`` or ``select_damping_from_sectors``. Each candidate row
+contains one positive penalty per model coefficient in the supplied mode
+order. For example, set different strengths for different interfaces or
+parameter types. Every fold uses each row unchanged. Pass the returned
+``result["penalty"]`` to ``fit_serial`` or ``fit_dask`` for the final fit.
+
+Predicting the path contribution for a new event requires a separate
+check. First fit the receiver model on *other* sectors. For each peer
+earthquake in the same sector as the new event, subtract the prediction
+of the frozen receiver model from its whitened data. Form one normal
+equation per peer with the path design alone and this residual. Omit
+the new earthquake throughout, including when estimating the shrinkage.
+
+.. code-block:: python
+
+   prediction = rf.predict_path(peer_normals, peer_rhs, peer_energies)
+   predicted_path = path_design @ prediction["path"]
+
+The function fits a path response to the peers and tests its repeatability
+by holding out each peer in turn. An unreliable correction shrinks toward
+zero. A single peer yields zero correction. With no peers, skip the
+correction entirely. The ridge parameter here is dimensionless and
+scales the mean training diagonal in each fit. This step tests prediction
+across earthquakes within a sector, separately from selection of receiver
+damping across sectors.
+
+A narrow range of slownesses can make a converted phase and a path
+arrival nearly indistinguishable. Check common structure against a
+fit without path columns, vary the path precision, and test known
+positive and negative arrivals before interpreting the separated
+amplitudes. No particular interface depth enters the selection score.
+
+Assessing illumination
+^^^^^^^^^^^^^^^^^^^^^^
+
+To identify weak illumination, group events by incident direction using
+the survey geometry. Keep repeated incidence together. Given a sector
+label per input event, and a matrix ``projection`` whose rows evaluate
+the common spatial basis at the points of interest, compute the
+following on the same pre-fit inputs used for ``fit_dask``.
+
+.. code-block:: python
+
+   info = client.map(rf.reference_information, inputs)
+   grouped = {}
+   for label, matrix in zip(sector_labels, client.gather(info), strict=True):
+       grouped[label] = grouped.get(label, 0) + matrix
+   audit = rf.illumination(model, modes, projection, list(grouped.values()))
+
+For a large survey, reduce the matrices per sector on workers before
+gathering. Use the same damping, penalty and joint setting as the fit.
+The reference calculation ignores observed amplitudes and fitted delays.
+``information_fraction`` measures how much the reference sensitivity
+reduces the prior variance. ``effective_sectors`` measures concentration
+of local sensitivity across the supplied groups. Nearby directions can
+remain correlated even when they have different labels.
+
+Use ``score`` to compare peaks relative to the linearized uncertainty
+scale and read physical amplitudes from ``estimate``. The score depends
+on the regularizer and noise model. It does not establish a false alarm
+probability. Check both whole-map and flat-reference peaks.
+
+Validate with disjoint earthquakes, spatial station holdouts and a
+flat-interface control at the observed noise level. Measure signed peak
+locations and amplitudes separately. A lower residual or a large stack
+does not establish reliable depth resolution. Treat the geological
+interpretation as experimental until these controls pass for the survey.
+
+
+Event spikes with frequency attributes
+--------------------------------------
+
+Use this experimental estimator on one live ``SeismogramEnsemble``
+per earthquake. Supply response-corrected SH, SV and L with station
+P-relative times. The solver cuts SV and L from −30 to +120 s,
+removes a linear trend and tapers 5% at each end. Avoid repeated
+tapering. Each step selects a common lag using noise-normalized energy
+in four bands spanning 0.06–0.22 Hz. Signed amplitudes shrink toward a
+separate common value for each station. A per-station ``moveout`` in
+seconds can align a selected arrival. A single shift cannot represent
+depth-dependent moveout across a large array.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_spikes import RFdecon_spikes, spike_band_rf
+   from mspasspy.algorithms.rf_spike_power import spike_power, fit_spike_power
+
+   def solve_event(event):
+       fit = RFdecon_spikes(event, return_spectra=True)
+       if fit["status"] != "ok":
+           return fit["status"], None, None, None
+       # Supply independently modeled times and coordinates on each member.
+       members = [event.member[int(i)] for i in fit["indices"]]
+       times = [tr["ps_lag_s"] for tr in members]
+       xy = [(tr["pierce_east_km"], tr["pierce_north_km"]) for tr in members]
+       stats = spike_power(fit, times, xy, [0, 100, 200, 400, 800, 1600])
+       return fit["status"], fit["ensemble"], spike_band_rf(fit, 1), stats
+
+   # One event per item from a database-backed Dask bag.
+   results = events.map(solve_event)
+
+Keep waveform consumers on workers. Pool the small power summaries
+on common frequency and distance grids before fitting. Supply an
+independent pre-P noise transfer as ``noise`` to subtract single-station
+and station-pair noise power. A matched flat model can calibrate
+propagation with ``fit_spike_power(summary, flat_reference=reference)``.
+Width is measured in seconds. Path scattering, clock errors, finite
+aperture and source removal can all produce a spatial turnover.
+Verify it on disjoint directions and compare station permutations
+before interpreting it as structure.
+
+To retain individual arrivals, pass ``prior=raw_rf`` with an unshaped
+``TimeSeriesEnsemble`` of GID coefficients in the same unique
+``record_id`` order. The pursuit fits the residual after applying
+the station resolution spectrum to the prior. All outputs include the
+prior exactly once. A band export renders fitted amplitudes with
+the common 0.125 Hz Ricker by default for matched-resolution migration.
+Use the observed transfer from ``return_spectra=True`` for spectral
+measurements. Compare against unchanged GID before accepting
+corrections. Without a prior, common support can suppress weak
+conversions seen by few stations.
 
 Implementation and compatibility notes
 --------------------------------------

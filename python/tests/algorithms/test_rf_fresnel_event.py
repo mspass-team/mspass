@@ -1,0 +1,302 @@
+import numpy as np
+import pytest
+
+from mspasspy.algorithms import rf_fresnel_event
+from mspasspy.algorithms.rf_ps import PsRayTable
+from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
+
+
+def _event(name, invalid_index=None):
+    ensemble = SeismogramEnsemble()
+    t = np.arange(6401) * 0.05 - 200.0
+    rng = np.random.default_rng(sum(map(ord, name)))
+    for i in range(3):
+        trace = Seismogram(len(t))
+        trace.t0, trace.dt, trace.tref = t[0], 0.05, TimeReferenceType.Relative
+        trace["source_id"], trace["net"], trace["sta"] = name, "XX", f"S{i}"
+        trace["record_id"] = f"{name}/XX/S{i}"
+        trace.set_live()
+        a = np.asarray(trace.data)
+        a[:] = rng.normal(0, 0.001, a.shape)
+        a[2] += np.exp(-(t**2))
+        a[1] -= 0.3 * np.exp(-((t - (25.0 + 0.1 * i)) ** 2))
+        ensemble.member.append(trace)
+    ensemble.set_live()
+    lag = np.tile([24.0, 25.0, 26.0], (3, 1))
+    shift = np.tile([[0.0], [0.1], [0.2]], (1, 3))
+    valid = np.ones_like(lag, dtype=bool)
+    if invalid_index is not None:
+        valid[invalid_index, 0] = False
+    table = PsRayTable(
+        ensemble,
+        dict(
+            lag=lag,
+            dt=shift,
+            lat=np.full_like(lag, 41.0),
+            lon=np.full_like(lag, -90.0),
+            valid=valid,
+            depth=[390.0, 400.0, 410.0],
+        ),
+    )
+    return ensemble, table
+
+
+def test_adapter_joins_station_geometry_and_preserves_p_clock(monkeypatch):
+    events, tables = zip(_event("e0", invalid_index=1), _event("e1"), _event("e2"))
+    # Reordering after tracing must preserve station P-relative comparison times.
+    original = events[1]
+    reordered = SeismogramEnsemble(original, 3)
+    for k in (2, 0, 1):
+        reordered.member.append(original.member[k])
+    reordered.set_live()
+    events = [events[0], reordered, events[2]]
+
+    def solve(
+        sv, l, dt, t0, source_t0, noise, times, lat, lon, depth, event_ids, **opts
+    ):
+        assert sv.shape == l.shape == noise.shape == (8, 3001)
+        assert dt == 0.05
+        np.testing.assert_allclose(t0, -30.0)
+        np.testing.assert_allclose(source_t0, t0)
+        np.testing.assert_allclose(
+            times[:, 1], [25.0, 25.2, 25.2, 25.0, 25.1, 25.0, 25.1, 25.2]
+        )
+        np.testing.assert_array_equal(event_ids, [0, 0, 1, 1, 1, 2, 2, 2])
+        np.testing.assert_array_equal(opts["weights"], [1, 3, 4, 5, 6, 7, 8, 9])
+        np.testing.assert_array_equal(
+            opts["band_support"], bands[[0, 2, 3, 4, 5, 6, 7, 8]]
+        )
+        r = np.zeros_like(times)
+        r[:, 1] = -0.3
+        return dict(reflectivity=r, local_reflectivity=np.zeros_like(r))
+
+    bands = np.ones((9, 3), dtype=bool)
+    bands[[1, 3, 6], [1, 2, 0]] = False
+    monkeypatch.setattr(rf_fresnel_event, "fresnel_deconvolve", solve)
+    rf = rf_fresnel_event.RFdecon_fresnel_events(
+        events,
+        tables,
+        solver_options={"weights": np.arange(1, 10), "band_support": bands},
+    )
+    assert rf["rejected"] == [
+        {"event_index": 0, "index": 1, "reason": "unsupported_ps_ray"}
+    ]
+    assert rf["indices"].tolist() == [
+        [0, 0],
+        [0, 2],
+        [1, 0],
+        [1, 1],
+        [1, 2],
+        [2, 0],
+        [2, 1],
+        [2, 2],
+    ]
+    for i, j in rf["indices"]:
+        diag = rf["diagnostics"]
+        expected = diag["times"][(rf["indices"] == [i, j]).all(axis=1), 1][0]
+        out = next(
+            x for x in rf["ensembles"][i].member if x["RF_fresnel"]["index"] == j
+        )
+        assert out["record_id"] == events[i].member[j]["record_id"]
+        assert out.npts == 3001 and out.dt == 0.05 and out.t0 == pytest.approx(-30.0)
+        assert out.t0 + out.dt * np.argmin(np.asarray(out.data)) == pytest.approx(
+            expected
+        )
+        local = next(
+            x
+            for x in rf["local_ensembles"][i].member
+            if x["record_id"] == out["record_id"]
+        )
+        assert local.live and not np.any(np.asarray(local.data))
+        assert events[i].member[j].t0 == -200.0
+
+
+def test_fresnel_native_synthetic():
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    rf = rf_fresnel_event.RFdecon_fresnel_events(events, tables)
+    assert rf["status"] == "ok" and len(rf["indices"]) == 9
+    for k in ("reflectivity", "local_reflectivity"):
+        r = rf["diagnostics"]["fit"][k]
+        assert r.shape == (9, 3) and np.isfinite(r).all()
+        np.testing.assert_allclose(r[:, 1], -0.3, atol=0.005)
+        np.testing.assert_array_equal(r[:, [0, 2]], 0.0)
+
+
+def test_penalty_weights_preserve_mean_and_neutral_gaps():
+    native = np.arange(-5.0, 21.0)
+    scale = rf_fresnel_event._native_penalty_grid(
+        np.array([0.0, 1.0, 3.0, np.nan, 17.0, 20.0]),
+        np.array([0.0, 1.0, 0.5, 0.0, 0.1, 0.0]),
+        np.array([True, True, True, False, True, True]),
+        native,
+        0.5,
+    )
+    assert scale.mean() == pytest.approx(1.0)
+    assert scale[native == 1] < 1.0 and scale[native == 20] > 1.0
+    np.testing.assert_array_equal(
+        scale[(native < 0.0) | ((native > 3.0) & (native < 17.0))], 1.0
+    )
+
+
+def test_native_sparse_spatial_control_uses_identical_native_dictionary():
+    from mspasspy.algorithms.rf_event import RFdecon_event
+
+    events, tables = zip(_event("e0", invalid_index=1), _event("e1"), _event("e2"))
+    # Include quiet Ps lags as well as the common signal to exercise the
+    # mean-preserving redistribution across the native time samples.
+    for table in tables:
+        rays = table.rays
+        for key in ("dt", "lat", "lon", "valid"):
+            rays[key] = np.pad(rays[key], ((0, 0), (1, 2)), mode="edge")
+        rays["lag"] = np.tile([10.0, 24.0, 25.0, 26.0, 40.0, 55.0], (3, 1))
+        rays["depth"] = [200.0, 390.0, 400.0, 410.0, 560.0, 720.0]
+    rng = np.random.default_rng(987)
+    for event in events:
+        for trace in event.member:
+            data = np.asarray(trace.data)
+            data[1] += rng.normal(0, 0.05, trace.npts)
+    options = dict(min_p_snr=1.0, min_stations=1)
+    native = RFdecon_event(events[0], method="group_sparse", **options)
+    fit = rf_fresnel_event.RFdecon_group_sparse_events(events, tables, **options)
+    unity = rf_fresnel_event.RFdecon_group_sparse_events(
+        events, tables, spatial_options={"min_events": 3}, **options
+    )
+    assert len(fit["indices"]) == 9  # The partially covered ray retains its local RF.
+    np.testing.assert_array_equal(fit["indices"], unity["indices"])
+    for actual, standard in zip(
+        fit["local_ensembles"][0].member, native["ensemble"].member, strict=True
+    ):
+        np.testing.assert_array_equal(
+            np.asarray(actual.data), np.asarray(standard.data)
+        )
+    for standard, no_coherence in zip(
+        fit["local_ensembles"], unity["ensembles"], strict=True
+    ):
+        for original, result in zip(standard.member, no_coherence.member, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(original.data), np.asarray(result.data)
+            )
+            assert result["RF_spatial_group_sparse"]["status"] == "unity"
+    adjusted = [r for r in fit["diagnostics"]["stations"] if "min_scale" in r]
+    assert adjusted and all(r["min_scale"] < 1 < r["max_scale"] for r in adjusted)
+    assert all(r["status"] == "ok" for r in adjusted)
+
+    assert any(
+        not np.array_equal(np.asarray(a.data), np.asarray(b.data))
+        for joint, local in zip(fit["ensembles"], fit["local_ensembles"], strict=True)
+        for a, b in zip(joint.member, local.member, strict=True)
+    )
+
+
+def test_native_sparse_spatial_indices_after_quality_control():
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    events[0].kill()
+    events[1].member[0].kill()
+    result = rf_fresnel_event.RFdecon_group_sparse_events(
+        events, tables, min_stations=1, min_p_snr=3.0
+    )
+    assert result["ensembles"][0].dead()
+    assert result["indices"].tolist() == [[1, 1], [1, 2], [2, 0], [2, 1], [2, 2]]
+    assert all(row["status"] == "unity" for row in result["diagnostics"]["stations"])
+
+
+def test_native_sparse_uses_aligned_sensitivity_tile():
+    from scipy.sparse import csr_matrix
+    from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile
+
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    depths = tables[0].rays["depth"]
+    shape = (9, 1, len(depths))
+    h = np.ones(shape)
+    h[3:6] *= -1
+    innovations = np.zeros(shape)
+    innovations[..., 1] = 40 * h[..., 1]
+    identities = tuple(
+        tuple(member[key] for key in table.keys)
+        for event, table in zip(events, tables)
+        for member in event.member
+    )
+    kernel = SensitivityKernelTile(
+        csr_matrix(h.reshape(-1, 1)),
+        innovations,
+        np.ones(shape),
+        identities,
+        [[0.064, 0.12]],
+        depths,
+    )
+    result = rf_fresnel_event.RFdecon_group_sparse_events(
+        events,
+        tables,
+        min_stations=1,
+        min_p_snr=1.0,
+        spatial_options={"sensitivity_kernel": kernel, "threshold": 1.0},
+    )
+    rows = result["diagnostics"]["stations"]
+    assert len(rows) == 9 and all(
+        row["evidence"] == "sensitivity_kernel" for row in rows
+    )
+    assert any(row.get("min_scale", 1.0) < 1.0 for row in rows)
+    kernel.identities = identities[::-1]
+    with pytest.raises(ValueError, match="identities"):
+        rf_fresnel_event.RFdecon_group_sparse_events(
+            events,
+            tables,
+            min_stations=1,
+            min_p_snr=1.0,
+            spatial_options={"sensitivity_kernel": kernel},
+        )
+
+
+def test_native_sparse_weights_for_one_held_out_model_gather():
+    from dataclasses import replace
+    from mspasspy.algorithms.rf_sensitivity import HeldOutRFModel
+
+    event, table = _event("target")
+    depths = table.rays["depth"]
+    shape = (len(event.member), 1, len(depths))
+    innovations = np.ones(shape)
+    predicted = np.zeros(shape)
+    predicted[..., 1] = 40.0
+    lags = table.rays["lag"] + table.rays["dt"]
+    tile = HeldOutRFModel(
+        innovations,
+        predicted,
+        np.ones(shape),
+        tuple(tuple(m[k] for k in table.keys) for m in event.member),
+        [[0.064, 0.12]],
+        depths,
+        lags,
+        ("train0", "train1"),
+        2,
+    )
+
+    def run(tile):
+        return rf_fresnel_event.RFdecon_group_sparse_events(
+            [event],
+            [table],
+            min_stations=1,
+            min_p_snr=1.0,
+            spatial_options={"model_prediction": tile, "threshold": 1.0},
+        )
+
+    result = run(tile)
+    rows = result["diagnostics"]["stations"]
+    assert rows and all(r["evidence"] == "model_prediction" for r in rows)
+    assert any(r.get("min_scale", 1.0) < 1.0 < r.get("max_scale", 1.0) for r in rows)
+    tiny = run(replace(tile, innovations=innovations * 1e-8))
+    adjustments = [
+        abs(r.get(name, 1.0) - 1.0)
+        for r in tiny["diagnostics"]["stations"]
+        for name in ("min_scale", "max_scale")
+    ]
+    assert 0.0 < max(adjustments) < 1e-8
+    neutral = run(replace(tile, event_count=1))
+    for local, RF in zip(
+        result["local_ensembles"][0].member, neutral["ensembles"][0].member, strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(local.data), np.asarray(RF.data))
+        assert RF["RF_spatial_group_sparse"]["status"] == "unity"
+    with pytest.raises(ValueError, match="overlap"):
+        run(replace(tile, training_events=("target", "train1")))
+    with pytest.raises(ValueError, match="lags"):
+        run(replace(tile, lags=lags + 0.5))

@@ -1,0 +1,60 @@
+# Matched USArray event default: mtz_ns_gid_matched.
+
+deconvolution_operator_type &Arr{
+    frequency_domain_gid_deconvolution &Arr{
+        deconvolution_data_window_end 120.0
+        deconvolution_data_window_start -30.0
+        deconvolution_type ns_gid
+        full_data_window_end 120.0
+        full_data_window_start -30.0
+        gid_workflow experimental_sensitivity
+        group_sparse_active_threshold 0.02
+        group_sparse_active_threshold_quantile 0.90000000000000002
+        group_sparse_active_threshold_scale 1.0
+        group_sparse_lambda 0.0
+        group_sparse_lambda_scale 1.0
+        group_sparse_max_iterations 200
+        group_sparse_tolerance 0.0001
+        lag_weight_function_width 5
+        lag_weight_penalty_function adaptive_memory
+        lag_weight_penalty_scale_factor 0.34999999999999998
+        maximum_iterations 800
+        noise_component 2
+        noise_window_end -30.05
+        noise_window_start -200.0
+        ns_gid_candidate_scan_policy all_significant
+        ns_gid_external_wavelet_allowed true
+        ns_gid_max_spikes 0
+        ns_gid_peak_probability_threshold 0.995
+        ns_gid_peak_sigma_threshold 3.0
+        ns_gid_refit_interval 5
+        ns_gid_residual_noise_ratio_floor 1.0
+        ns_gid_ridge_beta 1.0e-10
+        ns_gid_use_empirical_noise_threshold true
+        residual_fractional_improvement_floor 0.0001
+        residual_ratio_floor 0.01
+        rf_preset mtz_ns_gid_matched
+        shaping_wavelet_dt 0.050000000000000003
+        shaping_wavelet_frequency 0.125
+        shaping_wavelet_type ricker
+        target_sample_interval 0.050000000000000003
+        wavelet_window_end 120.0
+        wavelet_window_start -30.0
+    }
+    ns_gid &Arr{
+        deconvolution_data_window_end 120.0
+        deconvolution_data_window_start -30.0
+        ns_gid_alpha 1.0
+        ns_gid_gain_max 1000.0
+        ns_gid_mu_min 0.0030000000000000001
+        ns_gid_noise_floor 9.9999999999999998e-13
+        ns_gid_snr_taper_high 3.0
+        ns_gid_snr_taper_low 1.0
+        ns_gid_use_reliability_taper false
+        operator_nfft 4096
+        shaping_wavelet_dt 0.050000000000000003
+        shaping_wavelet_frequency 0.125
+        shaping_wavelet_type ricker
+        target_sample_interval 0.050000000000000003
+    }
+}

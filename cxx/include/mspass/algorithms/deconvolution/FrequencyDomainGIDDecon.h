@@ -27,6 +27,11 @@ requires both a loaded signal window and residual-domain noise window.  External
 PowerSpectrum noise is accepted by ns_gid and group_sparse because both use
 NS-GID inverse-operator regularization; it does not replace load(d, dwin, nwin)
 or loadnoise(d, nwin).
+
+For group_sparse, the optional constructor parameter group_sparse_output_mode
+defaults to refit.  Setting it to penalized emits all nonzero valid proximal
+groups with their penalized amplitudes and bypasses the additional support
+threshold and amplitude refit.
 */
 class FrequencyDomainGIDDecon : public ScalarDecon {
 public:
@@ -107,6 +112,10 @@ public:
   void clear_external_wavelet();
   /*! Clear externally loaded noise or noise spectrum and invalidate state. */
   void clear_external_noise();
+  /*! Return the physical spike lag in seconds for every deconvolution sample
+   * of the loaded record. The FIR support rule still masks edge samples.
+   */
+  std::vector<double> group_sparse_lag_times() const;
   /*! Return the configured deconvolution-window start time. */
   double deconvolution_window_start() const { return this->fftwin.start; };
   /*! Return the configured deconvolution-window end time. */
@@ -179,7 +188,12 @@ public:
   estimate.  The method resets prior processed products before computing a new
   inverse operator, sparse spike train, and QC state.
   */
-  void process();
+  void process() override;
+  /*! Process the loaded record with positive, sample-indexed group penalties.
+   * The scales apply to this call only. Use group_sparse_lag_times to obtain
+   * the input clock. The convolution dictionary and base lambda stay fixed.
+   */
+  void process_group_sparse_with_lag_scales(const std::vector<double> &scales);
   /*! \brief Return the shaped deconvolution result.
 
   The sparse output is convolved with the configured shaping wavelet and
@@ -208,6 +222,7 @@ public:
   mspass::utility::Metadata QCMetrics();
 
 private:
+  void process_with_lag_scales(const std::vector<double> &lag_scales);
   mspass::seismic::CoreSeismogram d_all, d_decon, r, n;
   mspass::algorithms::TimeWindow dwin, outputwin, nwin, fftwin, waveletwin;
   int inverse_operator_nfft;
@@ -316,6 +331,7 @@ private:
   double ns_fractional_improvement_final,
       ns_fractional_improvement_state_final, ns_ridge_beta;
   int ns_max_spikes, ns_refit_interval;
+  bool ns_scan_all_significant_candidates;
   /* Audit post-refit terminal scans and any continuation they unlock. */
   int ns_refit_epochs, ns_refit_resume_count;
   bool ns_use_empirical_noise_threshold, ns_converged;
@@ -333,6 +349,7 @@ private:
   double adaptive_penalty_noise_amplitude;
   double adaptive_penalty_memory_linf;
   double adaptive_penalty_memory_l2;
+  std::string group_sparse_output_mode;
   double group_sparse_lambda, group_sparse_lambda_scale;
   double group_sparse_lambda_used, group_sparse_tolerance;
   double group_sparse_active_threshold, group_sparse_active_threshold_scale;
@@ -340,6 +357,7 @@ private:
   double group_sparse_active_threshold_quantile_value;
   double group_sparse_active_threshold_used;
   double group_sparse_objective_initial, group_sparse_objective_final;
+  double group_sparse_proximal_objective, group_sparse_relative_duality_gap;
   double group_sparse_fractional_improvement_final;
   double group_sparse_debiased_objective_final;
   double group_sparse_debiased_fractional_improvement_final;
@@ -351,7 +369,7 @@ private:
   int group_sparse_max_iterations, group_sparse_iterations;
   int group_sparse_active_groups;
   bool group_sparse_converged, group_sparse_refit_condition_guard_applied;
-  bool group_sparse_refit_fallback_to_pre_debias;
+  bool group_sparse_refit_attempted, group_sparse_refit_fallback_to_pre_debias;
   std::string group_sparse_refit_fallback_reason;
 
   void initialize_inverse_operator();

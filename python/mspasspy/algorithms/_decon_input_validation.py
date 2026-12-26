@@ -86,8 +86,10 @@ def validate_external_wavelet_timeseries(
 def validate_external_wavelet_analysis_context(wavelet, datum, analysis_t0, caller):
     """Validate datum-dependent GID compatibility without changing an engine.
 
-    Overlap is intentionally not required.  The C++ common-grid builder
-    supports disjoint, sample-aligned records when their union is representable.
+    The configured analysis start is a window request.  Native WindowData
+    uses the nearest datum sample as the analysis origin.  The external
+    wavelet must already be aligned to that physical grid.  The native
+    common-grid builder also supports disjoint, sample-aligned records.
     """
     validate_gid_rf_lag_domain(datum, caller)
     if wavelet.tref != datum.tref:
@@ -113,9 +115,18 @@ def validate_external_wavelet_analysis_context(wavelet, datum, analysis_t0, call
             ErrorSeverity.Invalid,
         )
 
+    int_limit = np.iinfo(np.int32).max
+    datum_grid_offset = (float(analysis_t0) - float(datum.t0)) / float(datum.dt)
+    if not np.isfinite(datum_grid_offset) or abs(datum_grid_offset) > int_limit:
+        raise MsPASSError(
+            f"{caller}: analysis origin offset exceeds the supported "
+            "signed-int grid limit",
+            ErrorSeverity.Invalid,
+        )
+    grid_t0 = datum.time(datum.sample_number(analysis_t0))
+
     def checked_grid_coordinate(time, label):
-        q = (float(time) - float(analysis_t0)) / float(datum.dt)
-        int_limit = np.iinfo(np.int32).max
+        q = (float(time) - float(grid_t0)) / float(datum.dt)
         if not np.isfinite(q) or abs(q) > int_limit:
             raise MsPASSError(
                 f"{caller}: {label} offset exceeds the supported "
@@ -129,18 +140,14 @@ def validate_external_wavelet_analysis_context(wavelet, datum, analysis_t0, call
                 f"{caller}: {label} is not aligned to the analysis sample grid",
                 ErrorSeverity.Invalid,
             )
+        return q, nearest
 
-    checked_grid_coordinate(wavelet.t0, "wavelet start")
-    checked_grid_coordinate(wavelet.endtime(), "wavelet endpoint")
-    datum_grid_offset = (float(analysis_t0) - float(datum.t0)) / float(datum.dt)
-    if not np.isfinite(datum_grid_offset) or not np.isclose(
-        datum_grid_offset,
-        round(datum_grid_offset),
-        rtol=0.0,
-        atol=min(1.0e-3, 1.0e-6 * max(1.0, abs(datum_grid_offset))),
-    ):
+    _, start_index = checked_grid_coordinate(wavelet.t0, "wavelet start")
+    endpoint, _ = checked_grid_coordinate(wavelet.endtime(), "wavelet endpoint")
+    if abs(endpoint - (start_index + wavelet.npts - 1)) > 1.0e-3:
         raise MsPASSError(
-            f"{caller}: analysis origin is not aligned to the input datum grid",
+            f"{caller}: wavelet endpoint does not match its sample count "
+            "on the analysis sample grid",
             ErrorSeverity.Invalid,
         )
     return wavelet
