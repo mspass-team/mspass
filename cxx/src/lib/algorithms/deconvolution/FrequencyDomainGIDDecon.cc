@@ -280,6 +280,16 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
     leaf_parameters_changed = false;
     external_wavelet_allowed = GetBoolDefault(
         mdgid, "ns_gid_external_wavelet_allowed", true);
+    const string noise_estimator =
+        mdgid.is_defined("ns_gid_noise_estimator")
+            ? mdgid.get_string("ns_gid_noise_estimator")
+            : "periodogram";
+    if (noise_estimator != "periodogram" && noise_estimator != "wavelet_welch")
+      throw MsPASSError(base_error +
+                            "ns_gid_noise_estimator must be periodogram or "
+                            "wavelet_welch",
+                        ErrorSeverity::Fatal);
+    ns_use_wavelet_welch_noise = noise_estimator == "wavelet_welch";
     // This multiplier applies to the robust scalar-component sigma RMS, not
     // the 3C vector-amplitude RMS used by the empirical threshold.
     ns_peak_sigma_threshold =
@@ -478,6 +488,9 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   gid_noise_samples_loaded = 0;
   gid_noise_samples_used = 0;
   gid_noise_truncated = false;
+  ns_noise_estimator_used = "not_run";
+  ns_noise_segment_samples = 0;
+  ns_noise_segment_count = 0;
   processed = false;
 }
 
@@ -872,13 +885,28 @@ void FrequencyDomainGIDDecon::initialize_inverse_operator() {
       mtop->loadnoise(mt_noise);
     } else if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
       NoiseStableDecon *nsop = dynamic_cast<NoiseStableDecon *>(preprocessor.get());
-      if (external_noise_spectrum_loaded)
+      if (external_noise_spectrum_loaded) {
         nsop->loadnoise(external_noise_spectrum);
-      else if (external_noise_loaded)
-        nsop->loadnoise(external_noise);
-      else {
-        CoreTimeSeries nts(ExtractComponent(n, noise_component));
-        nsop->loadnoise(nts);
+        ns_noise_estimator_used = "external_spectrum";
+      } else {
+        const CoreTimeSeries noise_samples(external_noise_loaded
+                                             ? CoreTimeSeries(external_noise)
+                                             : CoreTimeSeries(ExtractComponent(
+                                                   n, noise_component)));
+        if (ns_use_wavelet_welch_noise) {
+          ns_noise_segment_count = nsop->load_wavelet_welch_noise(
+              noise_samples.s, static_cast<int>(srcwavelet.npts()));
+          ns_noise_segment_samples =
+              min(static_cast<int>(noise_samples.npts()),
+                  static_cast<int>(srcwavelet.npts()));
+          ns_noise_estimator_used = "wavelet_welch";
+        } else {
+          nsop->loadnoise(noise_samples);
+          ns_noise_segment_count = 1;
+          ns_noise_segment_samples = min(static_cast<int>(noise_samples.npts()),
+                                         actual_inverse_operator_size());
+          ns_noise_estimator_used = "periodogram";
+        }
       }
     }
     preprocessor->ScalarDecon::load(leafwavelet.s, leafwavelet.s);
@@ -2072,6 +2100,14 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
   md.put("gid_noise_samples_loaded", gid_noise_samples_loaded);
   md.put("gid_noise_samples_used", gid_noise_samples_used);
   md.put("gid_noise_truncated", gid_noise_truncated);
+  if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
+    md.put("ns_gid_noise_estimator_used",
+           processed ? ns_noise_estimator_used : "not_run");
+    md.put("ns_gid_noise_segment_samples",
+           processed ? ns_noise_segment_samples : 0);
+    md.put("ns_gid_noise_segment_count",
+           processed ? ns_noise_segment_count : 0);
+  }
   int leaf_noise_samples_loaded(0);
   int leaf_noise_samples_used(0);
   bool leaf_noise_truncated(false);

@@ -249,6 +249,9 @@ private:
   std::vector<double> adaptive_penalty_retention;
   std::list<ThreeCSpike> spikes;
   double ns_peak_sigma_threshold, ns_peak_probability_threshold;
+  bool ns_use_wavelet_welch_noise;
+  std::string ns_noise_estimator_used;
+  int ns_noise_segment_samples, ns_noise_segment_count;
   double ns_residual_noise_ratio_floor, ns_peak_threshold;
   double ns_last_peak_significance, ns_noise_l2, ns_noise_amplitude_rms;
   double ns_noise_component_sigma_rms, ns_noise_component_sigma_rms_robust;

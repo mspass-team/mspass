@@ -343,6 +343,76 @@ noise, residual-domain stopping or support decisions.  An external
 residual-domain noise window or time-domain noise estimate is still needed for
 sparse iteration stopping or group-sparse support decisions.
 
+Frequency-domain GID noise spectrum
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Frequency-domain ``ns_gid`` and ``group_sparse`` use the noise-stable inverse
+operator.  The top-level GID key ``ns_gid_noise_estimator`` selects how that
+operator estimates its noise power spectrum.  The default ``periodogram``
+preserves the existing full-noise-vector estimate.  ``wavelet_welch`` estimates
+noise power from rectangular segments with the same sample aperture as the
+actual source wavelet.  This option applies only to frequency-domain
+``ns_gid`` and ``group_sparse``.  It does not change time-domain GID or other
+frequency-domain modes.
+
+Let ``M`` be the number of samples in the source wavelet and ``N`` the number
+of samples in the selected time-domain noise series.  Each rectangular segment
+has ``min(N, M)`` samples.  Segment starts are spaced approximately half a
+segment apart and cover the first and last possible starts.  The engine sums
+the segment periodograms and multiplies the sum by
+``M / (segment_length * segment_count)``.  Thus, when noise is shorter than
+the source wavelet, its single segment is scaled by ``M/N``.  When ``N`` is at
+least ``M``, the segment spectra are averaged without an additional length
+scale.
+
+With a 0.05 s sample interval, the MTZ windows ``(-5, 20)`` and ``(-200,
+-10)`` contain 501 and 3,801 samples.  ``wavelet_welch`` therefore uses 501
+sample segments, distributed across the complete pre-event record, and reports
+14 segments for these exact windows.  The estimator does not truncate the
+3,801-sample noise record used by the GID residual-noise calculation.  The
+noise-window sample counts and truncation status continue to be reported by
+``gid_noise_samples_loaded``, ``gid_noise_samples_used``, and
+``gid_noise_truncated``.
+
+The segment duration limits frequency resolution to about 0.04 Hz for these
+MTZ settings.  Zero padding gives a finer frequency grid without restoring the
+resolution of the full 190 s periodogram.  Averaging overlapping segments can
+reduce bin-to-bin variability, but the segments are correlated.  The shorter
+aperture can produce lower noise power than a full-window periodogram and can
+weaken inverse damping in some bands.  Check inverse gain and effective
+bandwidth on representative data.  The estimator is based on input noise
+power.  It does not select conversion-time windows or identify mantle phases.
+
+An external ``PowerSpectrum`` takes precedence over ``ns_gid_noise_estimator``.
+In that case the estimator QC reports ``external_spectrum`` and zero internally
+estimated segments.  The supplied spectrum regularizes the inverse operator.
+Residual-domain stopping or support decisions still require the configured
+noise window or a time-domain noise estimate.
+
+For one-off calls, set the estimator through the existing ``RFdecon`` API:
+
+.. code-block:: python
+
+   from mspasspy.algorithms.RFdeconProcessor import RFdecon
+
+   rf = RFdecon(
+       seis,
+       alg="FrequencyDomainGID",
+       pf="RFdeconGIDMTZ.pf",
+       deconvolution_type="ns_gid",
+       gid_parameters={"ns_gid_noise_estimator": "wavelet_welch"},
+   )
+   qc = rf["RFdecon_properties"]
+   print(
+       qc["ns_gid_noise_estimator_used"],
+       qc["ns_gid_noise_segment_samples"],
+       qc["ns_gid_noise_segment_count"],
+   )
+
+Set ``deconvolution_type="group_sparse"`` to use the same estimator with the
+group-sparse solver.  Leaving the key absent or setting it to ``periodogram``
+selects the existing estimate.
+
 Choosing an operator
 --------------------
 

@@ -460,6 +460,38 @@ def make_gid_pf_text(
     branch_name = _gid_branch_name(canonical_alg)
     context = f"make_gid_pf_text({canonical_alg})"
     for key, value in overrides.items():
+        if key == "ns_gid_noise_estimator":
+            if canonical_alg != "FrequencyDomainGID":
+                raise MsPASSError(
+                    f"{context}: ns_gid_noise_estimator requires FrequencyDomainGID",
+                    ErrorSeverity.Fatal,
+                )
+            if value not in ("periodogram", "wavelet_welch"):
+                raise MsPASSError(
+                    f"{context}: ns_gid_noise_estimator must be periodogram or wavelet_welch",
+                    ErrorSeverity.Fatal,
+                )
+            lines = text.splitlines(keepends=True)
+            start, end = _find_pf_branch_line_range(lines, branch_name, context)
+            declaration = re.compile(r"^\s*ns_gid_noise_estimator(?:\s|$)")
+            declared = [
+                line for line in lines[start + 1 : end] if declaration.match(line)
+            ]
+            if not declared:
+                indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+                lines.insert(end, f"{indent}    ns_gid_noise_estimator periodogram\n")
+                text = "".join(lines)
+            elif any(
+                not re.fullmatch(
+                    r"[ 	]*ns_gid_noise_estimator[ 	]+[^\s#&]\S*([ 	]*(#.*)?)",
+                    line.rstrip("\r\n"),
+                )
+                for line in declared
+            ):
+                raise MsPASSError(
+                    f"{context}: expected one scalar key {key!r} in {branch_name!r}",
+                    ErrorSeverity.Fatal,
+                )
         text = _replace_pf_scalar_in_branch(text, branch_name, key, value, context)
     return text
 
@@ -533,7 +565,26 @@ def make_gid_engine(
     )
     if canonical_alg == "TimeDomainGID":
         return TimeDomainGIDDecon(pfhandle)
-    return FrequencyDomainGIDDecon(pfhandle)
+    return _make_frequency_domain_gid_engine(pfhandle)
+
+
+def _make_frequency_domain_gid_engine(pf):
+    engine = FrequencyDomainGIDDecon(pf)
+    options = pf.get_branch("deconvolution_operator_type").get_branch(
+        "frequency_domain_gid_deconvolution"
+    )
+    key = "ns_gid_noise_estimator"
+    if (
+        options.is_defined(key)
+        and options.get_string(key) == "wavelet_welch"
+        and not engine.QCMetrics().is_defined("ns_gid_noise_estimator_used")
+    ):
+        raise MsPASSError(
+            "wavelet_welch requires a FrequencyDomainGID build with Welch support "
+            "and the ns_gid or group_sparse solver",
+            ErrorSeverity.Fatal,
+        )
+    return engine
 
 
 class RFdeconProcessor:
@@ -817,7 +868,7 @@ class RFdeconProcessor:
         elif alg == "FrequencyDomainGID":
             mdtop = pfhandle.get_branch("deconvolution_operator_type")
             self.md = Metadata(mdtop.get_branch("frequency_domain_gid_deconvolution"))
-            self.processor = FrequencyDomainGIDDecon(pfhandle)
+            self.processor = _make_frequency_domain_gid_engine(pfhandle)
             self.__uses_noise = True
             self.__is_3c_engine = True
         else:
@@ -1334,10 +1385,21 @@ class RFdeconProcessor:
                 and not key.startswith("lag_weight")
             }
         if decon_type != "ns_gid":
+            # Frequency-domain group_sparse uses the same noise estimator.
+            shared_noise_qc = {
+                "ns_gid_noise_estimator_used",
+                "ns_gid_noise_segment_samples",
+                "ns_gid_noise_segment_count",
+            }
             qcmd = {
                 key: value
                 for key, value in qcmd.items()
                 if not key.startswith("ns_gid")
+                or (
+                    decon_type == "group_sparse"
+                    and key in shared_noise_qc
+                    and key in qcmeth_output
+                )
             }
         if self.__is_3c_engine:
             return dict(qcmd)
