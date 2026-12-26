@@ -2641,6 +2641,7 @@ less evidence as the local innovation approaches zero in noise units.
 
 .. code-block:: python
 
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
    from mspasspy.algorithms.rf_sensitivity import HeldOutRFModel
 
    reference_rf = measurement.measure(reference)

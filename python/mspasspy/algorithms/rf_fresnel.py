@@ -39,18 +39,14 @@ def _filtered(values, filters):
     )
 
 
-def _matched(row, wavelet, noise, lags, dt, data_t0, wavelet_t0):
-    """Return signed matched-filter evidence, scales, and a reusable correlator."""
-    length = row.shape[-1] + wavelet.shape[-1] - 1
-    size = fft.next_fast_len(length, real=True)
-    spectrum = fft.rfft(wavelet[:, ::-1], size)
+def _source_window_support(wavelet, lags, dt, data_t0, wavelet_t0, data_n):
+    """Return correlation sample coordinates and the 80% source-energy mask."""
     indices = (lags - data_t0 + wavelet_t0) / dt + wavelet.shape[-1] - 1
-    slots = np.arange(length)
     positions = np.arange(wavelet.shape[-1])
     cumulative = np.cumsum(wavelet**2, axis=1)
     # Require most of the source energy to be contained on the target clock.
     left = wavelet.shape[-1] - 1 - indices
-    right = left + row.shape[-1] - 1
+    right = left + data_n - 1
     usable = np.stack(
         [
             np.interp(right, positions, c, left=0.0)
@@ -60,6 +56,18 @@ def _matched(row, wavelet, noise, lags, dt, data_t0, wavelet_t0):
         ]
     ) & np.isfinite(indices)
     usable &= cumulative[:, -1:] > 0.0
+    return indices, usable
+
+
+def _matched(row, wavelet, noise, lags, dt, data_t0, wavelet_t0):
+    """Return signed matched-filter evidence, scales, and a reusable correlator."""
+    length = row.shape[-1] + wavelet.shape[-1] - 1
+    size = fft.next_fast_len(length, real=True)
+    spectrum = fft.rfft(wavelet[:, ::-1], size)
+    indices, usable = _source_window_support(
+        wavelet, lags, dt, data_t0, wavelet_t0, row.shape[-1]
+    )
+    slots = np.arange(length)
 
     # Circular alignment on the noise window estimates the variance of
     # projecting stationary colored noise onto the band-limited wavelet.

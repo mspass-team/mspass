@@ -16,6 +16,7 @@ from mspasspy.algorithms.rf_fresnel import (
     _filtered,
     _matched,
     _other_event_scores,
+    _source_window_support,
     fresnel_deconvolve,
     fresnel_radius,
 )
@@ -363,14 +364,20 @@ def _native_penalties(
     filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
     spectra = []
     for _, _, flat_index, ray, prep, i, native_clock, report in rows:
-        y, l, noise = (
-            _filtered(prep[k][i : i + 1], filters)[0]
-            for k in ("sv", "wavelets", "sv_noise")
-        )
-        match, _ = _matched(
-            y, l, noise, ray[0], dt, prep["t0"][i], prep["wavelet_t0"][i]
-        )
-        score = match(y)
+        t0, w0 = prep["t0"][i], prep["wavelet_t0"][i]
+        if model_prediction is None:
+            y, l, noise = (
+                _filtered(prep[k][i : i + 1], filters)[0]
+                for k in ("sv", "wavelets", "sv_noise")
+            )
+            match, _ = _matched(y, l, noise, ray[0], dt, t0, w0)
+            score = match(y)
+        else:
+            wavelet = _filtered(prep["wavelets"][i : i + 1], filters)[0]
+            _, usable = _source_window_support(
+                wavelet, ray[0], dt, t0, w0, prep["sv"].shape[-1]
+            )
+            score = np.where(usable, 1.0, np.nan)
         if band_support is not None:
             score[~band_support[flat_index]] = np.nan
         if report is not None:
