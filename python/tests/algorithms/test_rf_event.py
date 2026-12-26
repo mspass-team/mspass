@@ -391,6 +391,73 @@ def test_conditioning_precedes_cropping_and_preserves_original():
     assert invalid["rejected"] == [{"index": 0, "reason": "unsupported_bandpass"}]
 
 
+def test_matched_bandpass_isolates_noise_from_late_p():
+    values = _trace()
+    stronger = values.copy()
+    stronger[:, 440:452] += 100.0
+    t0 = -220.017  # Fractional P alignment on the native 0.5 s clock.
+    event = _ensemble([_member(values, t0=t0), _member(stronger, sta="S01", t0=t0)])
+    before = _snapshot(event)
+    options = dict(min_p_snr=0, min_stations=1, detrend="linear")
+    cutoffs = (0.064, 0.12)
+    noise_slice = slice(50, 351)  # P−195 through P−45 inclusive.
+    sos = butter(3, cutoffs, btype="bandpass", fs=2.0, output="sos")
+    expected = sosfiltfilt(sos, detrend(values[:, : noise_slice.stop]))[:, noise_slice]
+    for filter_options in (
+        {"bandpass": cutoffs},
+        {"effective_band": {"mode": "fixed", "limits_hz": cutoffs}},
+    ):
+        prepared = rf_event.prepare_rf_event(event, **options, **filter_options)
+        one, two = (np.asarray(member.data) for member in prepared["ensemble"].member)
+        np.testing.assert_array_equal(one[:, noise_slice], expected)
+        np.testing.assert_array_equal(two[:, noise_slice], expected)
+        assert not np.allclose(one[:, 440:452], two[:, 440:452])
+    overlap = rf_event.prepare_rf_event(
+        event,
+        preprocessing="matched",
+        noise_window=(-195, -25),
+        bandpass=cutoffs,
+        **options,
+    )
+    assert {row["reason"] for row in overlap["rejected"]} == {
+        "bandpass_overlapping_noise_window"
+    }
+    preset = rf_event.RFdeconProcessor(
+        alg="FrequencyDomainGID", preset="mtz_ns_gid_matched"
+    )
+    text = preset._pf_text.replace("0.050000000000000003", "0.5")
+    text = text.replace("noise_window_end -30.050000000000001", "noise_window_end -31")
+    processor = rf_event.RFdeconProcessor(alg="FrequencyDomainGID", _pf_text=text)
+    native_slice = slice(40, 379)  # P−200 through P−31 inclusive.
+    native = rf_event.prepare_rf_event(
+        event, preprocessing="matched", engine=processor, bandpass=cutoffs, **options
+    )
+    common = rf_event.prepare_rf_event(
+        event,
+        preprocessing="matched",
+        engine=processor,
+        bandpass=cutoffs,
+        noise_window=(-200, -31),
+        **options,
+    )
+    np.testing.assert_array_equal(
+        native["noise"], np.broadcast_to(expected[2], (2, 301))
+    )
+    np.testing.assert_array_equal(
+        native["sv_noise"], np.broadcast_to(expected[1], (2, 301))
+    )
+    expected_native = sosfiltfilt(sos, detrend(values[:, : native_slice.stop]))[
+        :, native_slice
+    ]
+    for trace in native["ensemble"].member:
+        np.testing.assert_array_equal(
+            np.asarray(trace.data)[:, native_slice], expected_native
+        )
+    for key in ("wavelets", "sv", "wavelet_zero", "wavelet_t0", "t0"):
+        np.testing.assert_array_equal(native[key], common[key])
+    _assert_unchanged(event, before)
+
+
 def test_joint_nonconvergence_is_visible_on_each_output():
     event = _ensemble([_member(_trace(seed=i), sta=f"A{i}") for i in range(3)])
     result = rf_event.RFdecon_event(
@@ -697,6 +764,9 @@ def test_event_default_matches_conditioned_native_window(method):
     assert rf.t0 == pytest.approx(-30.017)
     assert output["diagnostics"]["preprocessing"]["taper_fraction"] == 0.05
     assert qc["rf_preset"] == f"mtz_{method}_matched"
+    if method == "ns_gid":
+        assert qc["ns_gid_candidate_scan_policy"] == "all_significant"
+        assert qc["residual_fractional_improvement_floor"] == 1.0e-4
 
     prepared = rf_event.prepare_rf_event(event, min_p_snr=0.0, min_stations=1)
     assert prepared["sv"].shape == prepared["sv_noise"].shape == (1, 3001)

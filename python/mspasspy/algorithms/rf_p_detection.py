@@ -74,8 +74,14 @@ def _window_rms(windows):
     return peaks[..., 0] * np.sqrt(np.mean(scaled**2, axis=-1))
 
 
-def _p_detection(longitudinal, dt, noise_slice, pick_slice, config):
-    """Detect direct P on a temporary filtered copy of the longitudinal trace."""
+def _p_detection(
+    longitudinal, dt, noise_slice, pick_slice, config, *, noise_prefix=None
+):
+    """Detect P using the full trace for the pick and an optional noise prefix.
+
+    For matched conditioning, noise_prefix is the independently detrended
+    longitudinal record through the last noise sample.
+    """
     result = {"decision": "reject"}
 
     def reject(reason):
@@ -113,24 +119,43 @@ def _p_detection(longitudinal, dt, noise_slice, pick_slice, config):
     if peak == 0 or not np.isfinite(peak):
         return reject("invalid_samples")
     samples = samples / peak
-    if not np.any(np.diff(samples[noise_slice])):
+    if noise_prefix is None:
+        background_peak = peak
+        background_samples = samples
+    else:
+        background_peak = np.max(np.abs(noise_prefix))
+        if background_peak == 0 or not np.isfinite(background_peak):
+            return reject("flat_noise")
+        background_samples = noise_prefix / background_peak
+    if not np.any(np.diff(background_samples[noise_slice])):
         return reject("flat_noise")
     for name, band in (("target", config.target_band), ("timing", config.timing_band)):
         try:
             sos = butter(3, band, btype="bandpass", fs=sample_rate, output="sos")
             filtered = sosfiltfilt(sos, samples)
+            background = (
+                filtered
+                if noise_prefix is None
+                else sosfiltfilt(sos, background_samples)
+            )[noise_slice][: noise_blocks * samples_in_p]
         except (ValueError, FloatingPointError, OverflowError):
             return reject("unsupported_bandpass")
-        if not np.isfinite(filtered).all():
+        if not np.isfinite(filtered).all() or not np.isfinite(background).all():
             return reject("nonfinite_bandpass")
-        background = filtered[noise_slice][: noise_blocks * samples_in_p]
         block_rms = _window_rms(background.reshape(noise_blocks, samples_in_p))
         noise_rms = np.median(block_rms)
         if not np.isfinite(noise_rms) or noise_rms <= 0:
             return reject("flat_noise")
         signal_rms = _window_rms(filtered[pick_slice])
         with np.errstate(over="ignore", invalid="ignore"):
-            ratio = float(signal_rms / noise_rms)
+            if noise_prefix is None:
+                ratio = float(signal_rms / noise_rms)
+            elif signal_rms == 0:
+                ratio = 0.0
+            else:
+                log_ratio = np.log(signal_rms) - np.log(noise_rms)
+                log_ratio += np.log(peak) - np.log(background_peak)
+                ratio = float(np.exp(min(log_ratio, np.log(np.finfo(float).max))))
             largest_ratio = float(np.max(block_rms) / noise_rms)
         if not (np.isfinite(ratio) and np.isfinite(largest_ratio)):
             return reject("nonfinite_ratio")

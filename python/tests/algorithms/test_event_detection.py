@@ -83,6 +83,41 @@ def test_preparation_reports_review_and_reject_without_mutating_inputs(event):
     assert with_review["ensemble"].member[1]["RF_p_detection"]["decision"] == "review"
 
 
+def test_matched_detection_noise_threshold_is_independent_of_p(event):
+    weak = Seismogram(event.member[0])
+    strong = Seismogram(weak)
+    strong["sta"] = "strong"
+    for trace in (weak, strong):
+        # A background burst keeps the measured threshold above the policy floor.
+        np.asarray(trace.data)[2, 600:740] *= 30.0
+    time = strong.t0 + strong.dt * np.arange(strong.npts)
+    arrival = (time >= -2) & (time <= 6)
+    envelope = np.exp(-0.5 * ((time[arrival] - 1) / 1.3) ** 2)
+    np.asarray(strong.data)[2, arrival] += (
+        100
+        * envelope
+        * (
+            np.sin(2 * np.pi * 0.3 * time[arrival])
+            + np.sin(2 * np.pi * 1.5 * time[arrival])
+        )
+    )
+    pair = SeismogramEnsemble()
+    pair.member.extend([weak, strong])
+    pair.set_live()
+    result = prepare_rf_event(
+        pair,
+        preprocessing="matched",
+        p_detection=config(),
+        detrend="linear",
+        min_stations=1,
+    )
+    first, second = result["p_detection"].values()
+    for band in ("target", "timing"):
+        assert first[band]["threshold"] == second[band]["threshold"]
+        assert first[band]["threshold"] > config().min_ratio
+        assert first[band]["ratio"] < second[band]["ratio"]
+
+
 def test_detection_precedes_solver_bandpass_and_preserves_legacy_option(event):
     base = prepare_rf_event(event, preprocessing="legacy", p_detection=config())
     filtered = prepare_rf_event(

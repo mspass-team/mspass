@@ -421,10 +421,17 @@ def prepare_rf_event(
     The P window for spectral estimation must lie within the wavelet
     window and be disjoint from the noise. In fixed mode, limits_hz sets
     externally vetted cutoffs. The selected filter is applied equally to
-    T, SV and L on the full input clock. Its output feeds all data, source
-    and noise crops. Screening P SNR is evaluated on the input to this
-    adaptive step. RF_effective_band metadata and the indexed
-    effective_band result record support or a rejection reason.
+    T, SV and L. In matched preprocessing, data and source use the
+    full-record filter, while the noise crop is filtered using only the
+    record through the last noise sample. Optional full-record detrending
+    is fitted separately on this prefix. With matched preprocessing, the
+    noise window must precede data, source and P screening windows with
+    enough prefix samples for filter padding. If a native GID engine
+    uses a different noise window, its noise crop uses its own prefix
+    and must precede the native signal window. For effective_band,
+    screening P SNR is evaluated before filtering. RF_effective_band
+    metadata and the indexed effective_band result record support or a
+    rejection reason.
     The default standalone preparation uses matched P−30 to P+120 s data
     and source windows, an equal-duration noise window from P−195 to
     P−45 s, linear detrending within the data window, and a 5% cosine
@@ -677,6 +684,47 @@ def prepare_rf_event(
             if np.all(array[l_axis, noise] == array[l_axis, noise.start]):
                 rejected[i] = "zero_l_noise"
                 continue
+        isolate_solver_noise = matched and (
+            bandpass is not None or band_config is not None
+        )
+        native_noise = noise
+        if isolate_solver_noise:
+            if noise.stop > min(data.start, wave.start, pick.start):
+                rejected[i] = "bandpass_overlapping_noise_window"
+                continue
+            if member_check is not None:
+                native_window = (engine.nwin.start, engine.nwin.end)
+                if native_window != noise_window:
+                    native_noise = _samples(native_window, start, interval, datum.npts)
+                native_signal_start = _nearest(
+                    (engine.full_dwin.start - start) / interval
+                )
+                if native_noise.stop > min(data.start, native_signal_start):
+                    rejected[i] = "bandpass_overlapping_native_noise_window"
+                    continue
+                if native_noise != noise and _zero_fill(
+                    array, interval, (native_noise,)
+                ):
+                    rejected[i] = "interior_zero_fill"
+                    continue
+        noise_prefix = native_prefix = None
+        if isolate_solver_noise or (matched and p_detection is not None):
+            noise_prefix = array[:, : noise.stop]
+            native_prefix = array[:, : native_noise.stop]
+            if detrend is not None:
+                noise_prefix = detrend_samples(noise_prefix, axis=-1, type=detrend)
+                if native_noise.stop == noise.stop:
+                    native_prefix = noise_prefix
+                else:
+                    native_prefix = detrend_samples(
+                        native_prefix, axis=-1, type=detrend
+                    )
+                if not np.isfinite(noise_prefix).all() or (
+                    native_prefix is not noise_prefix
+                    and not np.isfinite(native_prefix).all()
+                ):
+                    rejected[i] = "nonfinite_detrended"
+                    continue
         conditioned = None
         if detrend is not None:
             conditioned = detrend_samples(array, axis=-1, type=detrend)
@@ -685,7 +733,14 @@ def prepare_rf_event(
                 continue
             array = conditioned
         if p_detection is not None:
-            report = _p_detection(array[l_axis], interval, noise, pick, p_detection)
+            report = _p_detection(
+                array[l_axis],
+                interval,
+                noise,
+                pick,
+                p_detection,
+                noise_prefix=None if noise_prefix is None else noise_prefix[l_axis],
+            )
             detection_report[i] = dict(
                 report,
                 target_band=list(p_detection.target_band),
@@ -721,7 +776,9 @@ def prepare_rf_event(
                 else:
                     report = estimate_rf_effective_band(
                         array[l_axis, pulse],
-                        array[l_axis, noise],
+                        (array if noise_prefix is None else noise_prefix)[
+                            l_axis, noise
+                        ],
                         interval,
                         limits_hz=band_config.limits_hz,
                         min_power_snr=band_config.min_power_snr,
@@ -742,6 +799,7 @@ def prepare_rf_event(
                 rejected[i] = f"effective_band_{report['status']}"
                 continue
             solver_band = report["low_hz"], report["high_hz"]
+        filtered_noise = None
         if solver_band is not None:
             rate = 1.0 / interval
             if not np.isfinite(rate) or solver_band[1] >= 0.5 * rate:
@@ -753,7 +811,22 @@ def prepare_rf_event(
             except ValueError:
                 rejected[i] = "unsupported_bandpass"
                 continue
-            if not np.isfinite(conditioned).all():
+            if noise_prefix is not None:
+                try:
+                    filtered_prefix = sosfiltfilt(sos, noise_prefix, axis=-1)
+                    # The conditioned trace also holds the screening noise when
+                    # both windows match. Keep a separate crop only when needed.
+                    if native_noise != noise:
+                        filtered_noise = filtered_prefix[:, noise].copy()
+                    if native_noise.stop != noise.stop:
+                        filtered_prefix = sosfiltfilt(sos, native_prefix, axis=-1)
+                    conditioned[:, native_noise] = filtered_prefix[:, native_noise]
+                except ValueError:
+                    rejected[i] = "unsupported_noise_bandpass"
+                    continue
+            if not np.isfinite(conditioned).all() or (
+                filtered_noise is not None and not np.isfinite(filtered_noise).all()
+            ):
                 rejected[i] = "nonfinite_bandpass"
                 continue
             array = conditioned
@@ -765,7 +838,15 @@ def prepare_rf_event(
                 rejected[i] = "flat_l_wavelet"
                 continue
         screening = array if snr_samples is None else snr_samples
-        noise_log = _log_rms(screening[l_axis, noise])
+        if snr_samples is None and filtered_noise is not None:
+            noise_log = _log_rms(filtered_noise[l_axis])
+        else:
+            screening_noise = (
+                noise_prefix
+                if snr_samples is not None and noise_prefix is not None
+                else screening
+            )
+            noise_log = _log_rms(screening_noise[l_axis, noise])
         if not np.isfinite(noise_log):
             rejected[i] = "zero_l_noise"
             continue
@@ -795,7 +876,19 @@ def prepare_rf_event(
             rejected[i] = "invalid_wavelet_zero"
             continue
         candidates.append(
-            (i, interval, start, arrival, data, wave, noise, zero, snr, conditioned)
+            (
+                i,
+                interval,
+                start,
+                arrival,
+                data,
+                wave,
+                noise,
+                zero,
+                snr,
+                conditioned,
+                filtered_noise,
+            )
         )
 
     accepted = SeismogramEnsemble(ensemble, len(candidates))
@@ -814,6 +907,7 @@ def prepare_rf_event(
         zero,
         quality,
         conditioned,
+        filtered_noise,
     ) in candidates:
         if dt != interval:
             rejected[i] = "inconsistent_dt"
@@ -834,8 +928,9 @@ def prepare_rf_event(
         indices.append(i)
         sv.append(array[sv_axis, data].copy())
         wavelets.append(array[l_axis, wave].copy())
-        noise.append(array[l_axis, pre].copy())
-        sv_noise.append(array[sv_axis, pre].copy())
+        noise_crop = array[:, pre] if filtered_noise is None else filtered_noise
+        noise.append(noise_crop[l_axis].copy())
+        sv_noise.append(noise_crop[sv_axis].copy())
         t0.append(start + data.start * dt)
         wavelet_t0.append(start + wave.start * dt)
         wavelet_zero.append(zero)
@@ -1543,6 +1638,7 @@ def RFdecon_event(
         window_detrend="linear" if matched and detrend is None else None,
         taper_fraction=0.05 if matched else 0.0,
         gap_key=gap_key,
+        preprocessing=preprocessing,
         engine=processor,
     )
     if _native_context is not None:

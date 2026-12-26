@@ -22,7 +22,7 @@ deconvolution_operator_type &Arr{
         noise_component 2
         noise_window_end -30.05
         noise_window_start -200.0
-        ns_gid_candidate_scan_policy first_decreasing
+        ns_gid_candidate_scan_policy all_significant
         ns_gid_external_wavelet_allowed true
         ns_gid_max_spikes 0
         ns_gid_peak_probability_threshold 0.995

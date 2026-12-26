@@ -2151,8 +2151,10 @@ workflow uses the same P-relative −30 to +120 s data and incident
 wavelet window. It removes a linear trend within that window and applies
 a 5% cosine taper at each edge. The baseline NS-GID and group-sparse
 parameter files use a separate −200 to −30.05 s noise window and 20 Hz
-samples. The noise window remains in the original calibrated amplitude
-units. An ensemble must cover the required windows for each station.
+samples. The noise window uses the same calibrated amplitude units as
+the data. The matched NS-GID preset scans all significant candidates before
+stopping and retains the positive :math:`10^{-4}` improvement floor. An
+ensemble must cover the required windows for each station.
 Use anti-alias filtering before reducing the sample rate.
 
 For raw digitizer counts, supply a StationXML-derived ObsPy inventory
@@ -2227,7 +2229,21 @@ detrending applies to each complete component before window extraction.
 For optional zero-phase filtering, pass
 ``bandpass=(low_hz, high_hz)``. With a scalar threshold this affects both
 screening and inversion. For two-band detection it only filters the solver
-input.
+input. Pass calibrated samples to this filter. A previously filtered trace
+can already contain energy from the direct P in its pre-event window.
+
+With ``preprocessing="matched"``, data and source use the full filtered
+trace. The noise is filtered separately using samples through the end of
+its window, including any earlier available pre-roll. Full-trace detrending,
+if requested, fits a separate trend for that prefix. The noise window
+must end before the data, source and P screening windows, and the prefix
+must be long enough for filter padding. If the screening and native GID
+noise windows differ, each uses a prefix ending at its own last sample.
+The native GID noise window must end before its signal window. Legacy
+conditioning filters the full trace for every crop. In matched mode,
+two-band P detection also filters an independent noise prefix for each
+detection band, including when the solver uses unfiltered data.
+
 The example uses a **linear amplitude ratio** of 3 for demonstration.
 Choose the cutoff with independently reviewed events for the applicable
 passband. Compare retained counts and geographic coverage by event as well
@@ -2302,8 +2318,9 @@ width. A high power ratio by itself provides no evidence for a conversion
 in SV.
 
 The initial P screening remains on the unfiltered input to this step.
-The selected zero-phase Butterworth filter is applied to the three
-components before extracting data, wavelet and noise windows. Its
+The selected zero-phase Butterworth filter is applied to all three
+components. With matched preprocessing the independently filtered noise
+prefix also supplies the native solver's noise window. Its
 ``low_hz`` and ``high_hz`` are filter corners with transition regions.
 The output shaping wavelet is a separate choice. For a controlled
 benchmark, ``effective_band={"mode": "fixed", "limits_hz": (low, high)}``
