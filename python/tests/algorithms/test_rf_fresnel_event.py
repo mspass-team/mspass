@@ -245,3 +245,51 @@ def test_native_sparse_uses_aligned_sensitivity_tile():
             min_p_snr=1.0,
             spatial_options={"sensitivity_kernel": kernel},
         )
+
+
+def test_native_sparse_weights_for_one_held_out_model_gather():
+    from dataclasses import replace
+    from mspasspy.algorithms.rf_sensitivity import HeldOutRFModel
+
+    event, table = _event("target")
+    depths = table.rays["depth"]
+    shape = (len(event.member), 1, len(depths))
+    innovations = np.ones(shape)
+    predicted = np.zeros(shape)
+    predicted[..., 1] = 40.0
+    lags = table.rays["lag"] + table.rays["dt"]
+    tile = HeldOutRFModel(
+        innovations,
+        predicted,
+        np.ones(shape),
+        tuple(tuple(m[k] for k in table.keys) for m in event.member),
+        [[0.064, 0.12]],
+        depths,
+        lags,
+        ("train0", "train1"),
+        2,
+    )
+
+    def run(tile):
+        return rf_fresnel_event.RFdecon_group_sparse_events(
+            [event],
+            [table],
+            min_stations=1,
+            min_p_snr=1.0,
+            spatial_options={"model_prediction": tile, "threshold": 1.0},
+        )
+
+    result = run(tile)
+    rows = result["diagnostics"]["stations"]
+    assert rows and all(r["evidence"] == "model_prediction" for r in rows)
+    assert any(r.get("min_scale", 1.0) < 1.0 < r.get("max_scale", 1.0) for r in rows)
+    neutral = run(replace(tile, event_count=1))
+    for local, RF in zip(
+        result["local_ensembles"][0].member, neutral["ensembles"][0].member, strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(local.data), np.asarray(RF.data))
+        assert RF["RF_spatial_group_sparse"]["status"] == "unity"
+    with pytest.raises(ValueError, match="overlap"):
+        run(replace(tile, training_events=("target", "train1")))
+    with pytest.raises(ValueError, match="lags"):
+        run(replace(tile, lags=lags + 0.5))

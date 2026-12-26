@@ -20,7 +20,11 @@ from mspasspy.algorithms.rf_fresnel import (
     fresnel_radius,
 )
 from mspasspy.algorithms.rf_ps import PsRayTable
-from mspasspy.algorithms.rf_sensitivity import SensitivityKernelTile, kernel_evidence
+from mspasspy.algorithms.rf_sensitivity import (
+    HeldOutRFModel,
+    SensitivityKernelTile,
+    kernel_evidence,
+)
 from mspasspy.algorithms.rf_spikes import _ricker, _ricker_scale
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
 from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeSeriesEnsemble
@@ -296,6 +300,10 @@ def _native_penalty_grid(lag, agreement, available, native_clock, strength):
     return scale
 
 
+def _signed_agreement(local, predicted, threshold):
+    return np.clip((np.sign(local) * predicted - threshold) / threshold, 0, 1)
+
+
 def _native_penalties(
     rows,
     depth,
@@ -309,6 +317,7 @@ def _native_penalties(
     threshold=3.0,
     band_support=None,
     sensitivity_kernel=None,
+    model_prediction=None,
     identities=None,
 ):
     edges = np.asarray(bands, dtype=float)
@@ -344,7 +353,7 @@ def _native_penalties(
     if (
         not rows
         or not coherence_strength
-        or len({row[0] for row in rows}) <= min_events
+        or (model_prediction is None and len({row[0] for row in rows}) <= min_events)
     ):
         return []
     if np.any(edges[:, 1] >= 0.5 / dt):
@@ -368,7 +377,7 @@ def _native_penalties(
             score[
                 (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
             ] = np.nan
-        if sensitivity_kernel is not None:
+        if sensitivity_kernel is not None or model_prediction is not None:
             usable = native_clock[np.isfinite(native_clock)]
             if len(usable):
                 score[:, (ray[0] < usable.min()) | (ray[0] > usable.max())] = np.nan
@@ -381,7 +390,17 @@ def _native_penalties(
     radius = fresnel_radius(depth[None, None, :], freq[None, :, None], shear_speed_km_s)
     radius = np.broadcast_to(radius, evidence.shape)
     events = np.asarray([row[0] for row in rows])
-    if sensitivity_kernel is None:
+    if model_prediction is not None:
+        chosen = np.array([row[2] for row in rows])
+        local, predicted, count = (x[chosen] for x in model_prediction)
+        supported = (
+            (count >= min_events)
+            & np.isfinite(evidence)
+            & np.isfinite(local)
+            & np.isfinite(predicted)
+        )
+        agreement = _signed_agreement(local, predicted, threshold)
+    elif sensitivity_kernel is None:
         other, counts = _other_event_scores(
             evidence, lat, lon, depth, events, radius, np.ones(len(rows))
         )
@@ -401,7 +420,7 @@ def _native_penalties(
             min_events,
         )
         supported = np.isfinite(local) & np.isfinite(predicted)
-        agreement = np.clip((np.sign(local) * predicted - threshold) / threshold, 0, 1)
+        agreement = _signed_agreement(local, predicted, threshold)
     # Center the penalty on the supported native lags to preserve global lambda.
     agreement = np.divide(
         np.where(supported, agreement, 0.0).sum(axis=1),
@@ -458,10 +477,16 @@ def RFdecon_group_sparse_events(
         raise ValueError("all rays must share increasing depths below 6371 km")
     options = dict(spatial_options or {})
     kernel = options.get("sensitivity_kernel")
+    model = options.get("model_prediction")
+    if kernel is not None and model is not None:
+        raise ValueError("choose sensitivity_kernel or model_prediction")
+    if kernel is not None and not isinstance(kernel, SensitivityKernelTile):
+        raise TypeError("sensitivity_kernel must be a SensitivityKernelTile")
+    if model is not None and not isinstance(model, HeldOutRFModel):
+        raise TypeError("model_prediction must be a HeldOutRFModel")
+    tile = model if model is not None else kernel
     identities = None
-    if kernel is not None:
-        if not isinstance(kernel, SensitivityKernelTile):
-            raise TypeError("sensitivity_kernel must be a SensitivityKernelTile")
+    if tile is not None:
         identities = tuple(
             (
                 None
@@ -471,8 +496,31 @@ def RFdecon_group_sparse_events(
             for ensemble, table in zip(events, tables, strict=True)
             for member in ensemble.member
         )
-        options.setdefault("bands", kernel.bands)
+        options.setdefault("bands", tile.bands)
     event_key = event_options.get("event_key", "source_id")
+    if model is not None:
+        target_events = set()
+        all_lags = np.full((len(identities), len(depth)), np.nan)
+        i = 0
+        for event, table in zip(events, tables, strict=True):
+            owner = _identity(event, event_key)
+            if not event.dead() and owner is not None:
+                target_events.add(owner)
+            for member in event.member:
+                if not member.dead():
+                    owner = _identity(member, event_key)
+                    if owner is None:
+                        raise ValueError(
+                            "every live model prediction target requires an event ID"
+                        )
+                    target_events.add(owner)
+                    ray = _native_ray(table, member)
+                    if ray is not None:
+                        all_lags[i] = ray[0]
+                i += 1
+        options["model_prediction"] = model.prepare(
+            identities, options["bands"], depth, all_lags, target_events
+        )
     local, joint, contexts, rows, mapped, rejected = [], [], [], [], [], []
     clocks, owners = set(), {}
     offset = 0
@@ -545,6 +593,8 @@ def RFdecon_group_sparse_events(
             report = dict(event_index=e, index=index, status=row["status"])
             if kernel is not None:
                 report["evidence"] = "sensitivity_kernel"
+            elif model is not None:
+                report["evidence"] = "model_prediction"
             if index in weights:
                 measure = weights[index]
                 report.update(

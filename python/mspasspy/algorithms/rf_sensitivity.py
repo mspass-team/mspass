@@ -96,6 +96,103 @@ class SensitivityKernelTile:
         return h, v, innovations
 
 
+@dataclass
+class HeldOutRFModel:
+    """RF innovations and independent full-wavefield predictions for one tile.
+
+    Arrays have shape (original flattened trace, band, depth). Lags use
+    (trace, depth) in seconds. Use the same reference and RF measurement
+    for observed-minus-reference innovations and modeled-minus-reference
+    predictions. Supply their combined error standard deviation in
+    noise_scale. NaN data or prediction marks an unavailable sample.
+    Identities follow PsRayTable keys. Declare distinct training event
+    identities as used by event_key and the number supporting each
+    prediction in event_count. The count can be a scalar or broadcast
+    over the measurement grid. Counts and model provenance are supplied
+    by the caller.
+    """
+
+    innovations: np.ndarray
+    prediction: np.ndarray
+    noise_scale: np.ndarray
+    identities: tuple
+    bands: np.ndarray
+    depths: np.ndarray
+    lags: np.ndarray
+    training_events: tuple
+    event_count: np.ndarray | int
+
+    def prepare(self, identities, bands, depths, lags, target_events):
+        """Validate the prediction grid, training exclusions and noise units."""
+        if tuple(self.identities) != tuple(identities):
+            raise ValueError("model prediction identities must match input order")
+        if not (
+            np.array_equal(self.bands, bands) and np.array_equal(self.depths, depths)
+        ):
+            raise ValueError("model prediction bands and depths must match the solver")
+        if isinstance(self.training_events, (str, bytes)):
+            raise ValueError("training_events must contain distinct event IDs")
+        training = tuple(self.training_events)
+        try:
+            unique = set(training)
+        except TypeError as error:
+            raise ValueError("training events require scalar event IDs") from error
+        if len(unique) != len(training) or any(
+            e is None
+            or isinstance(e, (bool, np.bool_))
+            or (isinstance(e, str) and not e.strip())
+            or (isinstance(e, (float, np.floating)) and not np.isfinite(e))
+            for e in training
+        ):
+            raise ValueError("training_events must contain distinct valid event IDs")
+        if unique.intersection(target_events):
+            raise ValueError("model prediction training events overlap target events")
+        supplied = np.asarray(self.lags)
+        good = np.isfinite(lags)
+        if (
+            supplied.shape != lags.shape
+            or not np.isrealobj(supplied)
+            or np.isinf(supplied).any()
+            or not np.allclose(supplied[good], lags[good], rtol=0.0, atol=1e-8)
+        ):
+            raise ValueError("model prediction lags must match supported Ps ray lags")
+        shape = (len(identities), len(bands), len(depths))
+        fields = self.innovations, self.prediction, self.noise_scale, self.event_count
+        if any(not np.isrealobj(x) for x in fields):
+            raise ValueError("model prediction values, noise and counts must be real")
+        data, prediction, noise, count = (np.asarray(x, dtype=float) for x in fields)
+        if (
+            any(x.shape != shape for x in (data, prediction, noise))
+            or np.isinf(data).any()
+            or np.isinf(prediction).any()
+            or not np.isfinite(noise).all()
+            or np.any(noise <= 0.0)
+        ):
+            raise ValueError(
+                "model prediction data and positive noise must match the measurement grid"
+            )
+        try:
+            count = np.broadcast_to(count, shape)
+        except ValueError as error:
+            raise ValueError(
+                "event_count must broadcast to the measurement grid"
+            ) from error
+        if (
+            not np.isfinite(count).all()
+            or np.any(count < 0)
+            or np.any(count != np.floor(count))
+            or np.any(count > len(unique))
+        ):
+            raise ValueError(
+                "event_count must give independent counts within the declared training set"
+            )
+        with np.errstate(over="ignore"):
+            local, modeled = data / noise, prediction / noise
+        if np.isinf(local).any() or np.isinf(modeled).any():
+            raise ValueError("nonfinite standardized model prediction")
+        return local, modeled, count
+
+
 def _predict_boundary(h, v, y, target, donors, distance_precision, transfer):
     """Condition the signed boundary term on the selected donor measurements."""
     hb, vb = h[donors], v[donors]

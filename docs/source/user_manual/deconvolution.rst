@@ -2621,6 +2621,19 @@ obtain a new prediction, tangent and adjoint at the updated gather.
 The measurement grid, rotation and original reference water level are
 reused. Pass the same precision to each objective evaluation.
 
+To use independently predicted RFs instead of an explicit Jacobian,
+supply a ``HeldOutRFModel`` from ``mspasspy.algorithms.rf_sensitivity``
+as the ``model_prediction`` spatial option. Provide signed observed and
+predicted innovations relative to the same reference RF, combined error
+standard deviations, original row identities, bands, depths and Ps lags
+including the ray-table corrections. Declare the training events and the
+independent event count per prediction. The training set must exclude
+every live target event, including records dropped by later quality
+control. A single target ensemble can use the model if the per-sample
+count reaches ``min_events``. The model supplies penalty evidence only.
+The inversion still uses the observed station waveform and its own L
+component. Supply either model predictions or sensitivity kernels.
+
 Process calibrated events with Dask
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
