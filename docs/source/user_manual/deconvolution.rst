@@ -2643,6 +2643,37 @@ obtain a new prediction, tangent and adjoint at the updated gather.
 The measurement grid, rotation and original reference water level are
 reused. Pass the same precision to each objective evaluation.
 
+For an optional relative direct-P measurement, use
+``DGRtmRelativePDelay`` with the same calibrated reference and native time
+step in seconds. Supply fixed ``(time, station)`` weights around the direct-P
+arrival and the fixed direct-P projection. Keep all stations used for
+centering in one event partition. Preparing station subsets separately
+changes the mean projection. Use this linear approximation for delays
+small compared with the P pulse width. Positive delay means a later
+arrival. A shift shared by all stations cancels. The example uses the
+denominator row of an SV/L transform to project onto L.
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_dgrtm import DGRtmRelativePDelay
+
+   arrival = DGRtmRelativePDelay(
+       reference, dt, direct_p_window, polarization=measurement.rotation[:, 1, :]
+   )
+   predicted_delay_s = arrival.tangent(predicted_velocity - reference)
+   delay_residual = predicted_delay_s - observed_relative_delay_s
+   rf_residual = measurement.measure(predicted_velocity) - observed_rf
+   receiver_dual = (
+       measurement.relinearize(predicted_velocity).adjoint(rf_precision * rf_residual)
+       + arrival.adjoint(delay_precision * delay_residual)
+   )
+
+Supply the relative observations and the two precision weights for the
+objective being differentiated. Both observables share the gather. The
+example uses a separable weighted residual objective. It retains the
+original delay template during RF relinearization and returns the summed
+dual on the original velocity clock.
+
 To use independently predicted RFs instead of an explicit Jacobian,
 supply a ``HeldOutRFModel`` from ``mspasspy.algorithms.rf_sensitivity``
 as the ``model_prediction`` spatial option. Provide signed observed and

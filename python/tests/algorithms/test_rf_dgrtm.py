@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mspasspy.algorithms.rf_dgrtm import DGRtmRFMeasurement
+from mspasspy.algorithms.rf_dgrtm import DGRtmRelativePDelay, DGRtmRFMeasurement
 
 
 def test_radial_vertical_receiver_dual():
@@ -92,3 +92,32 @@ def test_relinearize_preserves_measurement_and_updates_derivative():
         np.vdot(direction, updated.adjoint(weights)),
         atol=1.0e-13,
     )
+
+
+def test_relative_p_delay_sign_mean_projection_and_adjoint():
+    rng = np.random.default_rng(152)
+    dt = 0.25
+    reference = rng.normal(size=(21, 3, 3))
+    polarization = [[0.8, 0.0, 0.4], [0.5, 0.1, 0.0], [0.0, -1.0, 1.5]]
+    window = rng.uniform(size=reference.shape[:2])
+    op = DGRtmRelativePDelay(reference, dt, window, polarization=polarization)
+    derivative = np.gradient(reference, dt, axis=0)
+    delays = np.array([0.1, -0.25, 0.4])
+    np.testing.assert_allclose(
+        op.tangent(-derivative * delays[None, :, None]), delays - delays.mean()
+    )
+    np.testing.assert_allclose(op.tangent(-0.2 * derivative), 0.0, atol=1e-15)
+    np.testing.assert_array_equal(op.adjoint(np.ones(3)), 0.0)
+    direction = rng.normal(size=reference.shape)
+    delay_dual = np.array([-2.0, 0.4, 1.0])
+    dual = op.adjoint(delay_dual)
+    assert dual.dtype == np.float64 and dual.flags.c_contiguous
+    np.testing.assert_allclose(
+        np.vdot(dual, direction), np.vdot(delay_dual, op.tangent(direction))
+    )
+    window[:, 1] = -1.0
+    with pytest.raises(ValueError, match="nonnegative"):
+        DGRtmRelativePDelay(reference, dt, window, polarization=polarization)
+    window[:, 1] = 0.0
+    with pytest.raises(ValueError, match="derivative energy"):
+        DGRtmRelativePDelay(reference, dt, window, polarization=polarization)

@@ -169,7 +169,7 @@ rf_dgrtm
 --------
 
 .. automodule:: mspasspy.algorithms.rf_dgrtm
-   :members: DGRtmRFMeasurement
+   :members: DGRtmRFMeasurement, DGRtmRelativePDelay
 
 rf_sensitivity
 --------------

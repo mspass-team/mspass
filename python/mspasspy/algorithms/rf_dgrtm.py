@@ -132,3 +132,83 @@ class DGRtmRFMeasurement:
         residual = self.prediction - target
         weighted = np.broadcast_to(weight, residual.shape) * residual
         return 0.5 * np.vdot(residual, weighted), self.adjoint(weighted)
+
+
+class DGRtmRelativePDelay:
+    """Fixed linearized direct-P delay on a native velocity gather.
+
+    The reference and perturbation use (time, station, up/east/north).
+    Supply the sample interval in seconds, a nonnegative weight at each
+    time and station, and a fixed three-component projection shared by
+    stations or specified per station. Positive delay means a later
+    arrival. The arithmetic station mean is removed over this entire
+    event gather. Each station needs nonzero weighted derivative energy.
+    """
+
+    def __init__(self, reference, dt, window, *, polarization):
+        self.shape = np.shape(reference)
+        if len(self.shape) != 3 or self.shape[-1] != 3 or min(self.shape[:2]) < 2:
+            raise ValueError(
+                "expected native velocity with at least two samples and stations"
+            )
+        dt = self._real(dt, "sample interval")
+        if dt.ndim or dt <= 0:
+            raise ValueError("sample interval must be a finite positive scalar")
+        velocity = self._real(reference, "reference velocity")
+        weight = self._real(window, "window")
+        if weight.shape != self.shape[:2] or np.any(weight < 0):
+            raise ValueError(
+                "window must contain nonnegative weights of shape (time, station)"
+            )
+        projection = self._real(polarization, "polarization")
+        if projection.shape not in ((3,), (self.shape[1], 3)):
+            raise ValueError("polarization must have shape (3,) or (station, 3)")
+        self._polarization = np.broadcast_to(projection, (self.shape[1], 3)).copy()
+        self._polarization.setflags(write=False)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            derivative = np.gradient(self._project(velocity), float(dt), axis=0)
+            weighted = weight * derivative
+            energy = np.sum(weighted * derivative, axis=0)
+            template = -weighted / energy
+        if (
+            np.any(energy <= 0)
+            or not np.isfinite(energy).all()
+            or not np.isfinite(template).all()
+        ):
+            raise ValueError(
+                "each station needs finite nonzero weighted derivative energy"
+            )
+        self._template = template
+        self._template.setflags(write=False)
+
+    @staticmethod
+    def _real(values, name):
+        result = np.asarray(values)
+        if result.dtype.kind not in "bifu":
+            raise ValueError(f"{name} must be finite and real")
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = np.asarray(result, dtype=np.float64)
+        if not np.isfinite(result).all():
+            raise ValueError(f"{name} must be finite and real")
+        return result
+
+    def _project(self, velocity):
+        return np.einsum("tsp,sp->ts", velocity, self._polarization)
+
+    def tangent(self, delta_velocity):
+        """Return one centered delay in seconds per station."""
+        delta = self._real(delta_velocity, "velocity perturbation")
+        if delta.shape != self.shape:
+            raise ValueError("velocity perturbation must match the reference gather")
+        delay = np.sum(self._project(delta) * self._template, axis=0)
+        return delay - delay.mean()
+
+    def adjoint(self, delay_dual):
+        """Return a C-contiguous float64 dual with the reference gather shape."""
+        dual = self._real(delay_dual, "delay dual")
+        if dual.shape != (self.shape[1],):
+            raise ValueError("delay dual must have one entry per station")
+        centered = dual - dual.mean()
+        return np.ascontiguousarray(
+            (self._template * centered)[..., None] * self._polarization
+        )
