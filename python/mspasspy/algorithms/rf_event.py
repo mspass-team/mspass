@@ -1351,6 +1351,7 @@ def _native_event_rows(
     retry_reason,
     *,
     lag_times=None,
+    sparse_sv=None,
     lag_scales=None,
     ns_gid=False,
     gid_output="shaped",
@@ -1404,7 +1405,7 @@ def _native_event_rows(
                     clock[last + 1 :] = np.nan
                 lag_times[row["index"]] = clock
             if rf is not None:
-                if gid_output == "spikes":
+                if gid_output == "spikes" or sparse_sv is not None:
                     # Keep the final solver's coefficients, including retries.
                     # The RF wrapper owns the clock, identity and processing history.
                     sparse = used_processor.processor.sparse_output()
@@ -1416,8 +1417,14 @@ def _native_event_rows(
                         raise ValueError(
                             "GID spike and receiver-function clocks differ"
                         )
-                    rf.data = sparse.data
-                    rf["RF_gid_output"] = "spikes"
+                    if sparse_sv is not None:
+                        sv = np.asarray(sparse.data)[1].copy()
+                        if not np.isfinite(sv).all():
+                            raise ValueError("native SV coefficients are nonfinite")
+                        sparse_sv[row["index"]] = (sv, float(sparse.t0))
+                    if gid_output == "spikes":
+                        rf.data = sparse.data
+                        rf["RF_gid_output"] = "spikes"
                 row["full_source_lag_range_s"] = _full_source_lag_range(
                     row.get("qc"), rf.dt
                 )
@@ -1690,6 +1697,8 @@ def RFdecon_event(
             retry_processor=retry_processor,
             lag_times={},
         )
+        if _native_context.get("capture_sparse_sv", False):
+            _native_context["sparse_sv"] = {}
     members = prepared["ensemble"].member
     indices = prepared["indices"]
     rejects = list(prepared["rejected"])
@@ -1840,6 +1849,9 @@ def RFdecon_event(
                 else "max_iterations"
             ),
             lag_times=None if _native_context is None else _native_context["lag_times"],
+            sparse_sv=(
+                None if _native_context is None else _native_context.get("sparse_sv")
+            ),
             ns_gid=method == "ns_gid" and _native_context is not None,
             gid_output=gid_output,
         ):

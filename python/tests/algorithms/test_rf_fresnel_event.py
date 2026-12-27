@@ -461,3 +461,92 @@ def test_fold_codes_reject_missing_and_rank_numerically():
     for invalid in (None, np.nan, [], float("inf"), ""):
         with pytest.raises(ValueError, match="fold labels"):
             rf_fresnel_event._ordered_fold_codes([invalid])
+
+
+def test_coda_selector_separates_spatial_and_p_synchronous_votes(monkeypatch):
+    from mspasspy.algorithms import rf_coda
+
+    rows = []
+    for event in range(3):
+        for station, lon in enumerate([0.0, -3.0, 3.0]):
+            votes = [-8.0, np.nan, 0.0] if station == 0 else [0.0, np.nan, 0.0]
+            if event == 0:
+                votes[2] = 8.0
+            rows.append(
+                dict(
+                    event_index=event,
+                    station=(event, station),
+                    ray=([20.0, 30.0, 40.0], [0.0] * 3, [lon] * 3),
+                    spikes=np.ones(1),
+                    clock=np.arange(19.0, 42.0),
+                    fixture_votes=votes,
+                )
+            )
+
+    def observed_and_predicted(tile, depth, dt, bands, correlations):
+        # A delay of 1 s is resolvable for this white unit-pulse control.
+        correlations[:] = [np.array([[1.0, 0.0]]) for _ in tile]
+        votes = np.asarray([row["fixture_votes"] for row in tile])[:, None, :]
+        return votes, votes
+
+    monkeypatch.setattr(rf_coda, "_band_projections", observed_and_predicted)
+    args = (rows, np.array([390.0, 400.0, 410.0]), 1.0)
+    options = dict(
+        directions=(0, 1, 2),
+        source_families=(0, 1, 2),
+        splits=(0, 0, 0),
+        bands=((0.08, 0.12),),
+    )
+    neutral, _ = rf_coda.coda_penalties(*args, **options)
+    assert neutral[0][1] < 1.0 and neutral[0][21] == 1.0
+    for row in rows[1:3]:
+        row["ray"][0][-1] = 41.0
+        row["fixture_votes"][1] = 8.0
+    scales, diagnostics = rf_coda.coda_penalties(*args, **options)
+    assert scales[0][1] < 1.0 < scales[0][21]
+    np.testing.assert_array_equal(scales[0][2:21], 1.0)
+    assert diagnostics[0]["structure_by_band"] == diagnostics[0]["coda_by_band"] == [1]
+
+
+def test_coda_keeps_ensemble_event_identity_and_station_qc():
+    events, tables = zip(_event("e0"), _event("e1"))
+    events[0]["source_id"] = "e0"
+    for member in events[0].member:
+        member.erase("source_id")
+    events[0].member[0].erase("sta")
+    events[1].member[0]["sta"] = events[1].member[1]["sta"]
+    options = dict(min_stations=1, min_p_snr=1.0, gid_options=_WIRING_GID)
+    coda_options = dict(
+        directions=(0, 1),
+        source_families=(0, 1),
+        splits=(0, 0),
+        coherence_strength=0.0,
+    )
+    result = rf_fresnel_event.RFdecon_group_sparse_events(
+        events, tables, coda_options=coda_options, **options
+    )
+    assert result["indices"].tolist() == [[0, 1], [0, 2], [1, 2]]
+    rejected = {(r["event_index"], r["index"]): r["reason"] for r in result["rejected"]}
+    assert rejected == {
+        (0, 0): "missing_station",
+        (1, 0): "duplicate_station",
+        (1, 1): "duplicate_station",
+    }
+    assert not events[0].member[1].is_defined("source_id")
+    assert result["ensembles"][0].member[0]["source_id"] == "e0"
+    events[0].member[1]["source_id"] = "unrelated"
+    with pytest.raises(ValueError, match="one event identity"):
+        rf_fresnel_event.RFdecon_group_sparse_events(
+            events, tables, coda_options=coda_options, **options
+        )
+
+
+def test_coda_interpolates_only_the_shared_frequency_bands():
+    from mspasspy.algorithms.rf_coda import _band_update
+
+    valid = np.array([[True, False, False], [False, True, True], [False, True, False]])
+    weights = np.array([[0.4, 0, 0], [0, -0.2, -0.4], [0, 0.8, 0]])
+    update = _band_update(
+        np.array([1.0, 2.0, 3.0]), weights, valid, np.arange(1.0, 3.1, 0.5)
+    )
+    np.testing.assert_allclose(update, [0.4, 0.0, 0.3, -0.3, -0.4])

@@ -512,8 +512,58 @@ def _native_penalties(
     ]
 
 
+def _coda_configuration(events, coda_options, event_key, station_keys):
+    """Validate the original row identities and carry per-event fold labels."""
+    if not isinstance(coda_options, Mapping):
+        raise TypeError("coda_options must be a mapping")
+    options = dict(coda_options)
+    for key in ("directions", "source_families", "splits"):
+        values = options.get(key)
+        if isinstance(values, (str, bytes)) or values is None:
+            raise ValueError(f"coda_options requires one {key} label per event")
+        try:
+            values = tuple(values)
+        except TypeError as error:
+            raise ValueError(
+                f"coda_options requires one {key} label per event"
+            ) from error
+        if len(values) != len(events):
+            raise ValueError(f"coda_options requires one {key} label per event")
+        options[key] = values
+    if isinstance(station_keys, (str, bytes)):
+        raise ValueError("station_keys must contain station metadata keys")
+    station_keys = tuple(station_keys)
+    if not station_keys or any(
+        not isinstance(key, str) or not key.strip() for key in station_keys
+    ):
+        raise ValueError("station_keys must contain station metadata keys")
+    identities, owners = {}, {}
+    for e, event in enumerate(events):
+        if event.dead():
+            continue
+        ensemble_id = _identity(event, event_key)
+        event_id = ensemble_id
+        for j, member in enumerate(event.member):
+            if member.dead():
+                continue
+            owner = _identity(member, event_key)
+            if owner is None and not member.is_defined(event_key):
+                owner = ensemble_id
+            if owner is None:
+                continue  # Native event QC records the rejected member.
+            if event_id is None:
+                event_id = owner
+            elif event_id != owner:
+                raise ValueError("each coda ensemble must contain one event identity")
+            station = tuple(_identity(member, key) for key in station_keys)
+            identities[e, j] = (owner, station)
+        if event_id is not None and owners.setdefault(event_id, e) != e:
+            raise ValueError("each coda event identity must occur in one ensemble")
+    return options, station_keys, identities
+
+
 def RFdecon_group_sparse_events(
-    ensembles, ray_tables, *, spatial_options=None, **event_options
+    ensembles, ray_tables, *, spatial_options=None, coda_options=None, **event_options
 ):
     """Apply optional cross-event regularization to native group-sparse RFs.
 
@@ -540,13 +590,26 @@ def RFdecon_group_sparse_events(
     displaced phases. Windowed forecast power and residual reduction
     above the noise variance gate a discount at the signed arrival.
 
+    For joint conversion and P-synchronous coda weighting, pass coda_options
+    with directions, source_families and splits in ensemble order. Donors
+    share the target split and differ in direction, source family and
+    station. The coda estimate uses distant witnesses from the same event.
+    Each witness is tested against its predicted conversion time using
+    the normalized autocorrelation of its own L in the same band.
+    Coincident templates provide no independent path evidence.
+    FrequencyDomainGID is required. Choose either coda_options or spatial_options.
+    Set return_spike_bands=True in coda_options with gid_output="spikes"
+    for per-station spike_bands diagnostics. Rows follow sample_index
+    and columns follow bands_hz. Missing evidence is NaN.
+
     Pass gid_output="spikes" to return unshaped coefficients in both the
     local and spatial solutions, including any local fallbacks.
     Outputs include local_ensembles and ensembles on identical input indices
     (event position, original member index). Unavailable rays and unsupported
     lags use unity weights. The weighted fit shares the local global lambda
     rule. Displaced-phase evidence only discounts supported arrivals.
-    The other spatial evidence paths preserve the mean relative penalty.
+    Coda weighting can raise or lower local penalties. The original Fresnel
+    and kernel options preserve the mean relative penalty.
     If the weighted solve fails, the local trace is returned and labeled
     in RF_spatial_group_sparse and diagnostics.
     """
@@ -562,6 +625,8 @@ def RFdecon_group_sparse_events(
         not np.array_equal(_depth_grid(t), depth) for t in tables[1:]
     ):
         raise ValueError("all rays must share increasing depths below 6371 km")
+    if coda_options is not None and spatial_options is not None:
+        raise ValueError("choose coda_options or spatial_options")
     options = dict(spatial_options or {})
     kernel = options.get("sensitivity_kernel")
     model = options.get("model_prediction")
@@ -585,6 +650,21 @@ def RFdecon_group_sparse_events(
         )
         options.setdefault("bands", tile.bands)
     event_key = event_options.get("event_key", "source_id")
+    if coda_options is not None:
+        coda_options, station_keys, coda_identity = _coda_configuration(
+            events,
+            coda_options,
+            event_key,
+            event_options.get("station_keys", ("net", "sta")),
+        )
+        event_options["station_keys"] = station_keys
+        collect = coda_options.get("return_spike_bands", False)
+        if not isinstance(collect, bool) or (
+            collect and event_options.get("gid_output") != "spikes"
+        ):
+            raise ValueError(
+                'return_spike_bands requires a Boolean and gid_output="spikes" when enabled'
+            )
     if model is not None:
         target_events = set()
         all_lags = np.full((len(identities), len(depth)), np.nan)
@@ -612,7 +692,7 @@ def RFdecon_group_sparse_events(
     clocks, owners = set(), {}
     offset = 0
     for e, (event, table) in enumerate(zip(events, tables, strict=True)):
-        ctx = {}
+        ctx = {} if coda_options is None else {"capture_sparse_sv": True}
         baseline = RFdecon_event(
             event,
             method="group_sparse",
@@ -641,19 +721,56 @@ def RFdecon_group_sparse_events(
             if ray is not None:
                 clocks.add(prep["dt"])
                 report = prep.get("effective_band", {}).get(j)
-                rows.append(
-                    (e, j, offset + j, ray, prep, i, ctx["lag_times"][j], report)
-                )
+                if coda_options is None:
+                    rows.append(
+                        (e, j, offset + j, ray, prep, i, ctx["lag_times"][j], report)
+                    )
+                else:
+                    station = tuple(_identity(member, key) for key in station_keys)
+                    if coda_identity.get((e, j)) != (owner, station):
+                        raise ValueError(
+                            "coda preparation changed the event or station identity"
+                        )
+                    if j not in ctx["sparse_sv"]:
+                        raise ValueError(
+                            "missing native SV coefficients for an accepted coda row"
+                        )
+                    spikes, spike_t0 = ctx["sparse_sv"][j]
+                    rows.append(
+                        dict(
+                            event_index=e,
+                            event_id=owner,
+                            index=j,
+                            prepared_index=i,
+                            prep=prep,
+                            clock=ctx["lag_times"][j],
+                            ray=ray,
+                            station=station,
+                            spikes=spikes,
+                            spike_t0=spike_t0,
+                            band=report,
+                        )
+                    )
         offset += len(event.member)
     if len(clocks) > 1:
         raise ValueError("spatial coherence requires one common sample interval")
-    scales = _native_penalties(
-        rows, depth, next(iter(clocks), 1.0), offset, identities=identities, **options
-    )
+    dt = next(iter(clocks), 1.0)
+    coda_reports = {}
+    if coda_options is None:
+        scales = _native_penalties(
+            rows, depth, dt, offset, identities=identities, **options
+        )
+        keys = [(row[0], row[1]) for row in rows]
+    else:
+        from .rf_coda import coda_penalties, spike_band_evidence
+
+        scales, coda_diagnostics = coda_penalties(rows, depth, dt, **coda_options)
+        keys = [(row["event_index"], row["index"]) for row in rows]
+        coda_reports = dict(zip(keys, coda_diagnostics, strict=True))
     by_event = defaultdict(dict)
-    for scale, row in zip(scales, rows):
+    for scale, (e, j) in zip(scales, keys, strict=coda_options is not None):
         if np.any(scale != 1.0):
-            by_event[row[0]][row[1]] = scale
+            by_event[e][j] = scale
     records = []
     for e, ctx in enumerate(contexts):
         prep, weights = ctx["prepared"], by_event[e]
@@ -683,6 +800,10 @@ def RFdecon_group_sparse_events(
                 report["evidence"] = "sensitivity_kernel"
             elif model is not None:
                 report["evidence"] = "model_prediction"
+            elif coda_options is not None:
+                report["evidence"] = "coda"
+                if (e, index) in coda_reports:
+                    report["coda"] = coda_reports[e, index]
             if index in weights:
                 measure = weights[index]
                 report.update(
@@ -694,6 +815,10 @@ def RFdecon_group_sparse_events(
                     report["fallback_local"] = True
             if baseline.is_defined("RF_effective_band"):
                 rf["RF_effective_band"] = baseline["RF_effective_band"]
+            if coda_options is not None and "coda" in report:
+                profiles = report["coda"].pop("_profiles", None)
+                if profiles is not None:
+                    row["spike_bands"] = spike_band_evidence(rf, profiles)
             rf["RF_spatial_group_sparse"] = report
             records.append({**row, **report})
             joint[e].member.append(rf)
@@ -828,6 +953,72 @@ def _ns_donor_forecast(scores, lats, lons, depths, radius, groups, station, mini
     return result
 
 
+def _band_projections(rows, depth, dt, edges, correlations=None):
+    filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
+    local = np.full((len(rows), len(edges), len(depth)), np.nan)
+    vote = np.full_like(local, np.nan)
+    for i, row in enumerate(rows):
+        prep, j, ray, clock = (
+            row[k] for k in ("prep", "prepared_index", "ray", "clock")
+        )
+        valid = clock[np.isfinite(clock)]
+        if not len(valid):
+            continue
+        t0, w0 = prep["t0"][j], prep["wavelet_t0"][j]
+        y, wavelet, noise = (
+            _filtered(prep[k][j : j + 1], filters)[0]
+            for k in ("sv", "wavelets", "sv_noise")
+        )
+        match, noise_scale = _matched(y, wavelet, noise, ray[0], dt, t0, w0)
+        observed = match(y)
+        observed[:, (ray[0] < valid[0]) | (ray[0] > valid[-1])] = np.nan
+        report = row["band"]
+        if report is not None:
+            observed[
+                (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
+            ] = np.nan
+        local[i] = observed
+        spikes = row["spikes"]
+        if spikes is not None:
+            samples = (ray[0] - row["spike_t0"]) / dt
+            # Predict the same band-limited matched observable from each donor's
+            # own L and spikes. A unit spike translates the L autocorrelation.
+            source_corr = fftconvolve(wavelet, wavelet[:, ::-1], axes=-1)
+            if correlations is not None:
+                positive = source_corr[:, wavelet.shape[1] - 1 :]
+                power = positive[:, :1]
+                correlations[i] = np.divide(
+                    positive, power, out=np.zeros_like(positive), where=power > 0
+                )
+            projection = fftconvolve(
+                np.broadcast_to(spikes, (len(edges), spikes.size)),
+                source_corr,
+                axes=-1,
+                mode="same",
+            )
+            signed = np.stack(
+                [
+                    np.interp(
+                        samples,
+                        np.arange(spikes.size),
+                        values,
+                        left=np.nan,
+                        right=np.nan,
+                    )
+                    for values in projection
+                ]
+            )
+            with np.errstate(over="ignore", invalid="ignore"):
+                predicted = np.clip(signed / noise_scale[:, None], -8.0, 8.0)
+            vote[i] = np.where(
+                np.isfinite(observed) & np.isfinite(predicted),
+                np.sign(predicted)
+                * np.clip(np.sign(predicted) * observed, 0, abs(predicted)),
+                np.nan,
+            )
+    return local, vote
+
+
 def _ns_signed_support(
     rows,
     depth,
@@ -865,64 +1056,8 @@ def _ns_signed_support(
         raise ValueError("invalid NS-GID spatial support settings")
     if len(groups) < min_events or not coherence_strength:
         return {}
-    filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
     lags, lat, lon = np.asarray([r["ray"] for r in rows]).transpose(1, 0, 2)
-    local = np.full((len(rows), len(edges), len(depth)), np.nan)
-    vote = np.full_like(local, np.nan)
-    for i, row in enumerate(rows):
-        prep, j, ray, clock = (
-            row[k] for k in ("prep", "prepared_index", "ray", "clock")
-        )
-        valid = clock[np.isfinite(clock)]
-        if not len(valid):
-            continue
-        t0, w0 = prep["t0"][j], prep["wavelet_t0"][j]
-        y, wavelet, noise = (
-            _filtered(prep[k][j : j + 1], filters)[0]
-            for k in ("sv", "wavelets", "sv_noise")
-        )
-        match, noise_scale = _matched(y, wavelet, noise, ray[0], dt, t0, w0)
-        observed = match(y)
-        observed[:, (ray[0] < valid[0]) | (ray[0] > valid[-1])] = np.nan
-        report = row["band"]
-        if report is not None:
-            observed[
-                (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
-            ] = np.nan
-        local[i] = observed
-        spikes = row["spikes"]
-        if spikes is not None:
-            samples = (ray[0] - row["spike_t0"]) / dt
-            # Predict the same band-limited matched observable from each donor's
-            # own L and spikes. The autocorrelation puts a unit coefficient at
-            # zero lag, so both projections have the same sign and noise units.
-            source_corr = fftconvolve(wavelet, wavelet[:, ::-1], axes=-1)
-            projection = fftconvolve(
-                np.broadcast_to(spikes, (len(edges), spikes.size)),
-                source_corr,
-                axes=-1,
-                mode="same",
-            )
-            signed = np.stack(
-                [
-                    np.interp(
-                        samples,
-                        np.arange(spikes.size),
-                        values,
-                        left=np.nan,
-                        right=np.nan,
-                    )
-                    for values in projection
-                ]
-            )
-            with np.errstate(over="ignore", invalid="ignore"):
-                predicted = np.clip(signed / noise_scale[:, None], -8.0, 8.0)
-            vote[i] = np.where(
-                np.isfinite(observed) & np.isfinite(predicted),
-                np.sign(predicted)
-                * np.clip(np.sign(predicted) * observed, 0, abs(predicted)),
-                np.nan,
-            )
+    local, vote = _band_projections(rows, depth, dt, edges)
     radius = fresnel_radius(
         depth[None, :], np.sqrt(edges.prod(axis=1))[:, None], shear_speed_km_s
     )

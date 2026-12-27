@@ -2703,6 +2703,92 @@ Only the grid-based ``RFdecon_fresnel_events`` omits arrivals outside
 the trial interval. For example, it omits direct P when the trial grid
 starts at mantle depths.
 
+Separating P-synchronous energy from receiver conversions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A coherent arrival at several stations of one event can be either a
+conversion or part of the incident coda. The distinction depends on
+the available moveout and the bandwidth of the local L wavelet.
+Use ``coda_options`` on ``RFdecon_group_sparse_events`` to compare
+both predictions on the original three-component group-sparse
+dictionary. This experimental option leaves the single-event presets
+unchanged. Choose either ``coda_options`` or ``spatial_options``.
+
+Use calibrated SH/SV/L event ensembles from the database workflow
+above. Supply station-keyed ``PsRayTable`` objects with the same depth
+grid, predicted Ps lags, geographic conversion points and any
+differential time corrections. Choose a stable station identifier,
+normally ``("net", "sta")``. Keep source families and validation splits
+fixed before forming spatial tiles. Include a halo of at least three
+Fresnel radii and retain the core receivers once when merging tiles.
+
+.. code-block:: python
+
+   import dask.bag as db
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
+
+   def fit_tile(records):
+       # One record per event. Use the same image split throughout a tile.
+       events, tables, sectors, families, splits = zip(*records)
+       return RFdecon_group_sparse_events(
+           events, tables, preprocessing="matched", gid_output="spikes",
+           coda_options=dict(
+               directions=sectors, source_families=families, splits=splits,
+               bands=((0.045, 0.085), (0.085, 0.14), (0.14, 0.22)),
+               return_spike_bands=True,
+           ),
+       )
+
+   results = db.from_sequence(tiles, partition_size=1).map(fit_tile)
+
+For ordinary shaped output, omit ``gid_output`` and ``return_spike_bands``.
+The frequency bands constrain the evidence used to select spikes.
+The inversion and final shaping retain their own frequency settings.
+
+* Each initial SV spike train predicts the matched SV observation
+  through its own band-limited L autocorrelation. Compare this
+  prediction with the measured projection in units of pre-P noise.
+* At each trial depth, use signed observations from other incident
+  sectors, source families and stations within one frequency-dependent
+  Fresnel radius. Require at least two families and distinct receivers
+  within the same image split. Corroboration reduces the penalty.
+* For the same event, compare the candidate's P-relative clock with
+  the predicted Ps clock at up to six stations one to three Fresnel
+  radii away. Require at least two usable witnesses. If the normalized
+  L autocorrelation at the difference in arrival times is `rho`,
+  subtract `rho` times the local conversion score from the synchronous
+  score. Keep only the part agreeing with the synchronous observation.
+  Identical arrival times provide no independent nuisance evidence.
+  This tests a common P-relative lag. It cannot describe all oblique
+  or multiply scattered wavefields.
+
+The native penalty at a lag is multiplied by
+``1 + coherence_strength * mean(coda_strength * path - receiver)``,
+where both contributions include a bounded local evidence factor.
+Interpolate within contiguous support. Between depth samples average
+only bands supported at both ends. Unsupported lags keep unit weight.
+The defaults are 0.5 for ``coherence_strength`` and 0.75 for
+``coda_strength``. Use zero for the latter to isolate the geographic
+prediction. Setting the former to zero preserves the local solution.
+
+``diagnostics["stations"]`` follows the original event and member
+indices. When requested, ``spike_bands`` contains ``sample_index``
+for nonzero final SV samples and three arrays, each with one row
+per sample and one column per band in ``coda["bands_hz"]``.
+``signed_vote`` gives the bounded initial-fit score, ``receiver`` and
+``path`` give the separate evidence factors before local weighting.
+A NaN marks a band without support. These arrays stay out of waveform
+metadata. Nearby coefficients can contribute to the same band response,
+so the scores alone do not measure the thickness of an interface.
+
+Compare ``local_ensembles`` with ``ensembles`` on withheld events and
+directions. A reduction in residual energy or an increase in the number
+of coefficients is insufficient to establish improved recovery.
+Inspect ``group_sparse_stopping_policy`` and
+``group_sparse_relative_duality_gap`` together. Small successive ISTA
+objective changes can occur while the duality gap is still large.
+
+
 Signed spatial support for native NS-GID
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
