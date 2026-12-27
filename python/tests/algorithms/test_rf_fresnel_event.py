@@ -559,10 +559,19 @@ def test_native_joint_fit_updates_only_sv_on_the_same_clock(monkeypatch):
     event, table = _event("e0")
     event.member[1].kill()
     coordinates = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]])
-    seen = []
+    seen, native_l = [], []
 
-    def fit(sv, longitudinal, spikes, xy_km, dt, t0, *, valid, band_hz):
-        assert sv.shape == longitudinal.shape == spikes.shape == valid.shape
+    def fit(
+        sv, longitudinal, spikes, xy_km, dt, t0, *, valid, band_hz, longitudinal_spikes
+    ):
+        assert (
+            sv.shape
+            == longitudinal.shape
+            == spikes.shape
+            == valid.shape
+            == longitudinal_spikes.shape
+        )
+        native_l.append(longitudinal_spikes.copy())
         np.testing.assert_array_equal(xy_km, coordinates[[0, 2]])
         np.testing.assert_allclose(band_hz, [[0.0, 10.0], [0.0, 10.0]])
         assert dt == 0.05 and t0 == -30.0
@@ -594,6 +603,12 @@ def test_native_joint_fit_updates_only_sv_on_the_same_clock(monkeypatch):
         for output in ("spikes", "shaped")
     ]
     assert seen[0] == seen[1]
+    local_l = np.stack(
+        [np.asarray(rf.data)[2] for rf in results[0]["local_ensembles"][0].member]
+    )
+    assert np.any(local_l)
+    for captured in native_l:
+        np.testing.assert_array_equal(captured, local_l)
     for result in results:
         assert result["indices"].tolist() == [[0, 0], [0, 2]]
         assert result["diagnostics"]["wavefield"][0]["indices"].tolist() == [0, 2]

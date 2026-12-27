@@ -72,6 +72,7 @@ def fit_event_wavefield(
     t0,
     *,
     valid=None,
+    longitudinal_spikes=None,
     band_hz=None,
     passband=(0.045, 0.22),
     slownesses=None,
@@ -83,7 +84,7 @@ def fit_event_wavefield(
 ):
     """Fit a moving path wave, incident L and frequency-dependent SV increments.
 
-    All three input matrices are (stations, samples) on one uniform P clock.
+    All input trace matrices are (stations, samples) on one uniform P clock.
     Supply unshaped native SV coefficients, signed SV and local L in matching
     physical units. xy_km has east and north offsets. Each slownesses row
     is an east/north trial residual slowness in s/km relative to direct P.
@@ -99,7 +100,13 @@ def fit_event_wavefield(
 
     R is measured SV minus the fixed native prediction. H is the native spike
     spectrum, I the estimated incident spectrum and L the measured one.
-    F includes the P-relative lag origin. The band coordinate u goes from
+    For native input, supply the unshaped L/L response as longitudinal_spikes.
+    Divide the native prediction, H and the Fourier map F by that complex
+    transfer to compare SV in physical units. Exclude bins below 5% of
+    its station maximum in the fitted band. If omitted, the coefficients
+    must already use a unit longitudinal response. Returned coefficients
+    retain the input scale. F includes the P-relative lag origin.
+    The band coordinate u goes from
     -1 to 1. The correction vanishes outside the selected spectral bins.
     B is the steering phase after projection off the common mode for
     nonzero q. Only the distinguishable path is removed. The objective is
@@ -226,12 +233,10 @@ def fit_event_wavefield(
     omega = 2 * np.pi * f
     phase = np.exp(-1j * omega * t0)
     u = (2 * f - low - high) / (high - low)
-    L = rfft(l, length)[:, bins]
-    H = rfft(h, length)[:, bins] * phase
-    # Form linear-convolution residuals before selecting Fourier bins.
-    i0 = int(round(-t0 / dt))
-    full = irfft(rfft(l, length) * rfft(h, length), length)[:, i0 : i0 + size]
-    R = rfft(y - full, length)[:, bins] * mask
+    if longitudinal_spikes is not None:
+        ref = np.asarray(longitudinal_spikes, float)
+        if ref.shape != h.shape or not np.isfinite(ref).all():
+            raise ValueError("longitudinal_spikes must match the native SV grid")
     xx = x[active] - x[active].mean(0)
     ramp = np.sin(np.pi * np.clip((t0 + dt * np.arange(size)) * low, 0.0, 0.5)) ** 2
     scan = rfft(y[active] * ramp, length)[:, bins] * mask[active]
@@ -244,6 +249,25 @@ def fit_event_wavefield(
     if skill <= max(se, 1.0 / active.sum()) or chosen is None:
         info["status"] = "unresolved_path" if chosen is not None else "no_support"
         return result
+    # The q test concerns the observed SV wavefield and is independent
+    # of the deconvolution gain. Apply the gain only in the data term.
+    inverse_gain = np.ones(mask.shape, dtype=complex)
+    if longitudinal_spikes is not None:
+        gain = rfft(ref, length)[:, bins] * phase
+        level = np.where(mask, abs(gain), 0.0)
+        mask &= (level > 0.0) & (level >= 0.05 * level.max(1, keepdims=True))
+        mask &= mask.sum(0) >= 6
+        if not mask.any():
+            info["status"] = "no_support"
+            return result
+        inverse_gain = np.divide(1.0, gain, out=np.zeros_like(gain), where=mask)
+        phase = phase * inverse_gain
+    L = rfft(l, length)[:, bins]
+    H = rfft(h, length)[:, bins] * phase
+    i0 = int(round(-t0 / dt))
+    full = irfft(rfft(l, length) * rfft(h, length), length)[:, i0 : i0 + size]
+    baseline = rfft(full, length)[:, bins] * inverse_gain * mask
+    R = rfft(y, length)[:, bins] * mask - baseline
     B = _steer(x - x[active].mean(0), chosen, omega, mask)
     ridge = path_damping * mask.sum(0)
     den = np.maximum((abs(B) ** 2).sum(0) + ridge, np.finfo(float).tiny)
@@ -260,7 +284,6 @@ def fit_event_wavefield(
     fraction = np.where(
         active_lags > 0, mask.sum(1) / np.maximum(1, mask.sum(1) + active_lags), 0.0
     )[:, None]
-    baseline = rfft(full, length)[:, bins] * mask
     C = np.zeros_like(h)
     S = np.zeros_like(h)
     I = L.copy()
@@ -310,12 +333,14 @@ def fit_event_wavefield(
             (1.0 + separation)
             * 2.0
             / length
-            * np.sum(mask * abs(I) ** 2 * (1 + u**2), axis=1)
+            * np.sum(mask * abs(I * inverse_gain) ** 2 * (1 + u**2), axis=1)
         )
         diag_rate = (
             np.divide(1.0, lip, out=np.zeros_like(lip), where=lip > 0)[:, None] * mass
         )
-        lip = (1.0 + separation) * np.max(mask * abs(I) ** 2 * (1 + u**2), axis=1)
+        lip = (1.0 + separation) * np.max(
+            mask * abs(I * inverse_gain) ** 2 * (1 + u**2), axis=1
+        )
         rate = (
             fraction * diag_rate
             + (1.0 - fraction)

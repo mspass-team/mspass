@@ -595,9 +595,9 @@ def _joint_event_options(events, joint_options):
     if not isinstance(joint_options, Mapping):
         raise TypeError("joint_options must be a mapping")
     options = dict(joint_options)
-    if {"valid", "band_hz"} & options.keys():
+    if {"valid", "band_hz", "longitudinal_spikes"} & options.keys():
         raise ValueError(
-            "joint fit uses native lag validity and the effective_band configuration"
+            "joint fit supplies native lag validity, effective bands and L coefficients"
         )
     coords = options.pop("coordinates_km", None)
     if coords is None:
@@ -613,7 +613,7 @@ def _joint_event_options(events, joint_options):
     return options, coords
 
 
-def _joint_event_fit(ctx, weighted_raw, coords, options):
+def _joint_event_fit(ctx, weighted_sv, weighted_l, coords, options):
     from .rf_joint_fit import fit_event_wavefield
 
     prep = ctx["prepared"]
@@ -635,7 +635,7 @@ def _joint_event_fit(ctx, weighted_raw, coords, options):
         return {}, dict(
             status="insufficient_aperture", indices=indices, missing_geometry=missing
         )
-    raw_rows = [weighted_raw.get(j, ctx["sparse_sv"][j]) for j in indices]
+    raw_rows = [weighted_sv.get(j, ctx["sparse_sv"][j]) for j in indices]
     dt, t0 = prep["dt"], float(prep["t0"][rows[0]])
     sv, wavelets = prep["sv"][rows], prep["wavelets"][rows]
     clock = t0 + dt * np.arange(sv.shape[1])
@@ -681,6 +681,9 @@ def _joint_event_fit(ctx, weighted_raw, coords, options):
         t0,
         valid=np.asarray(valid),
         band_hz=band_hz,
+        longitudinal_spikes=np.stack(
+            [weighted_l.get(j, ctx["sparse_l"][j]) for j in indices]
+        ),
         **options,
     )
     report = dict(fit["diagnostics"], indices=indices, missing_geometry=missing)
@@ -870,6 +873,8 @@ def RFdecon_group_sparse_events(
             if coda_options is not None or joint_options is not None
             else {}
         )
+        if joint_options is not None:
+            ctx["capture_sparse_l"] = True
         baseline = RFdecon_event(
             event,
             method="group_sparse",
@@ -955,7 +960,7 @@ def RFdecon_group_sparse_events(
         prep, weights = ctx["prepared"], by_event[e]
         station_ids = ctx["lag_times"]
         weighted = {}
-        weighted_raw = {}
+        weighted_sv, weighted_l = {}, {}
         if weights:
             use = [i for i, j in enumerate(prep["indices"]) if j in weights]
             weighted = {
@@ -970,14 +975,15 @@ def RFdecon_group_sparse_events(
                     ctx["retry_processor"],
                     "group_sparse_max_iterations",
                     lag_scales=weights,
-                    sparse_sv=weighted_raw if joint_options is not None else None,
+                    sparse_sv=weighted_sv if joint_options is not None else None,
+                    sparse_l=weighted_l if joint_options is not None else None,
                     gid_output=event_options.get("gid_output", "shaped"),
                 )
             }
         updates, shaping = {}, None
         if joint_options is not None:
             updates, event_fit = _joint_event_fit(
-                ctx, weighted_raw, coordinates[e], joint_options
+                ctx, weighted_sv, weighted_l, coordinates[e], joint_options
             )
             wavefield.append(dict(event_index=e, **event_fit))
             missing_geometry = set(event_fit.get("missing_geometry", ()))

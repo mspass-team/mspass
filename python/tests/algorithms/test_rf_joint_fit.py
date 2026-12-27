@@ -33,6 +33,18 @@ def test_event_separates_steered_energy_from_local_spikes():
     assert np.linalg.norm(fit["incident"] - incident) > 0.0
     np.testing.assert_array_equal(fit["spikes"][~valid], h[~valid])
     assert np.max(np.abs(fit["spikes"][:, 256] - 0.04)) < 0.005
+    # A signed station-dependent native resolution gain changes RF units only.
+    gain = np.linspace(0.6, 2.2, n)[:, None]
+    gain[::3] *= -1
+    ll = np.zeros_like(h)
+    ll[:, 120] = gain[:, 0]
+    scaled = fit_event_wavefield(
+        sv, incident, h * gain, xy, dt, t[0], valid=valid, longitudinal_spikes=ll
+    )
+    for key in ("spikes", "slope"):
+        np.testing.assert_allclose(scaled[key], fit[key] * gain, atol=1e-11)
+    for key in ("path", "incident"):
+        np.testing.assert_allclose(scaled[key], fit[key], atol=1e-11)
     # Removing the geometry cannot justify the same reassignment.
     null = fit_event_wavefield(sv, incident, h, xy[rng.permutation(n)], dt, t[0])
     assert null["diagnostics"]["status"] == "unresolved_path"

@@ -2798,6 +2798,14 @@ each station's own L and SV on the matched P-relative clock to estimate
 a steered path term, an incident L correction and SV coefficient
 amplitude and spectral slope. It preserves the native SH and L RFs.
 
+The L/L impulse response from the same native solve calibrates the
+forward prediction. Its complex gain can differ from unity. Ignoring
+that gain can cause a waveform refit to change the amplitude of an
+otherwise well-predicted receiver signal. The event interface reuses
+the native coefficients, excludes bins below 5% of each station's
+in-band maximum L/L amplitude, and returns the same RF units as the
+native solve.
+
 .. code-block:: python
 
    from dask import delayed
