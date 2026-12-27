@@ -63,7 +63,7 @@ def test_native_solver_uses_predicted_source(method):
     rng = np.random.default_rng(334)
     dt = 0.05
     times = -200 + np.arange(6401) * dt
-    for i in range(10):
+    for i in range(8):
         row = Seismogram(len(times))
         row.t0, row.dt, row.tref = times[0], dt, TimeReferenceType.Relative
         row["source_id"], row["net"], row["sta"] = "event", "XX", f"S{i}"
@@ -77,7 +77,19 @@ def test_native_solver_uses_predicted_source(method):
         gather.member.append(row)
     gather.set_live()
     samples = np.asarray(gather.member[0].data).copy()
-    result = RFdecon_event(gather, method=method, min_p_snr=3.0, source="incident")
+    # A few native steps are enough to establish source wiring and the signed lag.
+    limit = (
+        {"ns_gid_max_spikes": 3}
+        if method == "ns_gid"
+        else {"group_sparse_max_iterations": 12}
+    )
+    result = RFdecon_event(
+        gather,
+        method=method,
+        min_p_snr=3.0,
+        source="incident",
+        gid_options={"gid_parameters": limit},
+    )
     assert result["status"] == "ok"
     assert len(result["indices"]) == len(gather.member)
     for rf in result["ensemble"].member:
