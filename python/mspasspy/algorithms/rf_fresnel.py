@@ -104,8 +104,14 @@ def _matched(row, wavelet, noise, lags, dt, data_t0, wavelet_t0):
     return scores, scale
 
 
-def _other_event_scores(evidence, lat, lon, depths, events, radius, weights):
-    """Aggregate per-event means with the target event always excluded."""
+def _other_event_scores(
+    evidence, lat, lon, depths, events, radius, weights, *, donor_folds=None
+):
+    """Aggregate per-event means with the target event always excluded.
+
+    When fold labels are supplied, count only signed votes from eligible
+    events in the same split and a different direction and source family.
+    """
     n, bands, nz = evidence.shape
     result = np.full_like(evidence, np.nan)
     counts = np.zeros((n, bands, nz), np.int32)
@@ -135,7 +141,18 @@ def _other_event_scores(evidence, lat, lon, depths, events, radius, weights):
             source = source[body[source]]
             if len(source) == 0:
                 continue
-            target = np.flatnonzero(events[ix] != events[source[0]])
+            event = events[source[0]]
+            eligible = events[ix] != event
+            if donor_folds is not None:
+                direction, family, split = donor_folds
+                eligible &= (
+                    (direction[events[ix]] != direction[event])
+                    & (family[events[ix]] != family[event])
+                    & (split[events[ix]] == split[event])
+                )
+            target = np.flatnonzero(eligible)
+            if not len(target):
+                continue
             # Limit the influence of a very dense station cluster within
             # one event. Different events still contribute independently.
             tree = cKDTree(xyz[row_to_local[source]])
@@ -161,7 +178,10 @@ def _other_event_scores(evidence, lat, lon, depths, events, radius, weights):
             event_weight = w.max(axis=1)
             numerator[target] += event_weight * event_mean
             norm_square[target] += event_weight**2
-            nr_groups[target] += event_weight > 0
+            voting = event_weight > 0
+            if donor_folds is not None:
+                voting &= event_mean * evidence[ix[target], :, z] > 0
+            nr_groups[target] += voting
         result[ix, :, z] = np.divide(
             numerator,
             np.sqrt(norm_square),

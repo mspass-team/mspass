@@ -1,5 +1,6 @@
 #include "mspass/algorithms/deconvolution/GIDDeconUtil.h"
 #include "gsl/gsl_cblas.h"
+#include "gsl/gsl_fft_complex.h"
 #include "mspass/utility/MsPASSError.h"
 #include "misc/blas.h"
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <typeinfo>
 #include <utility>
@@ -346,6 +348,7 @@ void ValidateGIDLeafOperatorMetadata(const Metadata &md,
       "wavelet_window_start",
       "wavelet_window_end",
       "group_sparse_output_mode",
+      "group_sparse_noise_covariance",
       "group_sparse_solver",
       "gid_resolution_energy",
       "group_sparse_lambda",
@@ -1313,13 +1316,181 @@ double VectorQuantile(vector<double> values, const double quantile) {
   return values[lo] * (1.0 - frac) + values[hi] * frac;
 }
 
+void GroupSparseNoisePrecision::estimate(const CoreSeismogram &noise,
+                                         const int npts,
+                                         const vector<double> &kernel) {
+  segment_count = 0;
+  weighted_convolution_bound = 0.0;
+  const int segment_length = noise.npts() / 2;
+  if (segment_length < 8 || kernel.empty() || kernel.size() > static_cast<size_t>(npts))
+    return;
+
+  double sample_scale = 0.0;
+  for (int i = 0; i < noise.npts(); ++i)
+    sample_scale = max({sample_scale, fabs(noise.u(0, i)), fabs(noise.u(1, i))});
+  if (!(sample_scale > 0.0) || !isfinite(sample_scale))
+    return;
+
+  // Zero-pad the data by at least one Welch segment to separate its edges
+  // at the lag scale used to estimate the spectra.
+  size_t nfft = 1;
+  while (nfft < static_cast<size_t>(npts) + segment_length)
+    nfft *= 2;
+  const size_t half = nfft / 2;
+  precision.assign(half + 1, {});
+  sh_fft.resize(2 * nfft);
+  sv_fft.resize(2 * nfft);
+
+  vector<double> taper(segment_length);
+  const double pi = acos(-1.0);
+  for (int i = 0; i < segment_length; ++i)
+    taper[i] = 0.5 - 0.5 * cos(2.0 * pi * i / (segment_length - 1));
+  const double taper_sum = accumulate(taper.begin(), taper.end(), 0.0);
+  const auto transform_segment = [&](const int component, const int start,
+                                     vector<double> &work) {
+    fill(work.begin(), work.end(), 0.0);
+    double mean = 0.0;
+    for (int i = 0; i < segment_length; ++i)
+      mean += taper[i] * (noise.u(component, start + i) / sample_scale);
+    mean /= taper_sum;
+    for (int i = 0; i < segment_length; ++i)
+      work[2 * i] = taper[i] * (noise.u(component, start + i) / sample_scale - mean);
+    gsl_fft_complex_radix2_forward(work.data(), 1, nfft);
+  };
+
+  const int hop = segment_length / 2;
+  int count = 0;
+  for (int start = 0; start + segment_length <= noise.npts(); start += hop) {
+    transform_segment(0, start, sh_fft);
+    transform_segment(1, start, sv_fft);
+    for (size_t k = 0; k <= half; ++k) {
+      const complex<double> sh(sh_fft[2 * k], sh_fft[2 * k + 1]);
+      const complex<double> sv(sv_fft[2 * k], sv_fft[2 * k + 1]);
+      precision[k].sh += norm(sh);
+      precision[k].sv += norm(sv);
+      precision[k].cross += sh * conj(sv);
+    }
+    ++count;
+  }
+
+  // Correlation of overlapping tapered Fourier ordinates reduces the
+  // effective number of independent periodograms. The squared window
+  // overlap approximates the corresponding periodogram correlation.
+  const double taper_energy = inner_product(taper.begin(), taper.end(),
+                                            taper.begin(), 0.0);
+  double variance_inflation = 1.0;
+  for (int offset = 1; offset < count && offset * hop < segment_length; ++offset) {
+    const int lag = offset * hop;
+    const double correlation =
+        inner_product(taper.begin(), taper.end() - lag, taper.begin() + lag, 0.0) /
+        taper_energy;
+    variance_inflation += 2.0 * (1.0 - static_cast<double>(offset) / count) *
+                          correlation * correlation;
+  }
+  const double effective_segments = count / variance_inflation;
+  // Two isotropic pseudo-periodograms give a prior with the dimension
+  // of the two-component covariance.
+  const double covariance_weight = effective_segments / (effective_segments + 2.0);
+  double peak_shear_power = 0.0;
+  for (const auto &bin : precision)
+    peak_shear_power = max(peak_shear_power, bin.sh + bin.sv);
+  if (!(peak_shear_power > 0.0) || !isfinite(peak_shear_power)) {
+    precision.clear();
+    return;
+  }
+
+  // Locate the frequencies resolved by the native dictionary.
+  // The phase of the kernel depends on its lag origin and drops out here.
+  fill(sh_fft.begin(), sh_fft.end(), 0.0);
+  for (size_t i = 0; i < kernel.size(); ++i)
+    sh_fft[2 * i] = kernel[i];
+  gsl_fft_complex_radix2_forward(sh_fft.data(), 1, nfft);
+  vector<double> kernel_power(half + 1);
+  for (size_t k = 0; k <= half; ++k)
+    kernel_power[k] = norm(complex<double>(sh_fft[2 * k], sh_fft[2 * k + 1]));
+  const double peak_power = *max_element(kernel_power.begin(), kernel_power.end());
+  if (!(peak_power > 0.0) || !isfinite(peak_power)) {
+    precision.clear();
+    return;
+  }
+  for (size_t k = 0; k <= half; ++k) {
+    auto &bin = precision[k];
+    const double relative_power = kernel_power[k] / peak_power;
+    const double trust = relative_power / (relative_power + 0.01);
+    const double shear_power = bin.sh + bin.sv;
+    // For a Hermitian 2-by-2 covariance, its inverse divided by its
+    // mean diagonal is twice its adjugate divided by the covariance
+    // trace. Blend that matrix towards identity using the effective
+    // sample size, and taper to identity in deep resolution nulls.
+    if (shear_power > numeric_limits<double>::epsilon() * peak_shear_power) {
+      const double sh_fraction = bin.sh / shear_power;
+      const double sv_fraction = bin.sv / shear_power;
+      const double weight = trust * covariance_weight;
+      bin = {1.0 + weight * (2.0 * sv_fraction - 1.0),
+             1.0 + weight * (2.0 * sh_fraction - 1.0),
+             -2.0 * weight * (bin.cross / shear_power)};
+    } else {
+      bin = {1.0, 1.0, 0.0};
+    }
+    const double largest = (bin.sh + bin.sv +
+                            hypot(bin.sh - bin.sv, 2.0 * abs(bin.cross))) / 2.0;
+    // Each valid dictionary column fits in the observed samples. Its
+    // zero-padded convolution is exact on this grid, and restricting the
+    // coefficient domain to those valid columns cannot increase the norm.
+    weighted_convolution_bound =
+        max(weighted_convolution_bound, kernel_power[k] * max(1.0, largest));
+  }
+  precision.front().cross.imag(0.0);
+  precision.back().cross.imag(0.0);
+  segment_count = count;
+}
+
+void GroupSparseNoisePrecision::apply(const vector<double> &residual,
+                                      vector<double> &weighted) {
+  const int npts = residual.size() / 3;
+  const size_t nfft = sh_fft.size() / 2;
+  const size_t half = nfft / 2;
+  fill(sh_fft.begin(), sh_fft.end(), 0.0);
+  fill(sv_fft.begin(), sv_fft.end(), 0.0);
+  for (int i = 0; i < npts; ++i) {
+    sh_fft[2 * i] = residual[i];
+    sv_fft[2 * i] = residual[npts + i];
+  }
+  gsl_fft_complex_radix2_forward(sh_fft.data(), 1, nfft);
+  gsl_fft_complex_radix2_forward(sv_fft.data(), 1, nfft);
+  for (size_t k = 0; k <= half; ++k) {
+    const auto &bin = precision[k];
+    const complex<double> sh(sh_fft[2 * k], sh_fft[2 * k + 1]);
+    const complex<double> sv(sv_fft[2 * k], sv_fft[2 * k + 1]);
+    const auto wsh = bin.sh * sh + bin.cross * sv;
+    const auto wsv = conj(bin.cross) * sh + bin.sv * sv;
+    sh_fft[2 * k] = wsh.real();
+    sh_fft[2 * k + 1] = wsh.imag();
+    sv_fft[2 * k] = wsv.real();
+    sv_fft[2 * k + 1] = wsv.imag();
+    if (k > 0 && k < half) {
+      sh_fft[2 * (nfft - k)] = wsh.real();
+      sh_fft[2 * (nfft - k) + 1] = -wsh.imag();
+      sv_fft[2 * (nfft - k)] = wsv.real();
+      sv_fft[2 * (nfft - k) + 1] = -wsv.imag();
+    }
+  }
+  gsl_fft_complex_radix2_inverse(sh_fft.data(), 1, nfft);
+  gsl_fft_complex_radix2_inverse(sv_fft.data(), 1, nfft);
+  weighted = residual;
+  for (int i = 0; i < npts; ++i) {
+    weighted[i] = sh_fft[2 * i];
+    weighted[npts + i] = sv_fft[2 * i];
+  }
+}
+
 GroupSparseDeconResult SolveGroupSparseDecon(
     const CoreSeismogram &target, const vector<double> &actual_o_fir,
     const int actual_o_0, const double lambda, const int max_iterations,
     const double tolerance, const double active_threshold,
     const double active_threshold_scale, const double active_threshold_quantile,
     const string &caller, const vector<double> &lag_scales,
-    const GroupSparseSolver solver) {
+    const GroupSparseSolver solver, GroupSparseNoisePrecision *precision) {
   if (target.dead() || target.npts() <= 0)
     throw MsPASSError(caller + ": target data are dead or empty",
                       ErrorSeverity::Invalid);
@@ -1370,7 +1541,8 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   double sumabs(0.0);
   for (auto x : actual_o_fir)
     sumabs += fabs(x);
-  const double lipschitz = max(1.0e-12, sumabs * sumabs);
+  const double lipschitz =
+      max(1.0e-12, precision ? precision->lipschitz_bound() : sumabs * sumabs);
   const double step = 1.0 / lipschitz;
 
   vector<double> target_vec(ncoef, 0.0), x(ncoef, 0.0), xnew(ncoef, 0.0),
@@ -1410,11 +1582,18 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       residual[i] = model[i] - target_vec[i];
   };
 
+  vector<double> weighted_residual;
   auto objective = [&](const vector<double> &coef) {
     build_model(coef);
     double rss(0.0), penalty(0.0);
-    for (auto e : residual)
-      rss += e * e;
+    if (precision) {
+      precision->apply(residual, weighted_residual);
+      for (int i = 0; i < ncoef; ++i)
+        rss += residual[i] * weighted_residual[i];
+    } else {
+      for (auto e : residual)
+        rss += e * e;
+    }
     const double *c0 = coef.data();
     const double *c1 = c0 + npts;
     const double *c2 = c1 + npts;
@@ -1436,7 +1615,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     double *g0 = gradient.data();
     double *g1 = g0 + npts;
     double *g2 = g1 + npts;
-    const double *r0 = residual.data();
+    const double *r0 = precision ? weighted_residual.data() : residual.data();
     const double *r1 = r0 + npts;
     const double *r2 = r1 + npts;
     for (int j = 0; j < npts; ++j) {
@@ -1469,16 +1648,18 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     return peak;
   };
 
-  // With r = y - Kx, choose u = c r so each ||K_j' u|| is bounded by
-  // lambda times its lag scale. Maximize y' u - ||u||^2 / 2 on that interval.
+  // With r = y - Kx and precision W, choose u = c W r so each
+  // ||K_j' u|| is bounded by lambda times its lag scale. The quadratic
+  // dual term u' W^{-1} u then reduces to c^2 r' W r.
   auto relative_gap = [&](const double primal, const double max_correlation) {
     if (primal == 0.0)
       return 0.0;
     long double rr = 0.0L, yr = 0.0L;
     for (int i = 0; i < ncoef; ++i) {
       const long double r = -residual[i];
-      rr += r * r;
-      yr += target_vec[i] * r;
+      const long double wr = precision ? -weighted_residual[i] : r;
+      rr += r * wr;
+      yr += target_vec[i] * wr;
     }
     long double c = rr > 0.0L ? yr / rr : 0.0L;
     if (max_correlation > 0.0) {

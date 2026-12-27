@@ -113,6 +113,10 @@ TimeDomainGIDDecon::TimeDomainGIDDecon(const AntelopePf &mdtoplevel)
     AntelopePf mdgiter = md.get_branch("time_domain_gid_deconvolution");
     IterDeconType dct = ParseGIDDeconType(mdgiter, "TimeDomainGIDDecon");
     this->decon_type = dct;
+    if (GetBoolDefault(mdgiter, "group_sparse_noise_covariance", false))
+      throw MsPASSError(base_error +
+                            "group_sparse_noise_covariance requires FrequencyDomainGID",
+                        ErrorSeverity::Invalid);
     double ts, te;
     ts = GetDoubleRequired(mdgiter, "full_data_window_start");
     te = GetDoubleRequired(mdgiter, "full_data_window_end");

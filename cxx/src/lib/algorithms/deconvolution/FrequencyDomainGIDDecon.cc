@@ -138,6 +138,13 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
       throw MsPASSError(base_error +
                             "group_sparse_output_mode=penalized requires group_sparse",
                         ErrorSeverity::Invalid);
+    group_sparse_noise_covariance =
+        GetBoolDefault(mdgid, "group_sparse_noise_covariance", false);
+    if (group_sparse_noise_covariance &&
+        (decon_type != GROUP_SPARSE || group_sparse_output_mode != "penalized"))
+      throw MsPASSError(base_error +
+                            "group_sparse_noise_covariance requires penalized group_sparse output",
+                        ErrorSeverity::Invalid);
     const string solver = mdgid.is_defined("group_sparse_solver")
                               ? mdgid.get_string("group_sparse_solver")
                               : "ista";
@@ -510,6 +517,7 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   group_sparse_objective_final = 0.0;
   group_sparse_proximal_objective = 0.0;
   group_sparse_relative_duality_gap = 0.0;
+  group_sparse_noise_covariance_segments = 0;
   group_sparse_fractional_improvement_final = 0.0;
   group_sparse_debiased_objective_final = 0.0;
   group_sparse_debiased_fractional_improvement_final = 0.0;
@@ -1111,7 +1119,8 @@ CoreTimeSeries FrequencyDomainGIDDecon::inverse_wavelet(double t0parent) {
   return preprocessor->inverse_wavelet(t0parent);
 }
 
-double FrequencyDomainGIDDecon::compute_ns_peak_threshold() {
+double FrequencyDomainGIDDecon::compute_ns_peak_threshold(
+    GroupSparseNoisePrecision *precision) {
   if (decon_type != NS_GID && decon_type != GROUP_SPARSE)
     return 0.0;
   CoreSeismogram nwork(n);
@@ -1138,6 +1147,8 @@ double FrequencyDomainGIDDecon::compute_ns_peak_threshold() {
   nwork.u = uwork;
   cblas_dscal(3 * nwork.npts(), gid_inverse_domain_amplitude_scale,
               nwork.u.get_address(0, 0), 1);
+  if (precision)
+    precision->estimate(nwork, d_decon.npts(), actual_o_fir);
   vector<double> noise_amps(ThreeCAmplitudes(nwork.u));
   sort(noise_amps.begin(), noise_amps.end());
   if (noise_amps.empty())
@@ -1344,9 +1355,15 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
       throw MsPASSError(base_error + "NS-GID requires one finite signed evidence "
                                     "value in (-1, 1) per native sample",
                         ErrorSeverity::Invalid);
+    GroupSparseNoisePrecision noise_precision;
+    if (group_sparse_noise_covariance && (n.time_is_UTC() || n.endtime() >= 0.0))
+      throw MsPASSError(base_error + "SH/SV covariance requires pre-P relative noise",
+                        ErrorSeverity::Invalid);
     if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
-      process_stage = "compute NS-GID peak threshold";
-      ns_peak_threshold = this->compute_ns_peak_threshold();
+      process_stage = "compute NS-GID peak threshold and optional SH/SV precision";
+      ns_peak_threshold = this->compute_ns_peak_threshold(
+          group_sparse_noise_covariance ? &noise_precision : nullptr);
+      group_sparse_noise_covariance_segments = noise_precision.segments();
       adaptive_penalty_noise_amplitude =
           (ns_noise_amplitude_rms > 0.0) ? ns_noise_amplitude_rms
                                          : ns_peak_threshold;
@@ -1430,7 +1447,8 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
           refit_output ? group_sparse_active_threshold : 0.0,
           refit_output ? group_sparse_active_threshold_scale : 0.0,
           group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon",
-          lag_scales, group_sparse_solver);
+          lag_scales, group_sparse_solver,
+          noise_precision.segments() ? &noise_precision : nullptr);
       spikes = gs.spikes;
       iter_count = gs.iterations;
       group_sparse_iterations = gs.iterations;
@@ -1473,8 +1491,10 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
       resid_linf_final = matrix_linf(r.u);
       ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
       group_sparse_debiased_objective_final =
-          GroupSparseObjective(r, spikes, group_sparse_lambda_used,
-                               lag_scales);
+          noise_precision.segments()
+              ? gs.objective_final
+              : GroupSparseObjective(r, spikes, group_sparse_lambda_used,
+                                     lag_scales);
       group_sparse_debiased_fractional_improvement_final =
           (group_sparse_objective_initial > 0.0)
               ? (group_sparse_objective_initial -
@@ -2622,6 +2642,11 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
            max(0, static_cast<int>(d_decon.npts()) - valid_count));
     md.put("group_sparse_inverse_operator", string("ns_gid"));
     md.put("group_sparse_output_mode", group_sparse_output_mode);
+    md.put("group_sparse_noise_covariance_requested", group_sparse_noise_covariance);
+    md.put("group_sparse_noise_covariance_applied",
+           group_sparse_noise_covariance_segments > 0);
+    md.put("group_sparse_noise_covariance_segments",
+           group_sparse_noise_covariance_segments);
     md.put("group_sparse_refit_attempted", group_sparse_refit_attempted);
     const bool accelerated = group_sparse_solver == GroupSparseSolver::FISTA;
     md.put("group_sparse_solver", string(accelerated ? "fista" : "ista"));

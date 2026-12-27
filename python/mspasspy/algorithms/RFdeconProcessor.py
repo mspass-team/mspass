@@ -350,7 +350,9 @@ def _find_pf_branch_line_range(lines, branch_name, context):
     )
 
 
-def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
+def _replace_pf_scalar_in_branch(
+    text, branch_name, key, value, context, *, allow_insert=False
+):
     lines = text.splitlines()
     start, end = _find_pf_branch_line_range(lines, branch_name, context)
     key_pattern = re.compile(r"^(\s*)" + re.escape(key) + r"\s+\S+(\s*(#.*)?)$")
@@ -362,6 +364,10 @@ def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
             matches.append((i, match))
         depth += lines[i].count("{")
         depth -= lines[i].count("}")
+    if not matches and allow_insert:
+        indent = re.match(r"\s*", lines[start]).group() + "    "
+        lines.insert(start + 1, f"{indent}{key} {_format_pf_value(value)}")
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
     if len(matches) != 1:
         raise MsPASSError(
             f"{context}: expected one scalar key {key!r} in {branch_name!r}, "
@@ -468,7 +474,18 @@ def make_gid_pf_text(
     branch_name = _gid_branch_name(canonical_alg)
     context = f"make_gid_pf_text({canonical_alg})"
     for key, value in overrides.items():
-        text = _replace_pf_scalar_in_branch(text, branch_name, key, value, context)
+        # This optional key can be enabled on existing FrequencyDomainGID PFs.
+        text = _replace_pf_scalar_in_branch(
+            text,
+            branch_name,
+            key,
+            value,
+            context,
+            allow_insert=(
+                canonical_alg == "FrequencyDomainGID"
+                and key == "group_sparse_noise_covariance"
+            ),
+        )
     return text
 
 

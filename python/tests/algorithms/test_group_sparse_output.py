@@ -158,8 +158,10 @@ def test_refit_key_in_shared_pf_leaves_other_methods_unchanged(tmp_path, mode):
         _processor("penalized", mode=mode)
 
 
-def test_penalized_survives_pickle_and_parameter_change_rejection():
-    engine = _processor("penalized", group_sparse_solver="fista")
+@pytest.mark.parametrize("covariance", [False, True])
+def test_penalized_survives_pickle_and_parameter_change_rejection(covariance):
+    options = {"group_sparse_noise_covariance": True} if covariance else {}
+    engine = _processor("penalized", group_sparse_solver="fista", **options)
     datum = _datum()
     expected = _apply(datum, engine)
     restored = pickle.loads(pickle.dumps(engine))
@@ -168,6 +170,7 @@ def test_penalized_survives_pickle_and_parameter_change_rejection():
     recovered = _apply(datum, restored)
     assert recovered[QC_KEY][MODE_KEY] == "penalized"
     assert recovered[QC_KEY]["group_sparse_solver"] == "fista"
+    assert recovered[QC_KEY]["group_sparse_noise_covariance_applied"] == covariance
     assert recovered[QC_KEY]["group_sparse_stopping_policy"] == "relative_duality_gap"
     with pytest.raises(MsPASSError, match="group_sparse_solver"):
         _processor("penalized", group_sparse_solver="unknown")
@@ -214,3 +217,57 @@ def test_event_retries_penalized_mode_after_parameter_change_and_pickle():
         assert row["qc"]["group_sparse_inverse_mu_min"] == 0.3
         assert row["qc"] == rf[QC_KEY] == direct[QC_KEY]
         np.testing.assert_array_equal(rf.data, direct.data)
+
+
+def test_noise_covariance_responds_to_pre_p_sh_sv_cross_spectrum():
+    datum = _datum()
+    opposite = Seismogram(datum)
+    samples = np.asarray(datum.data)
+    time = datum.t0 + datum.dt * np.arange(datum.npts)
+    pre_p = time < -8.0
+    # A lead between components gives a complex cross spectrum. Flipping the
+    # noise on SH keeps both component power spectra and L unchanged.
+    noise = np.sin(2.0 * np.pi * 0.8 * time[pre_p])
+    samples[0, pre_p] += 0.06 * noise
+    samples[1, pre_p] += 0.06 * np.cos(2.0 * np.pi * 0.8 * time[pre_p])
+    np.asarray(opposite.data)[:] = samples
+    np.asarray(opposite.data)[0, pre_p] *= -1.0
+
+    control = _processor("penalized", group_sparse_solver="fista")
+    weighted = _processor(
+        "penalized",
+        group_sparse_solver="fista",
+        group_sparse_max_iterations=160,
+        group_sparse_noise_covariance=True,
+    )
+    control_a, control_b = (_apply(d, control) for d in (datum, opposite))
+    np.testing.assert_array_equal(control_a.data, control_b.data)
+    fit_a, fit_b = (_apply(d, weighted) for d in (datum, opposite))
+    for fit in (fit_a, fit_b):
+        qc = fit[QC_KEY]
+        assert qc["group_sparse_noise_covariance_applied"]
+        assert qc["group_sparse_noise_covariance_segments"] == 3
+        assert (
+            qc["group_sparse_proximal_objective"] < qc["group_sparse_objective_initial"]
+        )
+        assert 0.0 <= qc["group_sparse_relative_duality_gap"] < 0.25
+        assert fit.npts == control_a.npts and fit.t0 == control_a.t0
+    assert not np.allclose(fit_a.data, fit_b.data)
+
+
+def test_noise_covariance_zero_shear_noise_retains_identity_metric():
+    datum = _datum()
+    time = datum.t0 + datum.dt * np.arange(datum.npts)
+    np.asarray(datum.data)[:2, time <= -5.0] = 0.0
+    weighted = _apply(
+        datum, _processor("penalized", group_sparse_noise_covariance=True)
+    )
+    baseline = _apply(datum, _processor("penalized"))
+    assert weighted[QC_KEY]["group_sparse_noise_covariance_requested"]
+    assert not weighted[QC_KEY]["group_sparse_noise_covariance_applied"]
+    np.testing.assert_array_equal(weighted.data, baseline.data)
+
+
+def test_noise_covariance_requires_penalized_output():
+    with pytest.raises(MsPASSError, match="requires penalized group_sparse"):
+        _processor("refit", group_sparse_noise_covariance=True)

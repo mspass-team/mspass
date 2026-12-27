@@ -367,6 +367,7 @@ def _native_penalties(
     sensitivity_kernel=None,
     model_prediction=None,
     identities=None,
+    donor_folds=None,
 ):
     edges = np.asarray(bands, dtype=float)
     if (
@@ -478,7 +479,14 @@ def _native_penalties(
         agreement *= np.abs(local) / np.hypot(1.0, local)
     elif sensitivity_kernel is None:
         other, counts = _other_event_scores(
-            evidence, lat, lon, depth, events, radius, np.ones(len(rows))
+            evidence,
+            lat,
+            lon,
+            depth,
+            events,
+            radius,
+            np.ones(len(rows)),
+            donor_folds=donor_folds,
         )
         supported = (counts >= min_events) & np.isfinite(evidence) & np.isfinite(other)
         agreement = np.clip((np.sign(evidence) * other - threshold) / threshold, 0, 1)
@@ -730,9 +738,15 @@ def RFdecon_group_sparse_events(
     Set coherence_strength=0 for the local control. An optional Boolean
     band_support matrix follows the flattened original input order, before
     quality control. Effective passband reports, when present, also limit
-    the evidence to supported bands. To use wave-equation derivatives, pass
-    a SensitivityKernelTile as sensitivity_kernel. This uses signed
-    innovations relative to a supplied reference RF measurement. For
+    the evidence to supported bands. For observed Fresnel evidence,
+    optional directions, source_families and splits label the
+    input ensembles. Donors must share the target split and differ from
+    the target in direction and source family. At least min_events
+    eligible events must support the local polarity within its
+    band-dependent conversion-point neighborhood.
+    For wave-equation derivatives, pass a SensitivityKernelTile as
+    sensitivity_kernel. This uses signed innovations relative to a
+    supplied reference RF measurement. For
     independently modeled RFs, pass a HeldOutRFModel as model_prediction
     instead. Its training events must be disjoint from all live targets
     and its per-sample event count must reach min_events. Agreement is
@@ -740,6 +754,10 @@ def RFdecon_group_sparse_events(
     Supply reference_rf and phase_depths together on the model for
     displaced phases. Windowed forecast power and residual reduction
     above the noise variance gate a discount at the signed arrival.
+
+    Set gid_options["gid_parameters"]["group_sparse_noise_covariance"]
+    to True to fit the SH/SV residuals with the station's pre-P spectral
+    precision in both solves. This requires penalized group-sparse output.
 
     Pass joint_options={} to fit a within-event wavefield correction after
     the local and optional spatial/coda fits. This perturbs only the SV
@@ -812,6 +830,25 @@ def RFdecon_group_sparse_events(
         raise TypeError("sensitivity_kernel must be a SensitivityKernelTile")
     if model is not None and not isinstance(model, HeldOutRFModel):
         raise TypeError("model_prediction must be a HeldOutRFModel")
+    fold_keys = ("directions", "source_families", "splits")
+    if any(key in options for key in fold_keys):
+        if kernel is not None or model is not None:
+            raise ValueError("fold labels require observed Fresnel evidence")
+        folds = []
+        for key in fold_keys:
+            values = options.pop(key, None)
+            if isinstance(values, (str, bytes)) or values is None:
+                raise ValueError(f"spatial_options requires one {key} label per event")
+            try:
+                values = tuple(values)
+            except TypeError as error:
+                raise ValueError(
+                    f"spatial_options requires one {key} label per event"
+                ) from error
+            if len(values) != len(events):
+                raise ValueError(f"spatial_options requires one {key} label per event")
+            folds.append(_ordered_fold_codes(values))
+        options["donor_folds"] = tuple(folds)
     tile = model if model is not None else kernel
     identities = None
     if tile is not None:

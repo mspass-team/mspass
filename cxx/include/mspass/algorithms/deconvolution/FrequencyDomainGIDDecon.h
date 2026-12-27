@@ -20,6 +20,7 @@
 
 namespace mspass::algorithms::deconvolution {
 enum class GroupSparseSolver;
+class GroupSparseNoisePrecision;
 /*! \brief Frequency-domain generalized iterative deconvolution.
 
 This engine shares the sparse GID iteration semantics of TimeDomainGIDDecon
@@ -369,6 +370,8 @@ private:
   double adaptive_penalty_memory_linf;
   double adaptive_penalty_memory_l2;
   std::string group_sparse_output_mode;
+  bool group_sparse_noise_covariance;
+  int group_sparse_noise_covariance_segments;
   GroupSparseSolver group_sparse_solver;
   double group_sparse_lambda, group_sparse_lambda_scale;
   double group_sparse_lambda_used, group_sparse_tolerance;
@@ -398,7 +401,7 @@ private:
                                     const int wavelet_npts,
                                     const int noise_npts);
   int actual_inverse_operator_size() const;
-  double compute_ns_peak_threshold();
+  double compute_ns_peak_threshold(GroupSparseNoisePrecision *precision = nullptr);
   void rescale_spike(ThreeCSpike &spk);
   void update_residual_matrix(const ThreeCSpike &spk);
   void update_lag_weights(const int col, const double candidate_amplitude);

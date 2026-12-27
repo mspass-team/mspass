@@ -2421,6 +2421,68 @@ Check ``review_nonconvergence`` results before use. The three-component
 RF selector below needs the longitudinal component and
 cannot be applied directly to these scalar outputs.
 
+Interpreting overlapping conversions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The maximum of a sum of two band-limited arrivals can move even when
+both traveltimes are exact. A flat-layer response therefore tests the
+complete measurement and migration chain. Its peak shift depends on
+the wavelet, the other arrivals and the acquisition geometry. Applying
+that shift to a different boundary can introduce a depth error.
+
+For GID, use the unshaped coefficients above. For an archived spectral
+RF with a **known** processing operator, an alternative is to predict the
+measured RF from a signed impulse train and its original resolution pulse.
+For example, a regularized SV/L ratio with a fixed longitudinal spectrum
+``L``, water level ``floor`` in power units and real frequency mask ``band``
+has a conditional transfer function
+``band * abs(L)**2 / (abs(L)**2 + floor)``. This assumes the same L
+generated the SV convolution and that the incident estimate is frozen.
+Additional filters, tapers and phase corrections must be included in the
+measurement operator when present. An unknown RF phase can trade off
+directly against traveltime.
+
+This example uses the existing linear-convolution solver. ``data`` is
+a station-by-lag array of measured SV/L ratios. ``transfer`` is the
+station-by-frequency array on the original real FFT grid. ``nfft`` is the
+original transform length and must cover the lags on both sides of zero.
+The entire measured clock is eligible. The sparse penalty below is an
+illustration for a controlled synthetic experiment.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_array_decon import RFArrayOperator, array_deconvolution
+   from mspasspy.algorithms.rf_fresnel_event import shape_spikes
+
+   n = data.shape[1]
+   if nfft < 2 * n - 1:
+       raise ValueError("Specify an unaliased resolution pulse")
+   pulse = np.fft.irfft(transfer, n=nfft)[:, np.arange(1 - n, n)]
+   clock = t0 + dt * np.arange(n)
+   lags = np.broadcast_to(clock, data.shape)
+   op = RFArrayOperator(pulse, dt, t0, n - 1, lags, n)
+   gradient = op.adjoint(data / op.wavelet_norms[:, None])
+   scale = np.max(np.abs(gradient), axis=1, keepdims=True)
+   scale[scale == 0] = 1.0
+   fit = array_deconvolution(
+       data / scale, pulse, dt, t0, n - 1, lags,
+       group_penalty=0.0, sparsity_penalty=0.02,
+       max_iterations=2000, tolerance=1e-5,
+   )
+   if not fit["converged"]:
+       raise RuntimeError("Check the RF fit before migration")
+   spikes = fit["receiver_functions"] * scale
+   residual = data - fit["predicted"] * scale
+   shaped = np.stack([shape_spikes(row, clock, dt, t0, n) for row in spikes])
+
+Estimate penalties from independent noise or held-out data for field
+applications. Inspect the signed residuals and test sensitivity to the
+penalty and the output pulse. Sparse recovery depends on its prior.
+A focused output pulse cannot establish the measured bandwidth or the
+resolvability of nearby conversions on its own. Avoid applying this
+second solve to GID coefficients.
+
 Effective passband for local-source GID
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -2644,6 +2706,27 @@ dictionary. The standard RFdecon_event options control QC, local source
 and noise windows, regularization and shaping. Both output lists
 contain three-component RFs on matching input stations and clocks.
 
+Set ``group_sparse_noise_covariance`` to ``True`` in the GID parameter
+dictionary to weight the SH/SV residuals using their joint pre-P noise
+spectrum. This requires FrequencyDomainGID with
+``group_sparse_output_mode="penalized"``, the default for the matched
+group-sparse preset. The noise window must lie before P. Each station
+uses the same local inverse filter for the data and noise. Windowed,
+overlapping Fourier spectra estimate the two component powers and their
+complex cross spectrum. Normalizing the inverse covariance to a unit
+mean diagonal within each frequency bin preserves the common shear
+loss scale while weighting the relative component powers and their
+cross spectrum. Isotropic shrinkage uses the effective number of
+periodograms after accounting for window overlap. The precision tends
+to identity in deep resolution nulls. L retains its native residual
+weight. Insufficient or zero shear noise
+uses unit weights. ``RFdecon_properties`` reports
+``group_sparse_noise_covariance_applied`` and
+``group_sparse_noise_covariance_segments``. Use the same flag through
+``gid_options["gid_parameters"]`` in ``RFdecon_event`` for a single
+event. With spatial regularization enabled, both the spatial fit and
+its local control use the same noise model.
+
 Bandpass copies of SV, L and pre-P SV noise estimate signed matched
 projections at trial Ps times. Other earthquakes contribute through
 frequency-dependent Fresnel footprints around the conversion points.
@@ -2665,12 +2748,16 @@ solve still includes its original near-zero lags for the direct P.
    from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
 
    def solve_native_tile(batch):
-       events, tables = zip(*batch)
+       events, tables, directions, families, splits = zip(*batch)
        return RFdecon_group_sparse_events(
            events,
            tables,
            min_p_snr=3.0,
+           gid_options={"gid_parameters": {"group_sparse_noise_covariance": True}},
            spatial_options={
+               "directions": directions,
+               "source_families": families,
+               "splits": splits,
                "bands": ((0.064, 0.085), (0.085, 0.12)),
                "min_events": 2,
                "coherence_strength": 0.5,
@@ -2679,9 +2766,12 @@ solve still includes its original near-zero lags for the direct P.
 
    results = batches.map(solve_native_tile)
 
-Use independent direction folds to test repeatability. Each task
-conditions local evidence only on the other events supplied to that
-task. Trial depths should span the available lag range without targeting
+The optional fold labels follow the input ensemble order. For the
+observed Fresnel constraint, a donor must share the target split and
+have a different incident-direction label and source-family label.
+At least ``min_events`` eligible events must support the local
+polarity within the band's conversion-point neighborhood. Each Dask
+task uses the events supplied to that task. Trial depths should span the available lag range without targeting
 specific reflectors. Trace metadata ``RF_spatial_group_sparse`` records
 the scale range, native status and any fallback to the local waveform.
 The usual native ``RFdecon_properties`` includes the convergence diagnostics.

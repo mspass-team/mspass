@@ -8,6 +8,7 @@
 #include "mspass/utility/AntelopePf.h"
 #include "mspass/utility/Metadata.h"
 #include "mspass/utility/dmatrix.h"
+#include <complex>
 #include <list>
 #include <limits>
 #include <string>
@@ -276,6 +277,28 @@ void RefitSpikeAmplitudes(
     SpikeRefitDiagnostics *diagnostics = nullptr,
     const double condition_limit = std::numeric_limits<double>::infinity(),
     const double condition_guard_relative_ridge = 0.0);
+/*! Hermitian SH/SV precision on a zero-padded FFT grid. L has unit weight. */
+class GroupSparseNoisePrecision {
+public:
+  void estimate(const mspass::seismic::CoreSeismogram &noise, int npts,
+                const std::vector<double> &kernel);
+  int segments() const { return segment_count; }
+  double lipschitz_bound() const { return weighted_convolution_bound; }
+  void apply(const std::vector<double> &residual,
+             std::vector<double> &weighted_residual);
+
+private:
+  struct Bin {
+    double sh = 0.0;
+    double sv = 0.0;
+    std::complex<double> cross = 0.0;
+  };
+  int segment_count = 0;
+  double weighted_convolution_bound = 0.0;
+  std::vector<Bin> precision;
+  std::vector<double> sh_fft, sv_fft;
+};
+
 enum class GroupSparseSolver { ISTA, FISTA };
 
 /*! Solve the group-sparse GID sparse-spike inverse problem.
@@ -295,6 +318,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const double active_threshold, const double active_threshold_scale,
     const double active_threshold_quantile, const std::string &caller,
     const std::vector<double> &lag_scales = {},
-    const GroupSparseSolver solver = GroupSparseSolver::ISTA);
+    const GroupSparseSolver solver = GroupSparseSolver::ISTA,
+    GroupSparseNoisePrecision *precision = nullptr);
 } // namespace mspass::algorithms::deconvolution
 #endif

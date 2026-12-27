@@ -630,3 +630,60 @@ def test_native_joint_fit_updates_only_sv_on_the_same_clock(monkeypatch):
     np.testing.assert_allclose(inc[0][seen[0]], 0.1)
     assert np.count_nonzero(inc[0]) == 1 < np.count_nonzero(inc[1])
     assert np.argmax(np.abs(inc[1])) == seen[1]
+
+
+def test_native_sparse_combines_covariance_and_independent_signed_donors():
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    for table in tables:
+        rays = table.rays
+        for key in ("dt", "lat", "lon", "valid"):
+            rays[key] = np.pad(rays[key], ((0, 0), (1, 2)), mode="edge")
+        rays["lag"] = np.tile([10.0, 24.0, 25.0, 26.0, 40.0, 55.0], (3, 1))
+        rays["depth"] = [200.0, 390.0, 400.0, 410.0, 560.0, 720.0]
+    rng = np.random.default_rng(987)
+    for event in events:
+        for trace in event.member:
+            np.asarray(trace.data)[1] += rng.normal(0, 0.05, trace.npts)
+    folds = {
+        "threshold": 1.0,
+        "directions": [0, 1, 2],
+        "source_families": ["A", "B", "C"],
+        "splits": ["tile", "tile", "tile"],
+    }
+
+    def fit(labels):
+        return rf_fresnel_event.RFdecon_group_sparse_events(
+            events,
+            tables,
+            min_stations=1,
+            min_p_snr=1.0,
+            gid_output="spikes",
+            gid_options={
+                "gid_parameters": {
+                    "group_sparse_max_iterations": 12,
+                    "group_sparse_noise_covariance": True,
+                }
+            },
+            spatial_options=labels,
+        )
+
+    joint = fit(folds)
+    rows = joint["diagnostics"]["stations"]
+    assert any(row["status"] == "ok" for row in rows)
+    for ensembles in (joint["local_ensembles"], joint["ensembles"]):
+        assert all(
+            trace["RFdecon_properties"]["group_sparse_noise_covariance_applied"]
+            for ensemble in ensembles
+            for trace in ensemble.member
+        )
+
+    separated = fit({**folds, "splits": ["tile", "tile", "other"]})
+    np.testing.assert_array_equal(joint["indices"], separated["indices"])
+    assert all(
+        row["status"] == "unity" for row in separated["diagnostics"]["stations"]
+    )
+    for local, result in zip(
+        separated["local_ensembles"], separated["ensembles"], strict=True
+    ):
+        for original, trace in zip(local.member, result.member, strict=True):
+            np.testing.assert_array_equal(original.data, trace.data)
