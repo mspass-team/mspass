@@ -2318,6 +2318,22 @@ parameter file selects legacy conditioning. A named matched preset
 conditioning through the event API. You can also select it explicitly
 with ``preprocessing="matched"``.
 
+The 0.125 Hz Ricker in the matched MTZ presets shapes the output RF.
+After full instrument response correction and rotation, start with
+20 Hz data, the station's own L component as the source, and no extra
+solver bandpass. Restricting the input to 0.064–0.120 Hz can discard
+timing information useful for locating spikes.
+
+For weak conversions, check ``ns_gid_peak_threshold``, ``gid_stop_reason``
+and the convergence diagnostics. The NS-GID threshold measures the
+three-component residual. It cannot by itself predict the smallest
+detectable SV amplitude. Compare with ``group_sparse``. To test sensitivity,
+add and subtract a delayed copy of L in SV on the same noisy record.
+Check the difference between the two RFs at several perturbation sizes
+for correct timing, polarity and amplitude scaling. When changing the
+output pulse, check whether narrower peaks also reproduce across
+independent directions.
+
 This is the corresponding example for an existing calibrated event.
 
 .. code-block:: python
@@ -2336,8 +2352,8 @@ This is the corresponding example for an existing calibrated event.
    )
    print(audit["status"], audit["indices"], audit["snr"], audit["rejected"])
 
-   # RFdecon_event repeats the screen and checks the GID parameter file.
-   result = RFdecon_event(event, method="ns_gid", source="robust", **options)
+   # Each station's L component is the local source wavelet.
+   result = RFdecon_event(event, method="ns_gid", source="local", **options)
    if result["ensemble"].live:
        selected = select_receiver_functions(result["ensemble"])
        if selected.live:
