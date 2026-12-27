@@ -1,3 +1,6 @@
+import sys
+import types
+
 import numpy as np
 import pytest
 
@@ -550,3 +553,65 @@ def test_coda_interpolates_only_the_shared_frequency_bands():
         np.array([1.0, 2.0, 3.0]), weights, valid, np.arange(1.0, 3.1, 0.5)
     )
     np.testing.assert_allclose(update, [0.4, 0.0, 0.3, -0.3, -0.4])
+
+
+def test_native_joint_fit_updates_only_sv_on_the_same_clock(monkeypatch):
+    event, table = _event("e0")
+    event.member[1].kill()
+    coordinates = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]])
+    seen = []
+
+    def fit(sv, longitudinal, spikes, xy_km, dt, t0, *, valid, band_hz):
+        assert sv.shape == longitudinal.shape == spikes.shape == valid.shape
+        np.testing.assert_array_equal(xy_km, coordinates[[0, 2]])
+        np.testing.assert_allclose(band_hz, [[0.0, 10.0], [0.0, 10.0]])
+        assert dt == 0.05 and t0 == -30.0
+        k = np.flatnonzero(valid[0])[len(np.flatnonzero(valid[0])) // 2]
+        changed = spikes.copy()
+        changed[0, k] += 0.1
+        seen.append(k)
+        return dict(
+            spikes=changed,
+            slope=changed * 0,
+            incident=longitudinal,
+            path=sv * 0,
+            diagnostics={"status": "ok"},
+        )
+
+    module = types.ModuleType("mspasspy.algorithms.rf_joint_fit")
+    module.fit_event_wavefield = fit
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    results = [
+        rf_fresnel_event.RFdecon_group_sparse_events(
+            [event],
+            None if output == "spikes" else [table],
+            joint_options={"coordinates_km": [coordinates]},
+            gid_output=output,
+            min_stations=1,
+            min_p_snr=1.0,
+            gid_options=_WIRING_GID,
+        )
+        for output in ("spikes", "shaped")
+    ]
+    assert seen[0] == seen[1]
+    for result in results:
+        assert result["indices"].tolist() == [[0, 0], [0, 2]]
+        assert result["diagnostics"]["wavefield"][0]["indices"].tolist() == [0, 2]
+        for idx, (out, local) in enumerate(
+            zip(result["ensembles"][0].member, result["local_ensembles"][0].member)
+        ):
+            np.testing.assert_array_equal(
+                np.asarray(out.data)[[0, 2]], np.asarray(local.data)[[0, 2]]
+            )
+            if idx:
+                np.testing.assert_array_equal(
+                    np.asarray(out.data), np.asarray(local.data)
+                )
+    inc = [
+        np.asarray(r["ensembles"][0].member[0].data)[1]
+        - np.asarray(r["local_ensembles"][0].member[0].data)[1]
+        for r in results
+    ]
+    np.testing.assert_allclose(inc[0][seen[0]], 0.1)
+    assert np.count_nonzero(inc[0]) == 1 < np.count_nonzero(inc[1])
+    assert np.argmax(np.abs(inc[1])) == seen[1]

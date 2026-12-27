@@ -2789,6 +2789,73 @@ Inspect ``group_sparse_stopping_policy`` and
 objective changes can occur while the duality gap is still large.
 
 
+Within-event wavefield refinement for group sparse
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``joint_options={}`` to ``RFdecon_group_sparse_events`` to apply
+an experimental within-event refinement after the native fit. It uses
+each station's own L and SV on the matched P-relative clock to estimate
+a steered path term, an incident L correction and SV coefficient
+amplitude and spectral slope. It preserves the native SH and L RFs.
+
+.. code-block:: python
+
+   from dask import delayed
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_group_sparse_events
+
+   def fit_event(ensemble):
+       return RFdecon_group_sparse_events(
+           [ensemble], joint_options={}, gid_output="spikes"
+       )
+
+   tasks = [delayed(fit_event)(event) for event in event_ensembles]
+
+The default fit band is 0.045–0.22 Hz, restricted to each station's
+accepted effective band when available. Override it with
+``joint_options["passband"]``. Use station latitude and longitude
+metadata, or supply ``joint_options["coordinates_km"]`` as one
+east/north array per event in original member order. Receivers without
+geometry retain their preceding RF and appear by original member index
+under ``missing_geometry`` in the event diagnostics. Inadequate aperture or
+unsupported path moveout also preserves the preceding fit and is recorded
+in the event status.
+
+For shaped output, omit ``gid_output="spikes"``. Both output forms have
+``diagnostics["wavefield"]`` with the event status, original member
+indices, P-relative grid, unshaped coefficient slopes and estimated
+incident and path samples. To combine this refinement with cross-event
+weighting, supply one PsRayTable per event and use ``spatial_options``
+or ``coda_options``. Preserve the imaging validation splits.
+
+The fitted path is one plane wave per event tile in the P-relative
+frame. Positive east or north slowness delays the signal in that
+direction. The fit keeps a separate incident spectrum at each station,
+anchored to its observed L. It solves for the part of the steered wave
+that can be distinguished from a synchronous signal. This cannot
+separate two waves with the same moveout. A receiver-side dipping
+conversion may also resemble a tilted plane wave. Compare image splits
+and a spatial null before interpreting the assignment.
+
+For a live station in a successful fit, the unshaped SV coefficients
+give the intercept at ``reference_hz``. At a supported frequency ``f``
+in the fitted band use the following expression, with the slope row and
+RF matched by original member index.
+
+.. code-block:: python
+
+   u = (f - report["reference_hz"]) / report["half_width_hz"]
+   coefficients = np.asarray(rf.data)[1] + u * report["slope"][row]
+
+Here ``report`` is the event entry in ``diagnostics["wavefield"]``
+and ``rf`` comes from the corresponding unshaped output ensemble.
+The default shaped RF renders the intercept with the configured
+wavelet. Neighboring lags and spectral slopes may trade off, especially
+in narrow bands. Inferring a physical thickness requires additional
+propagation and resolution tests. The solver equations and penalty
+definitions are given in
+:func:`~mspasspy.algorithms.rf_joint_fit.fit_event_wavefield`.
+
+
 Signed spatial support for native NS-GID
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

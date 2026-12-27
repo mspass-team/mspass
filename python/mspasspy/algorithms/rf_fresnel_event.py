@@ -562,8 +562,156 @@ def _coda_configuration(events, coda_options, event_key, station_keys):
     return options, station_keys, identities
 
 
+def _event_coordinates(members):
+    """Project available station metadata onto one event's east/north plane."""
+    locations = np.full((len(members), 2), np.nan)
+    for i, member in enumerate(members):
+        for lat_key, lon_key in (("site_lat", "site_lon"), ("lat", "lon")):
+            if not (member.is_defined(lat_key) and member.is_defined(lon_key)):
+                continue
+            try:
+                lat, lon = float(member[lat_key]), float(member[lon_key])
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(lat) and abs(lat) <= 90.0 and np.isfinite(lon):
+                locations[i] = lat, lon
+                break
+    good = np.isfinite(locations).all(axis=1)
+    if good.any():
+        lat, lon = np.deg2rad(locations[good]).T
+        xyz = np.stack(
+            (np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), axis=1
+        )
+        center = xyz.mean(axis=0)
+        a = np.arctan2(center[2], np.hypot(*center[:2]))
+        b = np.arctan2(center[1], center[0])
+        east = [-np.sin(b), np.cos(b), 0.0]
+        north = [-np.sin(a) * np.cos(b), -np.sin(a) * np.sin(b), np.cos(a)]
+        locations[good] = 6371.0 * (xyz @ np.array([east, north]).T)
+    return locations
+
+
+def _joint_event_options(events, joint_options):
+    if not isinstance(joint_options, Mapping):
+        raise TypeError("joint_options must be a mapping")
+    options = dict(joint_options)
+    if {"valid", "band_hz"} & options.keys():
+        raise ValueError(
+            "joint fit uses native lag validity and the effective_band configuration"
+        )
+    coords = options.pop("coordinates_km", None)
+    if coords is None:
+        return options, [None] * len(events)
+    coords = tuple(np.asarray(x, dtype=float) for x in coords)
+    if len(coords) != len(events) or any(
+        xy.shape != (len(event.member), 2) or not np.isfinite(xy).all()
+        for event, xy in zip(events, coords)
+    ):
+        raise ValueError(
+            "coordinates_km requires one finite (member count, 2) array per event"
+        )
+    return options, coords
+
+
+def _joint_event_fit(ctx, weighted_raw, coords, options):
+    from .rf_joint_fit import fit_event_wavefield
+
+    prep = ctx["prepared"]
+    prepared_indices = {int(index): i for i, index in enumerate(prep["indices"])}
+    indices = np.asarray(list(ctx["lag_times"]), dtype=int)
+    if not len(indices):
+        return {}, dict(status="no_live_rf", indices=indices)
+    rows = [prepared_indices[index] for index in indices]
+    xy = (
+        _event_coordinates([prep["ensemble"].member[i] for i in rows])
+        if coords is None
+        else coords[indices]
+    )
+    have_geometry = np.isfinite(xy).all(axis=1)
+    missing = indices[~have_geometry]
+    rows = np.asarray(rows, dtype=int)[have_geometry]
+    indices = indices[have_geometry]
+    if not len(indices):
+        return {}, dict(
+            status="insufficient_aperture", indices=indices, missing_geometry=missing
+        )
+    raw_rows = [weighted_raw.get(j, ctx["sparse_sv"][j]) for j in indices]
+    dt, t0 = prep["dt"], float(prep["t0"][rows[0]])
+    sv, wavelets = prep["sv"][rows], prep["wavelets"][rows]
+    clock = t0 + dt * np.arange(sv.shape[1])
+    atol = dt * 1e-6
+    valid = []
+    for j, (spikes, spike_t0) in zip(indices, raw_rows, strict=True):
+        lag = ctx["lag_times"][j]
+        keep = np.isfinite(lag)
+        if (
+            len(spikes) != len(clock)
+            or len(lag) != len(clock)
+            or not np.isclose(spike_t0, t0, atol=atol, rtol=0)
+            or not np.allclose(lag[keep], clock[keep], atol=atol, rtol=0)
+        ):
+            raise ValueError(
+                "joint fit requires the native RF and analysis lag on the P-relative data clock"
+            )
+        valid.append(keep)
+    if (
+        sv.shape != wavelets.shape
+        or not np.allclose(prep["t0"][rows], t0, atol=atol, rtol=0)
+        or not np.allclose(prep["wavelet_t0"][rows], t0, atol=atol, rtol=0)
+    ):
+        raise ValueError("joint fit requires identical local L and SV analysis clocks")
+    saved = np.stack([spikes for spikes, _ in raw_rows])
+    band_reports = prep.get("effective_band", {})
+    band_hz = np.array(
+        [
+            (
+                (report["low_hz"], report["high_hz"])
+                if (report := band_reports.get(j))
+                else (0.0, 0.5 / dt)
+            )
+            for j in indices
+        ]
+    )
+    fit = fit_event_wavefield(
+        sv,
+        wavelets,
+        saved,
+        xy[have_geometry],
+        dt,
+        t0,
+        valid=np.asarray(valid),
+        band_hz=band_hz,
+        **options,
+    )
+    report = dict(fit["diagnostics"], indices=indices, missing_geometry=missing)
+    report.update(
+        dt=dt, t0=t0, slope=fit["slope"], incident=fit["incident"], path=fit["path"]
+    )
+    updates = {}
+    if report["status"] == "ok":
+        for j, initial, revised in zip(indices, saved, fit["spikes"], strict=True):
+            if np.any(initial != revised):
+                updates[j] = (initial, revised)
+    return updates, report
+
+
+def _joint_render_sv(rf, saved, changed, shaping):
+    if shaping is None:
+        np.asarray(rf.data)[1] = changed
+        return
+    zero = shaping.sample_number(0.0)
+    update = np.convolve(changed - saved, np.asarray(shaping.data))
+    np.asarray(rf.data)[1] += update[zero : zero + rf.npts]
+
+
 def RFdecon_group_sparse_events(
-    ensembles, ray_tables, *, spatial_options=None, coda_options=None, **event_options
+    ensembles,
+    ray_tables=None,
+    *,
+    spatial_options=None,
+    coda_options=None,
+    joint_options=None,
+    **event_options,
 ):
     """Apply optional cross-event regularization to native group-sparse RFs.
 
@@ -590,6 +738,16 @@ def RFdecon_group_sparse_events(
     displaced phases. Windowed forecast power and residual reduction
     above the noise variance gate a discount at the signed arrival.
 
+    Pass joint_options={} to fit a within-event wavefield correction after
+    the local and optional spatial/coda fits. This perturbs only the SV
+    coefficients using each receiver's local L and the native lag grid.
+    It requires matched SV, L and RF windows. Coordinates come from
+    site_lat/site_lon, then lat/lon, or from coordinates_km with one
+    (original member count, 2) east/north array per input ensemble.
+    Missing geometry uses the native RF. The wavefield diagnostics list
+    gives the original member indices and unshaped spectral slopes for
+    the fitted stations. Independent event tiles can map over Dask workers.
+
     For joint conversion and P-synchronous coda weighting, pass coda_options
     with directions, source_families and splits in ensemble order. Donors
     share the target split and differ in direction, source family and
@@ -613,20 +771,35 @@ def RFdecon_group_sparse_events(
     If the weighted solve fails, the local trace is returned and labeled
     in RF_spatial_group_sparse and diagnostics.
     """
-    events, tables = list(ensembles), list(ray_tables)
-    if (
-        not events
-        or len(events) != len(tables)
-        or not all(isinstance(t, PsRayTable) for t in tables)
-    ):
-        raise ValueError("supply one PsRayTable per event ensemble")
-    depth = _depth_grid(tables[0])
-    if depth[-1] >= 6371.0 or any(
-        not np.array_equal(_depth_grid(t), depth) for t in tables[1:]
-    ):
-        raise ValueError("all rays must share increasing depths below 6371 km")
+    events = list(ensembles)
+    if not events:
+        raise ValueError("supply at least one event ensemble")
+    if ray_tables is None:
+        if (
+            joint_options is None
+            or coda_options is not None
+            or spatial_options is not None
+        ):
+            raise ValueError("supply one PsRayTable per event ensemble")
+        tables, depth = [None] * len(events), None
+    else:
+        tables = list(ray_tables)
+        if len(events) != len(tables) or not all(
+            isinstance(t, PsRayTable) for t in tables
+        ):
+            raise ValueError("supply one PsRayTable per event ensemble")
+        depth = _depth_grid(tables[0])
+        if depth[-1] >= 6371.0 or any(
+            not np.array_equal(_depth_grid(t), depth) for t in tables[1:]
+        ):
+            raise ValueError("all rays must share increasing depths below 6371 km")
     if coda_options is not None and spatial_options is not None:
         raise ValueError("choose coda_options or spatial_options")
+    if joint_options is not None:
+        joint_options, coordinates = _joint_event_options(events, joint_options)
+        if event_options.get("preprocessing") not in (None, "matched"):
+            raise ValueError("joint fit requires matched preprocessing")
+        event_options["preprocessing"] = "matched"
     options = dict(spatial_options or {})
     kernel = options.get("sensitivity_kernel")
     model = options.get("model_prediction")
@@ -692,7 +865,11 @@ def RFdecon_group_sparse_events(
     clocks, owners = set(), {}
     offset = 0
     for e, (event, table) in enumerate(zip(events, tables, strict=True)):
-        ctx = {} if coda_options is None else {"capture_sparse_sv": True}
+        ctx = (
+            {"capture_sparse_sv": True}
+            if coda_options is not None or joint_options is not None
+            else {}
+        )
         baseline = RFdecon_event(
             event,
             method="group_sparse",
@@ -717,7 +894,7 @@ def RFdecon_group_sparse_events(
             owner = _identity(member, event_key)
             if owners.setdefault(owner, e) != e:
                 raise ValueError("each event identity must occur in one input ensemble")
-            ray = _native_ray(table, member)
+            ray = None if table is None else _native_ray(table, member)
             if ray is not None:
                 clocks.add(prep["dt"])
                 report = prep.get("effective_band", {}).get(j)
@@ -756,7 +933,9 @@ def RFdecon_group_sparse_events(
         raise ValueError("spatial coherence requires one common sample interval")
     dt = next(iter(clocks), 1.0)
     coda_reports = {}
-    if coda_options is None:
+    if depth is None:
+        scales, keys = [], []
+    elif coda_options is None:
         scales = _native_penalties(
             rows, depth, dt, offset, identities=identities, **options
         )
@@ -771,11 +950,12 @@ def RFdecon_group_sparse_events(
     for scale, (e, j) in zip(scales, keys, strict=coda_options is not None):
         if np.any(scale != 1.0):
             by_event[e][j] = scale
-    records = []
+    records, wavefield = [], []
     for e, ctx in enumerate(contexts):
         prep, weights = ctx["prepared"], by_event[e]
         station_ids = ctx["lag_times"]
         weighted = {}
+        weighted_raw = {}
         if weights:
             use = [i for i, j in enumerate(prep["indices"]) if j in weights]
             weighted = {
@@ -790,9 +970,19 @@ def RFdecon_group_sparse_events(
                     ctx["retry_processor"],
                     "group_sparse_max_iterations",
                     lag_scales=weights,
+                    sparse_sv=weighted_raw if joint_options is not None else None,
                     gid_output=event_options.get("gid_output", "shaped"),
                 )
             }
+        updates, shaping = {}, None
+        if joint_options is not None:
+            updates, event_fit = _joint_event_fit(
+                ctx, weighted_raw, coordinates[e], joint_options
+            )
+            wavefield.append(dict(event_index=e, **event_fit))
+            missing_geometry = set(event_fit.get("missing_geometry", ()))
+            if updates and event_options.get("gid_output", "shaped") == "shaped":
+                shaping = ctx["processor"].output_shaping_wavelet()
         for index, baseline in zip(station_ids, local[e].member, strict=True):
             rf, row = weighted.get(index, (None, {"status": "unity"}))
             report = dict(event_index=e, index=index, status=row["status"])
@@ -815,6 +1005,15 @@ def RFdecon_group_sparse_events(
                     report["fallback_local"] = True
             if baseline.is_defined("RF_effective_band"):
                 rf["RF_effective_band"] = baseline["RF_effective_band"]
+            if joint_options is not None:
+                if index in updates:
+                    _joint_render_sv(rf, *updates[index], shaping)
+                report["wavefield_adjusted"] = index in updates
+                report["wavefield_status"] = (
+                    "unavailable_geometry"
+                    if index in missing_geometry
+                    else event_fit["status"]
+                )
             if coda_options is not None and "coda" in report:
                 profiles = report["coda"].pop("_profiles", None)
                 if profiles is not None:
@@ -830,7 +1029,10 @@ def RFdecon_group_sparse_events(
         local_ensembles=local,
         indices=np.asarray(mapped, dtype=int).reshape(-1, 2),
         rejected=rejected,
-        diagnostics=dict(stations=records),
+        diagnostics=dict(
+            stations=records,
+            **({"wavefield": wavefield} if joint_options is not None else {}),
+        ),
     )
 
 

@@ -153,6 +153,12 @@ rf_fresnel_event
 .. automodule:: mspasspy.algorithms.rf_fresnel_event
    :members: RFdecon_fresnel_events, RFdecon_group_sparse_events, RFdecon_ns_gid_events, shape_spikes
 
+rf_joint_fit
+------------
+
+.. automodule:: mspasspy.algorithms.rf_joint_fit
+   :members: fit_event_wavefield
+
 rf_kernel_measurement
 ---------------------
 
