@@ -1349,6 +1349,7 @@ def _native_event_rows(
     *,
     lag_times=None,
     lag_scales=None,
+    gid_output="shaped",
 ):
     try:
         for i, member in enumerate(members):
@@ -1377,6 +1378,16 @@ def _native_event_rows(
                     scales,
                 )
             if rf is not None:
+                if gid_output == "spikes":
+                    # Keep the final solver's coefficients, including retries.
+                    # The RF wrapper owns the clock, identity and processing history.
+                    sparse = used_processor.processor.sparse_output()
+                    if sparse.npts != rf.npts or sparse.dt != rf.dt or not np.isclose(
+                        sparse.t0, rf.t0, rtol=0, atol=1e-6 * rf.dt
+                    ):
+                        raise ValueError("GID spike and receiver-function clocks differ")
+                    rf.data = sparse.data
+                    rf["RF_gid_output"] = "spikes"
                 if lag_times is not None:
                     clock = np.asarray(
                         used_processor.processor.group_sparse_lag_times()
@@ -1426,6 +1437,7 @@ def RFdecon_event(
     inventory=None,
     response_options=None,
     gid_options=None,
+    gid_output="shaped",
     retry_max_iterations=None,
     array_options=None,
     wavelet_options=None,
@@ -1445,6 +1457,10 @@ def RFdecon_event(
     is specified. Use preprocessing="legacy" for the former defaults.
 
     The native ns_gid and group_sparse modes return a SeismogramEnsemble.
+    Set gid_output="spikes" for the fitted three-component coefficients on
+    the native lag grid, before output shaping. This preserves the same
+    quality gates, input indices and retry policy. The default "shaped"
+    returns the configured receiver function.
     The array mode returns joint, unshaped SV in a TimeSeriesEnsemble.
     Supply array comparison times as a per-member metadata key or callable.
     Each vector gives strictly increasing, P-relative arrival times in the
@@ -1521,6 +1537,10 @@ def RFdecon_event(
     if _native_context is not None and (method != "group_sparse" or source != "local"):
         raise ValueError("native spatial context requires local group_sparse")
     gid = method != "array"
+    if gid_output not in ("shaped", "spikes"):
+        raise ValueError("gid_output must be shaped or spikes")
+    if not gid and gid_output == "spikes":
+        raise ValueError("gid_output='spikes' requires ns_gid or group_sparse")
     if effective_band is not None and (not gid or source != "local"):
         raise ValueError("effective_band requires local-source NS-GID or group sparse")
     gid_options = {} if gid_options is None else dict(gid_options)
@@ -1798,6 +1818,7 @@ def RFdecon_event(
                 else "max_iterations"
             ),
             lag_times=None if _native_context is None else _native_context["lag_times"],
+            gid_output=gid_output,
         ):
             if "initial_qc" in row:
                 retried.append(row["index"])

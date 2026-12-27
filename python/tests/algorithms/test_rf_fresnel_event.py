@@ -200,6 +200,7 @@ def test_native_sparse_spatial_control_uses_identical_native_dictionary():
         min_p_snr=1.0,
         min_stations=1,
         gid_options=_WIRING_GID,
+        gid_output="spikes",
     )
     native = RFdecon_event(events[0], method="group_sparse", **options)
     fit = rf_fresnel_event.RFdecon_group_sparse_events(events, tables, **options)
@@ -222,6 +223,10 @@ def test_native_sparse_spatial_control_uses_identical_native_dictionary():
                 np.asarray(original.data), np.asarray(result.data)
             )
             assert result["RF_spatial_group_sparse"]["status"] == "unity"
+    assert all(
+        rf["RF_gid_output"] == "spikes"
+        for event in fit["ensembles"] for rf in event.member
+    )
     adjusted = [r for r in fit["diagnostics"]["stations"] if "min_scale" in r]
     assert adjusted and all(r["min_scale"] < 1 < r["max_scale"] for r in adjusted)
     assert all(r["status"] == "ok" for r in adjusted)
@@ -348,3 +353,16 @@ def test_native_sparse_weights_for_one_held_out_model_gather():
         run(replace(tile, training_events=("target", "train1")))
     with pytest.raises(ValueError, match="lags"):
         run(replace(tile, lags=lags + 0.5))
+
+
+def test_shape_native_grid_preserves_signed_edges_without_wrapping():
+    t = 0.05 * np.arange(401) - 8.01
+    series = np.zeros_like(t)
+    series[[0, 200, 400]] = [1, -2, 0.2]
+    sparse = series != 0
+    shape = rf_fresnel_event.shape_spikes
+    np.testing.assert_allclose(
+        shape(series, t, 0.05, t[0], len(t)),
+        shape(series[sparse], t[sparse], 0.05, t[0], len(t)),
+        atol=1e-13,
+    )

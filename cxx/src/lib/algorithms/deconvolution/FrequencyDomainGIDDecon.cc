@@ -339,6 +339,8 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
                         ErrorSeverity::Fatal);
     ns_scan_all_significant_candidates =
         candidate_scan_policy == "all_significant";
+    ns_save_iteration_history =
+        GetBoolDefault(mdgid, "ns_gid_save_iteration_history", true);
     ns_max_spikes = GetIntDefault(mdgid, "ns_gid_max_spikes", 0);
     if (ns_max_spikes < 0)
       throw MsPASSError(base_error + "ns_gid_max_spikes must be nonnegative",
@@ -2559,6 +2561,14 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
              nsmd.get_double("ns_gid_gain_max_requested"));
       md.put("group_sparse_inverse_gain_max_actual",
              nsmd.get_double("ns_gid_gain_max_actual"));
+      md.put("group_sparse_inverse_relative_limits",
+             nsmd.get_bool("ns_gid_relative_limits"));
+      if (nsmd.is_defined("ns_gid_gain_max_effective")) {
+        md.put("group_sparse_inverse_gain_max_effective",
+               nsmd.get_double("ns_gid_gain_max_effective"));
+        md.put("group_sparse_inverse_noise_floor_effective",
+               nsmd.get_double("ns_gid_noise_floor_effective"));
+      }
       md.put("group_sparse_inverse_mu_min", nsmd.get_double("ns_gid_mu_min"));
       md.put("group_sparse_inverse_alpha", nsmd.get_double("ns_gid_alpha"));
       md.put("group_sparse_inverse_noise_amplification",
@@ -2680,7 +2690,10 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
            ns_initial_stationary_null_search_lag_count);
     md.put("ns_gid_initial_stationary_null_expected_noise_exceedances",
            ns_initial_stationary_null_expected_noise_exceedances);
-    for (size_t i = 0; i < ns_candidate_lag_history.size(); ++i) {
+    md.put("ns_gid_save_iteration_history", ns_save_iteration_history);
+    const size_t history_entries =
+        ns_save_iteration_history ? ns_candidate_lag_history.size() : 0;
+    for (size_t i = 0; i < history_entries; ++i) {
       const string prefix("ns_gid_iteration_" + to_string(i) + "_");
       md.put(prefix + "candidate_lag_samples", ns_candidate_lag_history[i]);
       md.put(prefix + "candidate_lag_time", ns_candidate_lag_time_history[i]);
@@ -2772,6 +2785,14 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
              nsmd.get_double("ns_gid_gain_max_requested"));
       md.put("ns_gid_gain_max_actual",
              nsmd.get_double("ns_gid_gain_max_actual"));
+      md.put("ns_gid_relative_limits",
+             nsmd.get_bool("ns_gid_relative_limits"));
+      if (nsmd.is_defined("ns_gid_gain_max_effective")) {
+        md.put("ns_gid_gain_max_effective",
+               nsmd.get_double("ns_gid_gain_max_effective"));
+        md.put("ns_gid_noise_floor_effective",
+               nsmd.get_double("ns_gid_noise_floor_effective"));
+      }
       md.put("ns_gid_mu_min", nsmd.get_double("ns_gid_mu_min"));
       md.put("ns_gid_alpha", nsmd.get_double("ns_gid_alpha"));
       md.put("ns_gid_noise_amplification",

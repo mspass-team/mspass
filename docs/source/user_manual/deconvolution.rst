@@ -1115,7 +1115,8 @@ its residual adjustment cannot by itself cause candidate-fractional
 convergence.  ``ns_gid_fractional_improvement_final`` therefore means the
 final accepted candidate increment; the separately reported
 ``ns_gid_fractional_improvement_state_final`` describes the corresponding
-post-refit state change.  Each ``ns_gid_iteration_N`` trace also records
+post-refit state change. When candidate logging is enabled, each
+``ns_gid_iteration_N`` trace also records
 ``residual_l2_before_candidate``, ``residual_l2_trial_pre_refit``,
 ``residual_l2_post_refit``, candidate and state fractional improvements, and
 ``periodic_refit_applied``/``final_refit_applied`` flags.  Candidate rows are
@@ -2233,6 +2234,49 @@ the data. The matched NS-GID preset scans all significant candidates before
 stopping and retains the positive :math:`10^{-4}` improvement floor. An
 ensemble must cover the required windows for each station.
 Use anti-alias filtering before reducing the sample rate.
+
+The two matched frequency-domain presets enable
+``ns_gid_relative_limits`` in the inverse operator. The noise floor scales
+with the peak source spectral power. The gain cap scales inversely with
+the peak source spectral amplitude. Converting source, data and noise
+from nm/s to m/s therefore preserves the RF. A supplied noise **power**
+spectrum must scale with the square of the unit conversion. QC records
+the actual bounds as ``ns_gid_gain_max_effective`` and
+``ns_gid_noise_floor_effective``, or with prefix ``group_sparse_inverse_``.
+Custom files without this flag retain absolute bounds.
+
+For large Dask batches the matched NS-GID preset keeps summary and final
+scan diagnostics. To record every candidate, pass
+``gid_options={"gid_parameters": {"ns_gid_save_iteration_history": True}}``.
+That option affects the size of the QC document only.
+
+To compare output pulses on **one inversion**, request the signed
+coefficients on the solver lag grid. The example uses calibrated,
+P-relative SH/SV/L input. Choose the inversion band independently of the
+output pulse. A common set of coefficients does not imply that every
+output frequency was resolved by the observations.
+
+.. code-block:: python
+
+   import numpy as np
+   from mspasspy.algorithms.rf_event import RFdecon_event
+   from mspasspy.algorithms.rf_fresnel_event import shape_spikes
+
+   result = RFdecon_event(
+       event, method="group_sparse", gid_output="spikes", min_p_snr=3.0,
+   )
+   for trace in result["ensemble"].member:
+       t = trace.t0 + trace.dt * np.arange(trace.npts)
+       sv = np.asarray(trace.data)[1]
+       waveforms = {
+           f: shape_spikes(sv, t, trace.dt, trace.t0, trace.npts, frequency=f)
+           for f in (0.09, 0.125, 0.18)
+       }
+
+The same option works for ``method="ns_gid"`` and both local and
+cross-event results of ``RFdecon_group_sparse_events``. The output member
+is marked ``RF_gid_output="spikes"``. Its original index, sampling and
+solver QC stay attached. Omit the option for the shaped RF.
 
 For raw digitizer counts, supply a StationXML-derived ObsPy inventory
 with the matching channel responses and orientations. Provide the station

@@ -767,6 +767,20 @@ def test_event_default_matches_conditioned_native_window(method):
     if method == "ns_gid":
         assert qc["ns_gid_candidate_scan_policy"] == "all_significant"
         assert qc["residual_fractional_improvement_floor"] == 1.0e-4
+        assert not qc["ns_gid_save_iteration_history"]
+        assert "ns_gid_iteration_0_candidate_lag_samples" not in qc
+        replay = rf_event.RFdecon_event(
+            event,
+            method=method,
+            min_p_snr=0.0,
+            min_stations=1,
+            gid_options={"gid_parameters": {"ns_gid_save_iteration_history": True}},
+        )["ensemble"].member[0]
+        detailed = replay["RFdecon_properties"]
+        assert detailed["ns_gid_save_iteration_history"]
+        assert "ns_gid_iteration_0_candidate_lag_samples" in detailed
+        assert detailed["ns_gid_iterations"] == qc["ns_gid_iterations"]
+        np.testing.assert_array_equal(replay.data, rf.data)
 
     prepared = rf_event.prepare_rf_event(event, min_p_snr=0.0, min_stations=1)
     assert prepared["sv"].shape == prepared["sv_noise"].shape == (1, 3001)
@@ -851,6 +865,16 @@ def test_matched_resolution_support_roundtrip(method, monkeypatch):
     second = rf_event.RFdecon_event(event, engine=loads(dumps(proc)), **options)
     a, b = (r["ensemble"].member[0] for r in (first, second))
     np.testing.assert_array_equal(a.data, b.data)
+    spikes = rf_event.RFdecon_event(
+        event, engine=proc, gid_output="spikes", **options
+    )["ensemble"].member[0]
+    assert spikes["RF_gid_output"] == "spikes"
+    assert spikes["sta"] == a["sta"]
+    wavelet = proc.processor.output_shaping_wavelet()
+    zero = wavelet.sample_number(0.0)
+    for series, shaped in zip(np.asarray(spikes.data), np.asarray(a.data), strict=True):
+        restored = np.convolve(series, np.asarray(wavelet.data))[zero : zero + a.npts]
+        np.testing.assert_allclose(restored, shaped, atol=1e-12)
     qc = a["RFdecon_properties"]
     assert qc["gid_resolution_energy"] == target
     assert qc["gid_resolution_support_capped"] == capped

@@ -4,7 +4,7 @@ from collections import defaultdict
 from numbers import Integral
 
 import numpy as np
-from scipy.signal import butter
+from scipy.signal import butter, fftconvolve
 
 from mspasspy.algorithms.rf_event import (
     RFdecon_event,
@@ -57,6 +57,12 @@ def shape_spikes(reflectivity, times, dt, t0, npts, frequency=0.125):
     if not use.any():
         return np.zeros(npts)
     clock = t0 + dt * np.arange(npts)
+    if np.array_equal(times, clock):
+        # Dense native GID output uses a regular lag grid. Keep both
+        # tails and trim the linear convolution at the original zero.
+        lags = dt * np.arange(1 - npts, npts)
+        pulse = _ricker(lags, frequency) / _ricker_scale(frequency, dt)
+        return fftconvolve(spikes, pulse, mode="same")
     lags = clock[:, None] - times[use]
     return (_ricker(lags, frequency) @ spikes[use]) / _ricker_scale(frequency, dt)
 
@@ -521,6 +527,8 @@ def RFdecon_group_sparse_events(
     displaced phases. Windowed forecast power and residual reduction
     above the noise variance gate a discount at the signed arrival.
 
+    Pass gid_output="spikes" to return unshaped coefficients in both the
+    local and spatial solutions, including any local fallbacks.
     Outputs include local_ensembles and ensembles on identical input indices
     (event position, original member index). Unavailable rays and unsupported
     lags use unity weights. The weighted fit shares the local global lambda
@@ -652,6 +660,7 @@ def RFdecon_group_sparse_events(
                     ctx["retry_processor"],
                     "group_sparse_max_iterations",
                     lag_scales=weights,
+                    gid_output=event_options.get("gid_output", "shaped"),
                 )
             }
         for index, baseline in zip(station_ids, local[e].member, strict=True):
