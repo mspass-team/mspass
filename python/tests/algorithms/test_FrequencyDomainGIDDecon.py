@@ -2555,3 +2555,64 @@ def test_FrequencyDomainNSGID_scan_all_significant_weak_conversions(tmp_path):
             assert qc[prefix + "candidate_fractional_improvement"] > 0.0001
             continued |= saw_subfloor
     assert continued
+
+
+def test_FrequencyDomainNSGID_signed_support_recovers_weak_sv_pair(tmp_path):
+    from mspasspy.ccore.seismic import TimeReferenceType
+
+    name = "RFdeconGIDMTZNSMatched.pf"
+    pf = tmp_path / name
+    pf.write_text(
+        (Path("data/pf") / name)
+        .read_text()
+        .replace("0.050000000000000003", "0.5")
+        .replace("-30.05", "-30.5")
+    )
+    engine = FrequencyDomainGIDDecon(pfread(str(pf)))
+    dt = 0.5
+    lag = np.arange(-30.0, 120.5, dt)
+    time = np.arange(-200.0, 120.5, dt)
+
+    def pulse(t):
+        return np.cos(2 * np.pi * 0.092 * t) * np.exp(-0.5 * (t / 5.5) ** 2)
+
+    wavelet = TimeSeries(len(lag))
+    wavelet.t0, wavelet.dt, wavelet.tref = lag[0], dt, TimeReferenceType.Relative
+    wavelet.data = DoubleVector(pulse(lag))
+    wavelet.set_live()
+    trace = Seismogram(len(time))
+    trace.t0, trace.dt, trace.tref = time[0], dt, TimeReferenceType.Relative
+    trace.set_live()
+    values = np.asarray(trace.data)
+    pre = time < lag[0]
+    values[:, pre] = np.random.default_rng(325).normal(0, 0.02, (3, pre.sum()))
+    values[1, ~pre] = 0.045 * (pulse(lag - 40.0) - pulse(lag - 60.0))
+    values[2, ~pre] = pulse(lag)
+    engine.loadwavelet(wavelet)
+    assert engine.load(trace, TimeWindow(-30.0, 120.0), TimeWindow(-200.0, -30.5)) == 0
+    engine.process()
+    baseline = np.asarray(engine.sparse_output().data).copy()
+
+    clock = np.asarray(engine.ns_gid_lag_times())
+    evidence = np.zeros_like(clock)
+    evidence[clock == 40.0] = 0.65
+    evidence[clock == 60.0] = -0.65
+    peaks = np.flatnonzero(evidence)
+    assert peaks.size == 2 and not baseline[1, peaks].any()
+    engine.process_ns_gid_with_signed_support(-evidence)
+    assert engine.QCMetrics()["ns_gid_assisted_number_spikes"] == 0
+    np.testing.assert_array_equal(engine.sparse_output().data, baseline)
+
+    engine.process_ns_gid_with_signed_support(evidence)
+    rf = np.asarray(engine.sparse_output().data)
+    qc = engine.QCMetrics()
+    assert qc["ns_gid_assisted_number_spikes"] == 2
+    np.testing.assert_allclose(rf[1, peaks], [0.045, -0.045], atol=0.004)
+    for i in range(2):
+        key = f"ns_gid_assisted_{i}_"
+        assert (
+            qc[key + "threshold"]
+            <= abs(qc[key + "amplitude"])
+            < qc["ns_gid_peak_threshold"]
+        )
+        assert qc[key + "sv_post_refit_l2"] < qc[key + "sv_l2_before"]

@@ -195,6 +195,13 @@ public:
    * the input clock. The convolution dictionary and base lambda stay fixed.
    */
   void process_group_sparse_with_lag_scales(const std::vector<double> &scales);
+  /*! Run ordinary NS-GID, then test lags with independent signed SV
+   * evidence. Evidence is indexed by ns_gid_lag_times() and lies in (-1, 1);
+   * zero is neutral, the sign gives the expected SV polarity, and
+   * 1-abs(evidence) scales the local threshold. Evidence applies to this call.
+   */
+  void process_ns_gid_with_signed_support(const std::vector<double> &evidence);
+  std::vector<double> ns_gid_lag_times() const { return group_sparse_lag_times(); }
   /*! \brief Return the shaped deconvolution result.
 
   The sparse output is convolved with the configured shaping wavelet and
@@ -224,6 +231,15 @@ public:
 
 private:
   void process_with_lag_scales(const std::vector<double> &lag_scales);
+  void run_ns_gid_assisted_scan(const std::vector<double> &evidence);
+  struct NSGIDAssistedAcceptance {
+    int lag;
+    double evidence, scale, amplitude, threshold, l2_before, trial_l2,
+        fitted_l2, sv_l2_before, sv_l2_fitted, sv_coefficient;
+  };
+  int ns_assisted_lag_count{0};
+  std::string ns_assisted_stop_reason;
+  std::vector<NSGIDAssistedAcceptance> ns_assisted_acceptances;
   mspass::seismic::CoreSeismogram d_all, d_decon, r, n;
   mspass::algorithms::TimeWindow dwin, outputwin, nwin, fftwin, waveletwin;
   int inverse_operator_nfft;

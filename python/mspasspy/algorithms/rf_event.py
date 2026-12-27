@@ -1312,11 +1312,12 @@ def _full_source_lag_range(qc, dt):
     return (start, end) if isfinite(start) and isfinite(end) else None
 
 
-def _native_event_solve(member, processor, external, row, scales=None):
+def _native_event_solve(member, processor, external, row, scales=None, *, ns_gid=False):
     processor.clear_external_wavelet()
     processor.clear_external_noise()
     try:
-        options = {} if scales is None else {"_group_sparse_lag_scales": scales}
+        key = "_ns_gid_signed_support" if ns_gid else "_group_sparse_lag_scales"
+        options = {} if scales is None else {key: scales}
         rf = RFdecon(Seismogram(member), engine=processor, wavelet=external, **options)
     except (MsPASSError, RuntimeError) as err:
         return None, dict(row, status="solver_error", error=str(err))
@@ -1333,6 +1334,8 @@ def _native_event_solve(member, processor, external, row, scales=None):
     if not np.isfinite(values).all():
         return None, dict(row, status="nonfinite_output")
     if not np.any(values):
+        if ns_gid:
+            row["output_clock"] = (rf.dt, rf.t0, rf.npts)
         return None, dict(row, status="zero_output")
     return rf, dict(row, status="ok", zero_sv=not np.any(values[1]))
 
@@ -1349,6 +1352,7 @@ def _native_event_rows(
     *,
     lag_times=None,
     lag_scales=None,
+    ns_gid=False,
     gid_output="shaped",
 ):
     try:
@@ -1363,7 +1367,9 @@ def _native_event_rows(
             row = {"index": int(indices[i])}
             scales = None if lag_scales is None else lag_scales.get(row["index"])
             used_processor = processor
-            rf, row = _native_event_solve(member, processor, external, row, scales)
+            rf, row = _native_event_solve(
+                member, processor, external, row, scales, ns_gid=ns_gid
+            )
             if (
                 retry_processor is not None
                 and row["status"] in ("ok", "zero_output")
@@ -1376,28 +1382,42 @@ def _native_event_rows(
                     external,
                     {"index": row["index"], "initial_qc": row["qc"]},
                     scales,
+                    ns_gid=ns_gid,
                 )
+            if lag_times is not None and (
+                rf is not None or (ns_gid and row["status"] == "zero_output")
+            ):
+                native = used_processor.processor
+                qc = row.get("qc", {})
+                if ns_gid:
+                    clock = np.asarray(native.ns_gid_lag_times())
+                    start = qc.get("gid_resolution_valid_lag_start_time", np.inf)
+                    end = qc.get("gid_resolution_valid_lag_end_time", -np.inf)
+                    clock[(clock < start - dt * 1e-6) | (clock > end + dt * 1e-6)] = (
+                        np.nan
+                    )
+                else:
+                    clock = np.asarray(native.group_sparse_lag_times())
+                    first = qc.get("group_sparse_valid_lag_start_samples", 0)
+                    last = qc.get("group_sparse_valid_lag_end_samples", len(clock) - 1)
+                    clock[:first] = np.nan
+                    clock[last + 1 :] = np.nan
+                lag_times[row["index"]] = clock
             if rf is not None:
                 if gid_output == "spikes":
                     # Keep the final solver's coefficients, including retries.
                     # The RF wrapper owns the clock, identity and processing history.
                     sparse = used_processor.processor.sparse_output()
-                    if sparse.npts != rf.npts or sparse.dt != rf.dt or not np.isclose(
-                        sparse.t0, rf.t0, rtol=0, atol=1e-6 * rf.dt
+                    if (
+                        sparse.npts != rf.npts
+                        or sparse.dt != rf.dt
+                        or not np.isclose(sparse.t0, rf.t0, rtol=0, atol=1e-6 * rf.dt)
                     ):
-                        raise ValueError("GID spike and receiver-function clocks differ")
+                        raise ValueError(
+                            "GID spike and receiver-function clocks differ"
+                        )
                     rf.data = sparse.data
                     rf["RF_gid_output"] = "spikes"
-                if lag_times is not None:
-                    clock = np.asarray(
-                        used_processor.processor.group_sparse_lag_times()
-                    )
-                    qc = row.get("qc", {})
-                    first = qc.get("group_sparse_valid_lag_start_samples", 0)
-                    last = qc.get("group_sparse_valid_lag_end_samples", len(clock) - 1)
-                    clock[:first] = np.nan
-                    clock[last + 1 :] = np.nan
-                    lag_times[row["index"]] = clock
                 row["full_source_lag_range_s"] = _full_source_lag_range(
                     row.get("qc"), rf.dt
                 )
@@ -1534,8 +1554,10 @@ def RFdecon_event(
         raise ValueError("method must be ns_gid, group_sparse, or array")
     if source not in ("local", "robust", "consensus", "incident"):
         raise ValueError("source must be local, robust, consensus, or incident")
-    if _native_context is not None and (method != "group_sparse" or source != "local"):
-        raise ValueError("native spatial context requires local group_sparse")
+    if _native_context is not None and (
+        method not in ("ns_gid", "group_sparse") or source != "local"
+    ):
+        raise ValueError("native spatial context requires a local GID method")
     gid = method != "array"
     if gid_output not in ("shaped", "spikes"):
         raise ValueError("gid_output must be shaped or spikes")
@@ -1818,6 +1840,7 @@ def RFdecon_event(
                 else "max_iterations"
             ),
             lag_times=None if _native_context is None else _native_context["lag_times"],
+            ns_gid=method == "ns_gid" and _native_context is not None,
             gid_output=gid_output,
         ):
             if "initial_qc" in row:

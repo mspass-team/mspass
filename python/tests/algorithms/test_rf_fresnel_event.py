@@ -3,7 +3,12 @@ import pytest
 
 from mspasspy.algorithms import rf_fresnel_event
 from mspasspy.algorithms.rf_ps import PsRayTable
-from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
+from mspasspy.ccore.seismic import (
+    Seismogram,
+    SeismogramEnsemble,
+    TimeReferenceType,
+    TimeSeries,
+)
 
 
 # These checks exercise lag-grid wiring without requiring a converged fit.
@@ -225,7 +230,8 @@ def test_native_sparse_spatial_control_uses_identical_native_dictionary():
             assert result["RF_spatial_group_sparse"]["status"] == "unity"
     assert all(
         rf["RF_gid_output"] == "spikes"
-        for event in fit["ensembles"] for rf in event.member
+        for event in fit["ensembles"]
+        for rf in event.member
     )
     adjusted = [r for r in fit["diagnostics"]["stations"] if "min_scale" in r]
     assert adjusted and all(r["min_scale"] < 1 < r["max_scale"] for r in adjusted)
@@ -366,3 +372,92 @@ def test_shape_native_grid_preserves_signed_edges_without_wrapping():
         shape(series[sparse], t[sparse], 0.05, t[0], len(t)),
         atol=1e-13,
     )
+
+
+def test_ns_gid_spatial_recovery_uses_signed_donors_in_same_split():
+    events, tables = zip(_event("e0"), _event("e1"), _event("e2"))
+    donors = [{}, {}, {}]
+    # e1 and e2 illuminate all three target stations. The target does not
+    # supply donor observations. One target observes the opposite polarity.
+    np.asarray(events[0].member[2].data)[1] *= -1
+    for e in (1, 2):
+        for j, member in enumerate(events[e].member):
+            ts = TimeSeries(3001)
+            ts.t0, ts.dt, ts.tref = -30.0, 0.05, TimeReferenceType.Relative
+            ts["source_id"], ts["net"], ts["sta"] = (
+                member["source_id"],
+                member["net"],
+                member["sta"],
+            )
+            ts.set_live()
+            np.asarray(ts.data)[1100 + 2 * j] = -0.3
+            donors[e][j] = ts
+
+    family = [10, 40, 20]
+
+    def evaluate(splits, order=(0, 1, 2), members=(0, 1, 2)):
+        tiles, sources = [], []
+        for e in order:
+            ensemble = SeismogramEnsemble()
+            for j in members:
+                ensemble.member.append(events[e].member[j])
+            ensemble.set_live()
+            tiles.append(ensemble)
+            sources.append(
+                {i: donors[e][j] for i, j in enumerate(members) if j in donors[e]}
+            )
+        return rf_fresnel_event.RFdecon_ns_gid_events(
+            tiles,
+            [tables[i] for i in order],
+            directions=order,
+            source_families=[family[i] for i in order],
+            splits=[splits[i] for i in order],
+            donor_spikes=sources,
+            min_p_snr=0.01,
+            preprocessing="matched",
+            gid_output="spikes",
+        )
+
+    result = evaluate([0, 0, 0])
+    active = result["diagnostics"]["stations"]
+    assert [r["index"] for r in active if "min_scale" in r] == [0, 1]
+    assert all(0.5 <= r["min_scale"] < 1.0 for r in active[:2])
+    assert all(r["qc"]["ns_gid_assisted_supported_lags"] > 0 for r in active[:2])
+    reversed_order = evaluate([0, 0, 0], order=(2, 0, 1), members=(2, 1, 0))
+    rows = {rf["record_id"]: rf for rf in reversed_order["ensembles"][1].member}
+    for rf in result["ensembles"][0].member:
+        reordered = rows[rf["record_id"]]
+        np.testing.assert_array_equal(rf.data, reordered.data)
+        old, new = rf["RF_spatial_ns_gid"], reordered["RF_spatial_ns_gid"]
+        assert old.get("min_scale") == new.get("min_scale")
+        qc, reorder_qc = rf["RFdecon_properties"], reordered["RFdecon_properties"]
+        assert qc == reorder_qc
+    held = evaluate([0, 0, 1])
+    assert np.array_equal(held["indices"], result["indices"])
+    assert all("min_scale" not in r for r in held["diagnostics"]["stations"])
+    for local, joint in zip(held["local_ensembles"], held["ensembles"], strict=True):
+        for x, y in zip(local.member, joint.member, strict=True):
+            np.testing.assert_array_equal(x.data, y.data)
+
+
+def test_signed_native_evidence_crosses_zero_but_leaves_gaps_neutral():
+    clock = np.arange(11, dtype=float)
+    value, covered = rf_fresnel_event._native_evidence_grid(
+        np.array([0, 2, 5, 8, 10], dtype=float),
+        np.array([0.8, -0.8, 1.0, 0.2, 0.6]),
+        np.array([True, True, False, True, True]),
+        clock,
+    )
+    np.testing.assert_allclose(
+        value, [0.8, 0.0, -0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.4, 0.6]
+    )
+    assert covered[1] and not covered[5]
+
+
+def test_fold_codes_reject_missing_and_rank_numerically():
+    np.testing.assert_array_equal(
+        rf_fresnel_event._ordered_fold_codes([12, "east", 2, 2.0]), [1, 2, 0, 0]
+    )
+    for invalid in (None, np.nan, [], float("inf"), ""):
+        with pytest.raises(ValueError, match="fold labels"):
+            rf_fresnel_event._ordered_fold_codes([invalid])

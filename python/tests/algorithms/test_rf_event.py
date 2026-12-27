@@ -851,8 +851,8 @@ def test_matched_resolution_support_roundtrip(method, monkeypatch):
         options["bandpass"] = (0.064, 0.120)
     response, solve = [], rf_event._native_event_solve
 
-    def capture(member, processor, *args):
-        result = solve(member, processor, *args)
+    def capture(member, processor, *args, **kwargs):
+        result = solve(member, processor, *args, **kwargs)
         response.append(np.asarray(processor.processor.actual_output().data).copy())
         return result
 

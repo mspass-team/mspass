@@ -2703,6 +2703,72 @@ Only the grid-based ``RFdecon_fresnel_events`` omits arrivals outside
 the trial interval. For example, it omits direct P when the trial grid
 starts at mantle depths.
 
+Signed spatial support for native NS-GID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``RFdecon_ns_gid_events`` with preprocessed native event ensembles
+and their ``PsRayTable`` objects. Each event needs a direction sector,
+a source family and an image-split label. Supply unshaped coefficients
+from independent local group-sparse fits in a dictionary keyed by
+original member index. Use the same sample interval and P-relative
+output window for both methods. Omit unavailable donor stations.
+
+.. code-block:: python
+
+   import dask.bag as db
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+   from mspasspy.algorithms.rf_fresnel_event import RFdecon_ns_gid_events
+
+   def solve_ns_tile(batch):
+       events, ray_tables, directions, families, splits = zip(*batch)
+       options = dict(preprocessing="matched", min_p_snr=3.0)
+       donors = []
+       for event in events:
+           fit = RFdecon_event(
+               event, method="group_sparse", source="local",
+               gid_output="spikes", **options,
+           )
+           donors.append(dict(zip(fit["indices"], fit["ensemble"].member)))
+       return RFdecon_ns_gid_events(
+           events,
+           ray_tables,
+           directions=directions,
+           source_families=families,
+           splits=splits,
+           donor_spikes=donors,
+           **options,
+       )
+
+   # Each tile contains (event, ray table, direction, family, split) rows.
+   results = db.from_sequence(tiles, partition_size=1).map(solve_ns_tile)
+
+Assign folds before computing donors or choosing settings. Keep one
+image split per tile and include a Fresnel halo from the same split.
+Publish only the core receivers of each tile. A donor must come from
+another direction, source family and physical station. Donors use
+frequency-dependent conversion-point footprints. The receiver keeps
+its own L wavelet and the native lag dictionary. A supported candidate
+must agree with the observed SV polarity, reduce the residual, and
+retain the required polarity after refitting. A station without usable
+assistance retains its local NS-GID result. A station with valid local processing
+and zero output may enter after successful supported recovery. Records
+that fail input QC remain excluded.
+
+The result includes ``ensembles`` and ``local_ensembles`` by input event.
+The ``indices`` array maps the spatial output to original event and member
+indices and ``rejected`` lists records still excluded. ``diagnostics["stations"]``
+and trace metadata ``RF_spatial_ns_gid`` describe support and local fallback.
+Inspect native ``RFdecon_properties`` for accepted assisted spikes and
+refit diagnostics when present. When support is available,
+``ns_gid_local_stop_reason`` and ``ns_gid_local_iterations`` describe the
+ordinary search. The iteration history covers that search. Overall totals
+include assisted steps. Missing usable SV noise disables assistance.
+Lag support and solver diagnostics
+describe candidate decisions. Assess structural repeatability using
+independent directions and synthetic or station-permuted controls.
+
+
 Signed sensitivity kernels
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

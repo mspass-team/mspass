@@ -1,10 +1,13 @@
 """Run Fresnel-scale receiver-function inversion on a tile of MsPASS events."""
 
 from collections import defaultdict
-from numbers import Integral
+from collections.abc import Mapping
+from math import isfinite
+from numbers import Integral, Real
 
 import numpy as np
 from scipy.signal import butter, fftconvolve
+from scipy.spatial import cKDTree
 
 from mspasspy.algorithms.rf_event import (
     RFdecon_event,
@@ -29,7 +32,12 @@ from mspasspy.algorithms.rf_sensitivity import (
 )
 from mspasspy.algorithms.rf_spikes import _ricker, _ricker_scale
 from mspasspy.ccore.algorithms.basic import _ExtractComponent
-from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeSeriesEnsemble
+from mspasspy.ccore.seismic import (
+    Seismogram,
+    SeismogramEnsemble,
+    TimeSeries,
+    TimeSeriesEnsemble,
+)
 from mspasspy.ccore.utility import Metadata, MsPASSError
 
 
@@ -289,22 +297,27 @@ def _native_ray(table, member):
     return tuple(np.where(valid, x, np.nan) for x in (lag, lat, lon))
 
 
-def _native_penalty_grid(
-    lag, agreement, available, native_clock, strength, *, center=True
-):
-    """Map contiguous evidence to the native lag clock."""
-    scale = np.ones(native_clock.shape)
+def _native_evidence_grid(lag, agreement, available, native_clock):
+    """Interpolate only between neighboring supported samples."""
     covered = np.zeros(native_clock.shape, dtype=bool)
     evidence = np.zeros(native_clock.shape)
-    # Interpolation is confined to contiguous runs with independent support.
-    if np.any(available):
-        samples = np.flatnonzero(available)
+    samples = np.flatnonzero(available)
+    if samples.size:
         for run in np.split(samples, np.flatnonzero(np.diff(samples) != 1) + 1):
             selected = (native_clock >= lag[run[0]]) & (native_clock <= lag[run[-1]])
             evidence[selected] = np.interp(
                 native_clock[selected], lag[run], agreement[run]
             )
             covered |= selected
+    return evidence, covered
+
+
+def _native_penalty_grid(
+    lag, agreement, available, native_clock, strength, *, center=True
+):
+    """Map contiguous evidence to the native lag clock."""
+    scale = np.ones(native_clock.shape)
+    evidence, covered = _native_evidence_grid(lag, agreement, available, native_clock)
     if covered.any():
         active = evidence[covered]
         scale[covered] -= strength * (active - active.mean() if center else active)
@@ -693,4 +706,474 @@ def RFdecon_group_sparse_events(
         indices=np.asarray(mapped, dtype=int).reshape(-1, 2),
         rejected=rejected,
         diagnostics=dict(stations=records),
+    )
+
+
+def _ns_donor_samples(spikes, member, event_key, station_keys, clock=None):
+    """Read an archived native GS SV coefficient trace on the exact output clock."""
+    if not isinstance(spikes, (Seismogram, TimeSeries)) or spikes.dead():
+        raise ValueError("a donor must be a live SV TimeSeries or Seismogram")
+    if (
+        _identity(spikes, event_key) != _identity(member, event_key)
+        or any(_identity(spikes, key) != _identity(member, key) for key in station_keys)
+        or (spikes.is_defined("RF_gid_output") and spikes["RF_gid_output"] != "spikes")
+    ):
+        raise ValueError(
+            "donor identity or spike representation differs from its input"
+        )
+    if not spikes.time_is_relative() or not np.isfinite([spikes.dt, spikes.t0]).all():
+        raise ValueError("donor spikes must carry a finite P-relative clock")
+    if clock is not None:
+        dt, t0, npts = clock
+        if spikes.dt != dt or spikes.npts != npts or abs(spikes.t0 - t0) > dt * 1e-6:
+            raise ValueError(
+                "donor spikes must use the prepared P-relative output clock"
+            )
+    if spikes.dt <= 0 or spikes.npts <= 0:
+        raise ValueError("donor spikes must use the prepared P-relative output clock")
+    data = np.asarray(spikes.data)
+    data = data if isinstance(spikes, TimeSeries) else data[1]
+    if not np.isfinite(data).all():
+        raise ValueError("donor spikes must be finite")
+    return data
+
+
+def _ns_fold_groups(rows, directions, families, splits):
+    """Build disjoint donor/receiver votes, grouped by source family."""
+    events = np.asarray([row["event_index"] for row in rows], dtype=int)
+    direction, family, split = (x[events] for x in (directions, families, splits))
+    has_spikes = np.asarray([row["spikes"] is not None for row in rows], dtype=bool)
+    groups = []
+    for image_split in np.unique(split):
+        in_split = split == image_split
+        for source_family in np.unique(family[in_split & has_spikes]):
+            same_family = family == source_family
+            for azimuth in np.unique(direction[in_split & ~same_family]):
+                donor = np.flatnonzero(
+                    in_split & same_family & (direction != azimuth) & has_spikes
+                )
+                target = np.flatnonzero(
+                    in_split & ~same_family & (direction == azimuth)
+                )
+                if donor.size and target.size:
+                    groups.append((donor, target))
+    return groups
+
+
+def _ns_donor_forecast(scores, lats, lons, depths, radius, groups, station, minimum):
+    """Stack nearby donors in held direction folds, with one vote per source family."""
+    result = np.full_like(scores, np.nan)
+    for z, depth in enumerate(depths):
+        lat, lon = np.deg2rad(lats[:, z]), np.deg2rad(lons[:, z])
+        xyz = (6371.0 - depth) * np.column_stack(
+            (np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat))
+        )
+        located = np.isfinite(xyz).all(axis=1)
+        score = scores[:, :, z]
+        shape = score.shape
+        numerator, weight_sq = np.zeros(shape), np.zeros(shape)
+        distinct = np.zeros(shape, dtype=int)
+        # A receiver votes once per band and target, even across source families.
+        station_seen = np.zeros((*shape, station.max() // 8 + 1), dtype=np.uint8)
+        band_index = np.arange(shape[1])
+        for donor_rows, target_rows in groups:
+            source = donor_rows[
+                located[donor_rows] & np.isfinite(score[donor_rows]).any(axis=1)
+            ]
+            target = target_rows[located[target_rows]]
+            if not len(source) or not len(target):
+                continue
+            k = min(5, len(source))
+            distances, nearest = cKDTree(xyz[source]).query(
+                xyz[target],
+                k=list(range(1, k + 1)),
+                distance_upper_bound=radius[:, z].max(),
+            )
+            donor = source[np.minimum(nearest, len(source) - 1)]
+            ratio = distances[:, :, None] / radius[None, None, :, z]
+            values = score[donor]
+            donor_station = station[donor]
+            byte = donor_station[:, :, None] // 8
+            bit = (1 << (donor_station[:, :, None] % 8)).astype(np.uint8)
+            seen = (
+                station_seen[target[:, None, None], band_index[None, None, :], byte]
+                & bit
+            )
+            available = (
+                (ratio <= 1.0)
+                & np.isfinite(values)
+                & (seen == 0)
+                & (donor_station != station[target, None])[:, :, None]
+            )
+            closest = np.argmax(available, axis=1)[:, None, :]
+            valid = available.any(axis=1)
+            value = np.take_along_axis(values, closest, axis=1)[:, 0, :]
+            distance = np.take_along_axis(ratio, closest, axis=1)[:, 0, :]
+            voters = station[donor[np.arange(len(target))[:, None], closest[:, 0, :]]]
+            weight = np.where(valid, np.exp(-2.0 * distance**2), 0.0)
+            numerator[target] += weight * np.clip(
+                np.where(valid, value, 0.0), -8.0, 8.0
+            )
+            weight_sq[target] += weight**2
+            r, b = np.nonzero(valid)
+            used = voters[r, b]
+            station_seen[target[r], b, used // 8] |= (1 << (used % 8)).astype(np.uint8)
+            distinct[target] += valid
+        np.divide(
+            numerator,
+            np.sqrt(weight_sq),
+            out=result[:, :, z],
+            where=(distinct >= minimum) & (weight_sq > 0.0),
+        )
+    return result
+
+
+def _ns_signed_support(
+    rows,
+    depth,
+    dt,
+    groups,
+    stations,
+    *,
+    bands=((0.045, 0.085), (0.085, 0.14), (0.14, 0.22)),
+    coherence_strength=0.5,
+    shear_speed_km_s=5.0,
+    min_events=2,
+    threshold=3.0,
+):
+    edges = np.asarray(bands, dtype=float)
+    if (
+        edges.ndim != 2
+        or edges.shape[1] != 2
+        or not len(edges)
+        or not np.isfinite(edges).all()
+        or np.any(edges[:, 0] <= 0.0)
+        or np.any(edges[:, 0] >= edges[:, 1])
+        or np.any(edges[1:, 0] < edges[:-1, 1])
+        or np.any(edges[:, 1] >= 0.5 / dt)
+    ):
+        raise ValueError("bands must be ordered, disjoint, and strictly below Nyquist")
+    if (
+        not np.isfinite([coherence_strength, shear_speed_km_s, threshold]).all()
+        or not 0 <= coherence_strength < 1
+        or shear_speed_km_s <= 0.0
+        or threshold <= 0.0
+        or isinstance(min_events, bool)
+        or not isinstance(min_events, Integral)
+        or min_events < 2
+    ):
+        raise ValueError("invalid NS-GID spatial support settings")
+    if len(groups) < min_events or not coherence_strength:
+        return {}
+    filters = [butter(2, edge, "bandpass", fs=1.0 / dt, output="sos") for edge in edges]
+    lags, lat, lon = np.asarray([r["ray"] for r in rows]).transpose(1, 0, 2)
+    local = np.full((len(rows), len(edges), len(depth)), np.nan)
+    vote = np.full_like(local, np.nan)
+    for i, row in enumerate(rows):
+        prep, j, ray, clock = (
+            row[k] for k in ("prep", "prepared_index", "ray", "clock")
+        )
+        valid = clock[np.isfinite(clock)]
+        if not len(valid):
+            continue
+        t0, w0 = prep["t0"][j], prep["wavelet_t0"][j]
+        y, wavelet, noise = (
+            _filtered(prep[k][j : j + 1], filters)[0]
+            for k in ("sv", "wavelets", "sv_noise")
+        )
+        match, noise_scale = _matched(y, wavelet, noise, ray[0], dt, t0, w0)
+        observed = match(y)
+        observed[:, (ray[0] < valid[0]) | (ray[0] > valid[-1])] = np.nan
+        report = row["band"]
+        if report is not None:
+            observed[
+                (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
+            ] = np.nan
+        local[i] = observed
+        spikes = row["spikes"]
+        if spikes is not None:
+            samples = (ray[0] - row["spike_t0"]) / dt
+            # Predict the same band-limited matched observable from each donor's
+            # own L and spikes. The autocorrelation puts a unit coefficient at
+            # zero lag, so both projections have the same sign and noise units.
+            source_corr = fftconvolve(wavelet, wavelet[:, ::-1], axes=-1)
+            projection = fftconvolve(
+                np.broadcast_to(spikes, (len(edges), spikes.size)),
+                source_corr,
+                axes=-1,
+                mode="same",
+            )
+            signed = np.stack(
+                [
+                    np.interp(
+                        samples,
+                        np.arange(spikes.size),
+                        values,
+                        left=np.nan,
+                        right=np.nan,
+                    )
+                    for values in projection
+                ]
+            )
+            with np.errstate(over="ignore", invalid="ignore"):
+                predicted = np.clip(signed / noise_scale[:, None], -8.0, 8.0)
+            vote[i] = np.where(
+                np.isfinite(observed) & np.isfinite(predicted),
+                np.sign(predicted)
+                * np.clip(np.sign(predicted) * observed, 0, abs(predicted)),
+                np.nan,
+            )
+    radius = fresnel_radius(
+        depth[None, :], np.sqrt(edges.prod(axis=1))[:, None], shear_speed_km_s
+    )
+    forecast = _ns_donor_forecast(
+        vote, lat, lon, depth, radius, groups, stations, min_events
+    )
+    available = np.isfinite(local) & np.isfinite(forecast)
+    agree = (
+        _signed_agreement(local, forecast, threshold)
+        * abs(local)
+        / np.hypot(1.0, local)
+    )
+    support = np.divide(
+        np.where(available, np.sign(local) * agree, 0.0).sum(axis=1),
+        np.maximum(available.sum(axis=1), 1),
+    )
+    result = {}
+    for row, lag, value, usable in zip(rows, lags, support, available, strict=True):
+        # A sign change crosses zero between valid samples. A missing sample
+        # breaks interpolation altogether, leaving the native lag neutral.
+        evidence, _ = _native_evidence_grid(
+            lag, value, usable.any(axis=0), row["clock"]
+        )
+        if np.any(evidence):
+            result[row["event_index"], row["index"]] = coherence_strength * evidence
+    return result
+
+
+def _ordered_fold_codes(values):
+    """Rank finite real labels numerically, then nonempty text lexically."""
+
+    def sortable(value):
+        if isinstance(value, str) and value.strip():
+            return 1, value
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+            raise ValueError("fold labels require finite numbers or nonempty strings")
+        if isinstance(value, Integral):
+            return 0, int(value)
+        if not isfinite(value):
+            raise ValueError("fold labels require finite numbers or nonempty strings")
+        return 0, value
+
+    keys = [sortable(value) for value in values]
+    rank = {key: i for i, key in enumerate(sorted(set(keys)))}
+    return np.asarray([rank[key] for key in keys], dtype=int)
+
+
+def RFdecon_ns_gid_events(
+    ensembles,
+    ray_tables,
+    *,
+    directions,
+    source_families,
+    splits,
+    donor_spikes,
+    spatial_options=None,
+    **event_options,
+):
+    """Resume native NS-GID with independently supported candidate lags.
+
+    Each event needs its native ensemble, PsRayTable, and a direction, source
+    family and image-split label. Donors must be from the same image split
+    and a different direction, source family and station. One nearby donor
+    per family votes in each band, with at least two distinct stations.
+    Tile and submit to Dask within a split to bound data dependencies.
+
+    donor_spikes follows ensemble order. Each mapping associates an original
+    member index with its independently fitted, unshaped local group-sparse
+    SV TimeSeries or three-component Seismogram. Omit unavailable donors.
+    The event, station and P-relative output clock must match the input.
+    Donor coefficients supply band-dependent signed evidence only. The
+    receiver's own L component and signed SV support control the resumed solve,
+    on its original dictionary. No specific target horizons are required.
+
+    The returned keys match RFdecon_group_sparse_events. A valid local
+    zero-output station can enter only through successful supported recovery.
+    """
+    events, tables, supplied = list(ensembles), list(ray_tables), list(donor_spikes)
+    labels = [tuple(values) for values in (directions, source_families, splits)]
+    if (
+        not events
+        or not len(events) == len(tables) == len(supplied)
+        or not all(len(values) == len(events) for values in labels)
+        or not all(isinstance(table, PsRayTable) for table in tables)
+    ):
+        raise ValueError("each event requires one ray table, donor map and fold labels")
+    direction, family, split = (_ordered_fold_codes(values) for values in labels)
+    depth = _depth_grid(tables[0])
+    if depth[-1] >= 6371.0 or any(
+        not np.array_equal(_depth_grid(table), depth) for table in tables[1:]
+    ):
+        raise ValueError("all rays must share increasing depths below 6371 km")
+    event_key = event_options.get("event_key", "source_id")
+    station_keys = tuple(event_options.get("station_keys", ("net", "sta")))
+    owners, station_codes = {}, {}
+    local, contexts, rows, rejects = [], [], [], []
+    for e, (event, table, donors) in enumerate(
+        zip(events, tables, supplied, strict=True)
+    ):
+        if not isinstance(donors, Mapping):
+            raise TypeError("each donor map is keyed by original input member index")
+        if any(
+            not isinstance(j, Integral)
+            or isinstance(j, bool)
+            or not 0 <= j < len(event.member)
+            for j in donors
+        ):
+            raise ValueError("donor indices must be valid original member indices")
+        station_ids, event_ids = set(), set()
+        for j, member in enumerate(event.member):
+            if member.dead():
+                if j in donors:
+                    raise ValueError("a dead input cannot supply donor spikes")
+                continue
+            owner = _identity(member, event_key)
+            station = tuple(_identity(member, k) for k in station_keys)
+            if owner is None or owners.setdefault(owner, e) != e:
+                raise ValueError("each event identity must occur in one input ensemble")
+            if None in station or station in station_ids:
+                raise ValueError(
+                    "each live input requires a unique station within its event"
+                )
+            station_ids.add(station)
+            event_ids.add(owner)
+            if j in donors:
+                _ns_donor_samples(donors[j], member, event_key, station_keys)
+        if len(event_ids) > 1:
+            raise ValueError("each input ensemble must contain one event identity")
+        context = {}
+        baseline = RFdecon_event(
+            event,
+            method="ns_gid",
+            source="local",
+            _native_context=context,
+            **event_options,
+        )
+        local.append(baseline)
+        contexts.append(context)
+        rejects.extend(dict(event_index=e, **row) for row in baseline["rejected"])
+        prep = context["prepared"]
+        output_clocks = {
+            int(j): (rf.dt, rf.t0, rf.npts)
+            for j, rf in zip(
+                baseline["indices"], baseline["ensemble"].member, strict=True
+            )
+        }
+        output_clocks.update(
+            (r["index"], r["output_clock"])
+            for r in baseline["diagnostics"].get("stations", [])
+            if "output_clock" in r
+        )
+        # Accepted local traces and valid zero outputs are both eligible for recovery.
+        for i, index in enumerate(prep["indices"]):
+            j = int(index)
+            if j not in context["lag_times"]:
+                continue
+            member = prep["ensemble"].member[i]
+            ray = _native_ray(table, member)
+            if ray is None:
+                continue
+            station = tuple(_identity(member, k) for k in station_keys)
+            code = station_codes.setdefault(station, len(station_codes))
+            dt, t0, npts = output_clocks[j]
+            spikes = None
+            if j in donors:
+                spikes = _ns_donor_samples(
+                    donors[j], member, event_key, station_keys, (dt, t0, npts)
+                )
+            rows.append(
+                dict(
+                    event_index=e,
+                    index=j,
+                    prepared_index=i,
+                    prep=prep,
+                    clock=context["lag_times"][j],
+                    band=prep.get("effective_band", {}).get(j),
+                    ray=ray,
+                    station=code,
+                    # Event ID and station identity break equal-distance tree ties
+                    # consistently under event and station gather permutations.
+                    sort_key=(str(_identity(member, event_key)), repr(station)),
+                    spikes=spikes,
+                    spike_t0=t0,
+                )
+            )
+    rows.sort(key=lambda row: row["sort_key"])
+    intervals = {r["prep"]["dt"] for r in rows}
+    if len(intervals) > 1:
+        raise ValueError("spatial coherence requires one common sample interval")
+    groups = _ns_fold_groups(rows, direction, family, split)
+    scales = _ns_signed_support(
+        rows,
+        depth,
+        next(iter(intervals), 1.0),
+        groups,
+        np.asarray([r["station"] for r in rows], dtype=int),
+        **(spatial_options or {}),
+    )
+    joint, mapped, diagnostics, rescued = [], [], [], set()
+    for e, (baseline, context) in enumerate(zip(local, contexts, strict=True)):
+        prep = context["prepared"]
+        original = dict(
+            zip(baseline["indices"], baseline["ensemble"].member, strict=True)
+        )
+        output = SeismogramEnsemble(Metadata(baseline["ensemble"]), len(original))
+        weights = {j: s for (owner, j), s in scales.items() if owner == e}
+        use = [i for i, j in enumerate(prep["indices"]) if j in weights]
+        weighted = dict()
+        if use:
+            for rf, row in _native_event_rows(
+                [prep["ensemble"].member[i] for i in use],
+                prep["indices"][use],
+                None,
+                None,
+                prep["dt"],
+                context["processor"],
+                context["retry_processor"],
+                "max_iterations",
+                lag_scales=weights,
+                ns_gid=True,
+                gid_output=event_options.get("gid_output", "shaped"),
+            ):
+                weighted[row["index"]] = (rf, row)
+        for index in sorted(original.keys() | weighted.keys()):
+            j = int(index)
+            rf, row = weighted.get(j, (None, {"status": "unity"}))
+            report = dict(event_index=e, index=j, status=row["status"])
+            if j in weights:
+                report["min_scale"] = 1.0 - float(np.max(np.abs(weights[j])))
+                report["fallback_local"] = rf is None and j in original
+            diagnostics.append({**row, **report})
+            if rf is None:
+                if j not in original:
+                    continue
+                rf = Seismogram(original[j])
+            elif j not in original:
+                rescued.add((e, j))
+            band = prep.get("effective_band", {}).get(j)
+            if band is not None:
+                rf["RF_effective_band"] = band
+            rf["RF_spatial_ns_gid"] = report
+            mapped.append((e, j))
+            output.member.append(rf)
+        if len(output.member):
+            output.set_live()
+        joint.append(output)
+    return dict(
+        status="ok" if mapped else "no_live_rf",
+        ensembles=joint,
+        local_ensembles=[r["ensemble"] for r in local],
+        indices=np.asarray(mapped, dtype=int).reshape(-1, 2),
+        rejected=[r for r in rejects if (r["event_index"], r["index"]) not in rescued],
+        diagnostics=dict(stations=diagnostics),
     )
