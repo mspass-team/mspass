@@ -6,6 +6,10 @@ from mspasspy.algorithms.rf_ps import PsRayTable
 from mspasspy.ccore.seismic import Seismogram, SeismogramEnsemble, TimeReferenceType
 
 
+# These checks exercise lag-grid wiring without requiring a converged fit.
+_WIRING_GID = {"gid_parameters": {"group_sparse_max_iterations": 12}}
+
+
 def _event(name, invalid_index=None):
     ensemble = SeismogramEnsemble()
     t = np.arange(6401) * 0.05 - 200.0
@@ -192,7 +196,11 @@ def test_native_sparse_spatial_control_uses_identical_native_dictionary():
         for trace in event.member:
             data = np.asarray(trace.data)
             data[1] += rng.normal(0, 0.05, trace.npts)
-    options = dict(min_p_snr=1.0, min_stations=1)
+    options = dict(
+        min_p_snr=1.0,
+        min_stations=1,
+        gid_options=_WIRING_GID,
+    )
     native = RFdecon_event(events[0], method="group_sparse", **options)
     fit = rf_fresnel_event.RFdecon_group_sparse_events(events, tables, **options)
     unity = rf_fresnel_event.RFdecon_group_sparse_events(
@@ -230,7 +238,7 @@ def test_native_sparse_spatial_indices_after_quality_control():
     events[0].kill()
     events[1].member[0].kill()
     result = rf_fresnel_event.RFdecon_group_sparse_events(
-        events, tables, min_stations=1, min_p_snr=3.0
+        events, tables, min_stations=1, min_p_snr=3.0, gid_options=_WIRING_GID
     )
     assert result["ensembles"][0].dead()
     assert result["indices"].tolist() == [[1, 1], [1, 2], [2, 0], [2, 1], [2, 2]]
@@ -266,6 +274,7 @@ def test_native_sparse_uses_aligned_sensitivity_tile():
         tables,
         min_stations=1,
         min_p_snr=1.0,
+        gid_options=_WIRING_GID,
         spatial_options={"sensitivity_kernel": kernel, "threshold": 1.0},
     )
     rows = result["diagnostics"]["stations"]
@@ -280,6 +289,7 @@ def test_native_sparse_uses_aligned_sensitivity_tile():
             tables,
             min_stations=1,
             min_p_snr=1.0,
+            gid_options=_WIRING_GID,
             spatial_options={"sensitivity_kernel": kernel},
         )
 
@@ -313,6 +323,7 @@ def test_native_sparse_weights_for_one_held_out_model_gather():
             [table],
             min_stations=1,
             min_p_snr=1.0,
+            gid_options=_WIRING_GID,
             spatial_options={"model_prediction": tile, "threshold": 1.0},
         )
 
