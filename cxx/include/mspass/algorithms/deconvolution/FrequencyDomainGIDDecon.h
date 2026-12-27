@@ -233,6 +233,8 @@ private:
   double target_dt;
   int ndwin, nnwin, noise_component;
   int actual_o_0, iter_count, iter_max;
+  double gid_resolution_energy, gid_resolution_energy_achieved;
+  bool gid_resolution_support_capped;
   double residual_ratio_floor, residual_improvement_floor;
   double resid_l2_initial, resid_l2_prev, resid_l2_final;
   double resid_linf_initial, resid_linf_final;

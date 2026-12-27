@@ -149,6 +149,16 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
                         ErrorSeverity::Invalid);
     group_sparse_solver =
         solver == "fista" ? GroupSparseSolver::FISTA : GroupSparseSolver::ISTA;
+    gid_resolution_energy = GetDoubleDefault(mdgid, "gid_resolution_energy", 0.0);
+    if (!isfinite(gid_resolution_energy) || gid_resolution_energy < 0.0 ||
+        gid_resolution_energy > 1.0)
+      throw MsPASSError(base_error + "gid_resolution_energy must lie in [0, 1]",
+                        ErrorSeverity::Invalid);
+    if (gid_resolution_energy > 0.0 && decon_type != NS_GID &&
+        decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error +
+                            "gid_resolution_energy requires ns_gid or group_sparse",
+                        ErrorSeverity::Invalid);
     dwin = TimeWindow(GetDoubleRequired(mdgid, "full_data_window_start"),
                       GetDoubleRequired(mdgid, "full_data_window_end"));
     outputwin = dwin;
@@ -391,6 +401,8 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   lag_weight_linf_final = 0.0;
   lag_weight_l2_final = 0.0;
   actual_o_0 = 0;
+  gid_resolution_energy_achieved = 0.0;
+  gid_resolution_support_capped = false;
   gid_leaf_raw_zero_lag_gain = 0.0;
   gid_inverse_domain_amplitude_scale = 0.0;
   adaptive_penalty_last_confidence = 0.0;
@@ -979,12 +991,60 @@ void FrequencyDomainGIDDecon::initialize_inverse_operator() {
     actual_out = preprocessor->actual_output();
   int prezero_available =
       static_cast<int>(round((-fftwin.start) / d_decon.dt()));
-  int postzero_available = d_decon.npts() - prezero_available - 1;
-  int actual_zero = actual_out.sample_number(0.0);
-  int actual_postzero = actual_out.npts() - actual_zero - 1;
-  if ((actual_out.npts() > d_decon.npts() / 2) ||
-      (actual_zero > prezero_available) ||
-      (actual_postzero > postzero_available)) {
+  const int postzero_available =
+      static_cast<int>(d_decon.npts()) - prezero_available - 1;
+  const int actual_zero = actual_out.sample_number(0.0);
+  const int actual_postzero =
+      static_cast<int>(actual_out.npts()) - actual_zero - 1;
+  const bool noise_stable = decon_type == NS_GID || decon_type == GROUP_SPARSE;
+  const auto square = [](const long double sample) { return sample * sample; };
+  auto squared_energy = [&](const vector<double> &samples) {
+    long double energy = 0.0L;
+    for (const auto x : samples)
+      energy += square(x);
+    return energy;
+  };
+  const long double total = noise_stable ? squared_energy(actual_out.s) : 0.0L;
+  if (noise_stable && (!isfinite(total) || total <= 0.0L))
+    throw MsPASSError("FrequencyDomainGIDDecon: invalid full resolution energy",
+                      ErrorSeverity::Invalid);
+
+  if (gid_resolution_energy > 0.0) {
+    // The ratio is unchanged by the center-sample normalization below.
+    // Grow a centered symmetric subset; both sides must fit at zero lag.
+    const int max_half = min({prezero_available, postzero_available,
+                              actual_zero, actual_postzero});
+    if (max_half < 0)
+      throw MsPASSError(
+          "FrequencyDomainGIDDecon: zero lag is outside resolution support",
+          ErrorSeverity::Invalid);
+    int half = 0;
+    if (gid_resolution_energy == 1.0) {
+      // A rounded energy sum can hide a small nonzero tail. At exactly
+      // one, include every nonzero sample that symmetry and data permit.
+      for (int i = 0; i <= actual_zero + actual_postzero; ++i)
+        if (actual_out.s[i] != 0.0)
+          half = max(half, abs(i - actual_zero));
+      gid_resolution_support_capped = half > max_half;
+      half = min(half, max_half);
+    } else {
+      long double retained = square(actual_out.s[actual_zero]);
+      const long double target = gid_resolution_energy * total;
+      while (half < max_half && retained < target) {
+        ++half;
+        retained += square(actual_out.s[actual_zero - half]) +
+                    square(actual_out.s[actual_zero + half]);
+      }
+      gid_resolution_support_capped = retained < target;
+    }
+    // Slice on integer indices rather than extrapolating or rounding the
+    // source clock a second time. Keep the same normalized FIR dictionary.
+    actual_o_fir.assign(actual_out.s.begin() + actual_zero - half,
+                        actual_out.s.begin() + actual_zero + half + 1);
+    actual_o_0 = half;
+  } else if ((actual_out.npts() > d_decon.npts() / 2) ||
+             (actual_zero > prezero_available) ||
+             (actual_postzero > postzero_available)) {
     TimeWindow compact_kernel(
         max(-2.0, -static_cast<double>(prezero_available) * d_decon.dt()),
         min(2.0, static_cast<double>(postzero_available) * d_decon.dt()));
@@ -993,8 +1053,13 @@ void FrequencyDomainGIDDecon::initialize_inverse_operator() {
         ClipTimeWindowToSeries(actual_out, compact_kernel,
                                "FrequencyDomainGIDDecon"));
   }
-  actual_o_fir = actual_out.s;
-  actual_o_0 = actual_out.sample_number(0.0);
+  if (gid_resolution_energy == 0.0) {
+    actual_o_fir = actual_out.s;
+    actual_o_0 = actual_out.sample_number(0.0);
+  }
+  if (noise_stable)
+    gid_resolution_energy_achieved =
+        static_cast<double>(min(1.0L, squared_energy(actual_o_fir) / total));
   if (actual_o_0 < 0 || actual_o_0 >= static_cast<int>(actual_o_fir.size()))
     throw MsPASSError("FrequencyDomainGIDDecon: actual output zero-lag "
                       "sample is outside kernel",
@@ -2370,6 +2435,17 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
    * explicit for consumers that compare engines. */
   md.put("gid_actual_o_fir_zero_lag_normalized",
          processed && !actual_o_fir.empty());
+  if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
+    md.put("gid_resolution_energy", gid_resolution_energy);
+    md.put("gid_resolution_energy_achieved", gid_resolution_energy_achieved);
+    md.put("gid_resolution_support_capped", gid_resolution_support_capped);
+    if (processed && !actual_o_fir.empty()) {
+      const int last = static_cast<int>(d_decon.npts()) -
+                       static_cast<int>(actual_o_fir.size()) + actual_o_0;
+      md.put("gid_resolution_valid_lag_start_time", d_decon.time(actual_o_0));
+      md.put("gid_resolution_valid_lag_end_time", d_decon.time(last));
+    }
+  }
   if (decon_type == GROUP_SPARSE) {
     md.put("group_sparse_enabled", true);
     const int valid_start = actual_o_0;

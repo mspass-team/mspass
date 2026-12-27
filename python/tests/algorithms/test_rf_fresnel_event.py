@@ -138,6 +138,43 @@ def test_penalty_weights_preserve_mean_and_neutral_gaps():
     )
 
 
+def test_fresnel_donors_must_have_native_lag_support(monkeypatch):
+    # Fix the matched statistics to isolate the geometric donor count.
+    monkeypatch.setattr(rf_fresnel_event, "_filtered", lambda trace, _: trace[:, None])
+    monkeypatch.setattr(
+        rf_fresnel_event, "_matched", lambda *args: (lambda data: data.copy(), None)
+    )
+    native = np.arange(5.0)
+    ray = np.array([[1.0, 2.0, 3.0], [41.0] * 3, [-90.0] * 3])
+    prep = {
+        "t0": [0.0],
+        "wavelet_t0": [0.0],
+        "sv": np.array([[10.0, 10.0, 1.0]]),
+        "wavelets": np.ones((1, 3)),
+        "sv_noise": np.ones((1, 3)),
+    }
+    # At lag 1 the target has only one usable donor. Lag 2 has two and
+    # is reinforced. Lag 3 balances its weight without supporting a spike.
+    clocks = (
+        native,
+        np.where(native <= 3, native, np.nan),
+        np.where(native >= 2, native, np.nan),
+        np.full_like(native, np.nan),
+    )
+    rows = [(i, 0, i, ray, prep, 0, clock, None) for i, clock in enumerate(clocks)]
+    scales = rf_fresnel_event._native_penalties(
+        rows,
+        np.array([390.0, 410.0, 430.0]),
+        1.0,
+        len(rows),
+        bands=((0.064, 0.12),),
+        min_events=2,
+    )
+    np.testing.assert_array_equal(scales[0], [1.0, 1.0, 0.75, 1.25, 1.0])
+    np.testing.assert_array_equal(scales[-1], np.ones_like(native))
+    np.testing.assert_allclose(np.mean(scales, axis=1), 1.0)
+
+
 def test_native_sparse_spatial_control_uses_identical_native_dictionary():
     from mspasspy.algorithms.rf_event import RFdecon_event
 

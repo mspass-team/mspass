@@ -238,6 +238,51 @@ response. The bound C++ engine exposes ``sparse_output()`` for low-level
 diagnostics after processing. Other processor types have their own
 ``inverse_filter()`` behavior.
 
+Choosing the resolution kernel length
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A narrow input band can produce a long response when the inverse filter
+acts on the source. The compact kernel used in a sparse fit can then omit
+appreciable energy. Check ``gid_resolution_energy_achieved`` in
+``RFdecon_properties`` before changing the output Ricker frequency.
+The fraction measures the squared norm retained from the full, unshaped
+``actual_output()``. It describes the dictionary used to select spikes.
+The Ricker pulse shapes the output after selection.
+
+For frequency-domain ``group_sparse`` and ``ns_gid``, the default
+``gid_resolution_energy=0`` keeps the original support rule. That rule
+normally crops a long response to ±2 s. A positive value up to 1 requests
+the shortest symmetric kernel around zero lag that retains the specified
+fraction. For example, to compare a 95% target with the default on the
+same calibrated, P-relative 20 Hz event, use
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   for target in (0.0, 0.95):
+       result = RFdecon_event(
+           event, method="group_sparse", source="local", min_p_snr=3.0,
+           gid_options={"gid_parameters": {"gid_resolution_energy": target}},
+       )
+       for rf in result["ensemble"].member:
+           qc = rf["RFdecon_properties"]
+           print(rf["sta"], qc["gid_resolution_energy_achieved"],
+                 qc["gid_resolution_support_capped"],
+                 qc["gid_resolution_valid_lag_start_time"],
+                 qc["gid_resolution_valid_lag_end_time"])
+
+The kernel must fit at zero lag. A true ``gid_resolution_support_capped``
+flag means the available samples limit the requested support. Each
+candidate needs a complete kernel, so a longer kernel narrows the usable
+lag interval even though the returned RF keeps its original clock.
+For example, a symmetric ±30 s kernel on a −30 to +120 s record permits
+spikes from 0 to 90 s. Compare the same stations over their common
+valid lags. Allow additional guard samples for beam moveout before
+migration. A longer kernel can increase runtime, alter the NS-GID
+candidate ranking and slow group-sparse convergence. Check the stopping
+diagnostics alongside a flat-interface or independent-direction control.
+
 Supplying an external noise spectrum
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -724,16 +769,13 @@ detection-function peak becomes a candidate spike.  The engine subtracts that
 candidate's predicted contribution from the data-domain residual and keeps the
 spike only if the residual decreases.
 
-For legacy greedy modes, ``residual_fractional_improvement_floor`` implements
-the Wang & Pavlis (2016) Eq. (15) post-acceptance state test.  The
-highest-ranked candidate is accepted whenever it decreases the residual; the
-updated residual state then stops the iteration when its fractional L2
-improvement reaches the configured floor.  It is not a candidate-level
-rejection or a lower-ranked-candidate scan.  ``ns_gid`` instead applies its
-noise-significance and fractional-improvement gate before committing the
-highest-ranked candidate.  A residual-decreasing NS-GID candidate that is at
-or below that floor terminates the epoch without accepting a lower-ranked
-candidate.
+The legacy greedy modes apply the Wang & Pavlis (2016) Eq. (15) test
+after accepting a residual-decreasing candidate. NS-GID checks noise
+significance and fractional improvement before acceptance. The matched
+frequency-domain preset, ``mtz_ns_gid_matched``, continues down the ranked
+list when a significant trial falls short of the improvement floor.
+The ``first_decreasing`` policy stops at that trial. See
+`Convergence and stopping`_ for the final scan and refit diagnostics.
 
 The inverse operator is therefore used to choose candidate spike locations and
 amplitudes.  It is not the final receiver-function representation.  The
@@ -2545,8 +2587,11 @@ contain three-component RFs on matching input stations and clocks.
 Bandpass copies of SV, L and pre-P SV noise estimate signed matched
 projections at trial Ps times. Other earthquakes contribute through
 frequency-dependent Fresnel footprints around the conversion points.
-A compatible local sign and a minimum fold of other earthquakes are
-required to lower the penalty at the corresponding native sample.
+Each station contributes only at Ps lags where its own resolution
+kernel fits inside the analysis window. This check precedes the count
+of contributing earthquakes and applies to Fresnel, sensitivity-kernel
+and held-out model evidence. A compatible local sign and sufficient
+independent illumination are required to lower a lag penalty.
 The relative penalty is centered on supported lag samples so their mean
 remains one. Gaps and lags without ray or donor support retain unity.
 The bandpass copies enter only this penalty calculation. The native

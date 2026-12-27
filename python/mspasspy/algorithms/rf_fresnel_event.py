@@ -412,12 +412,12 @@ def _native_penalties(
             score[
                 (edges[:, 0] < report["low_hz"]) | (edges[:, 1] > report["high_hz"])
             ] = np.nan
-        if sensitivity_kernel is not None or model_prediction is not None:
-            usable = native_clock[np.isfinite(native_clock)]
-            if len(usable):
-                score[:, (ray[0] < usable.min()) | (ray[0] > usable.max())] = np.nan
-            else:
-                score[:] = np.nan
+        # Donors can only vote where their native dictionary has full support.
+        usable = native_clock[np.isfinite(native_clock)]
+        if len(usable):
+            score[:, (ray[0] < usable.min()) | (ray[0] > usable.max())] = np.nan
+        else:
+            score[:] = np.nan
         spectra.append(score)
     evidence = np.asarray(spectra)
     lags, lat, lon = np.asarray([row[3] for row in rows]).transpose(1, 0, 2)

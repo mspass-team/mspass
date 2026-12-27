@@ -819,3 +819,48 @@ def test_effective_band_reaches_native_solver_at_measured_passband(method):
         assert explicit["ensemble"].member[0].t0 == rf.t0
         np.testing.assert_array_equal(explicit["ensemble"].member[0].data, rf.data)
     _assert_unchanged(event, before)
+
+
+@pytest.mark.parametrize("method", ["ns_gid", "group_sparse"])
+def test_matched_resolution_support_roundtrip(method, monkeypatch):
+    from pickle import dumps, loads
+
+    capped = method == "ns_gid"
+    target = 1.0 if capped else 0.95
+    settings = {"gid_resolution_energy": target}
+    settings["ns_gid_max_spikes" if capped else "group_sparse_max_iterations"] = (
+        1 if capped else 2
+    )
+    event = _ensemble([_member(_trace(n=6501, dt=0.05, t0=-200.0), dt=0.05, t0=-200.0)])
+    options = dict(method=method, min_p_snr=0.0, min_stations=1)
+    if not capped:
+        options["bandpass"] = (0.064, 0.120)
+    response, solve = [], rf_event._native_event_solve
+
+    def capture(member, processor, *args):
+        result = solve(member, processor, *args)
+        response.append(np.asarray(processor.processor.actual_output().data).copy())
+        return result
+
+    monkeypatch.setattr(rf_event, "_native_event_solve", capture)
+    overrides = {"gid_parameters": settings}
+    proc = rf_event._event_engine(
+        method, None, dict(overrides, preset=f"mtz_{method}_matched")
+    )
+    first = rf_event.RFdecon_event(event, gid_options=overrides, **options)
+    second = rf_event.RFdecon_event(event, engine=loads(dumps(proc)), **options)
+    a, b = (r["ensemble"].member[0] for r in (first, second))
+    np.testing.assert_array_equal(a.data, b.data)
+    qc = a["RFdecon_properties"]
+    assert qc["gid_resolution_energy"] == target
+    assert qc["gid_resolution_support_capped"] == capped
+    half = qc["gid_actual_o_fir_zero_lag_index"]
+    assert qc["gid_actual_o_fir_npts"] == 2 * half + 1
+    h = response[0] ** 2 / np.sum(response[0] ** 2)
+    z = h.size // 2
+    used = h[z - half : z + half + 1]
+    assert qc["gid_resolution_energy_achieved"] == pytest.approx(used.sum())
+    if capped:
+        assert half == 600 and used.sum() < target
+    else:
+        assert used[1:-1].sum() < target <= used.sum()
