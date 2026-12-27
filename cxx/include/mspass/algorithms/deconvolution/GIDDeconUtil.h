@@ -276,10 +276,15 @@ void RefitSpikeAmplitudes(
     SpikeRefitDiagnostics *diagnostics = nullptr,
     const double condition_limit = std::numeric_limits<double>::infinity(),
     const double condition_guard_relative_ridge = 0.0);
+enum class GroupSparseSolver { ISTA, FISTA };
+
 /*! Solve the group-sparse GID sparse-spike inverse problem.
  *
  * Positive lag scales multiply the group penalty on the existing spike
- * dictionary. An empty vector uses unit scales.
+ * dictionary. An empty vector uses unit scales. ISTA stops on the
+ * objective change relative to the preceding iterate. FISTA restarts
+ * on objective ascent and stops on the relative duality gap when lambda
+ * is positive or the relative gradient norm when lambda is zero.
  *
  * \return residual, selected spikes, convergence state, and QC diagnostics.
  */
@@ -289,6 +294,7 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const double lambda, const int max_iterations, const double tolerance,
     const double active_threshold, const double active_threshold_scale,
     const double active_threshold_quantile, const std::string &caller,
-    const std::vector<double> &lag_scales = {});
+    const std::vector<double> &lag_scales = {},
+    const GroupSparseSolver solver = GroupSparseSolver::ISTA);
 } // namespace mspass::algorithms::deconvolution
 #endif

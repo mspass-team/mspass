@@ -159,7 +159,7 @@ def test_refit_key_in_shared_pf_leaves_other_methods_unchanged(tmp_path, mode):
 
 
 def test_penalized_survives_pickle_and_parameter_change_rejection():
-    engine = _processor("penalized")
+    engine = _processor("penalized", group_sparse_solver="fista")
     datum = _datum()
     expected = _apply(datum, engine)
     restored = pickle.loads(pickle.dumps(engine))
@@ -167,6 +167,10 @@ def test_penalized_survives_pickle_and_parameter_change_rejection():
         restored.change_parameters(Metadata({MODE_KEY: "refit"}))
     recovered = _apply(datum, restored)
     assert recovered[QC_KEY][MODE_KEY] == "penalized"
+    assert recovered[QC_KEY]["group_sparse_solver"] == "fista"
+    assert recovered[QC_KEY]["group_sparse_stopping_policy"] == "relative_duality_gap"
+    with pytest.raises(MsPASSError, match="group_sparse_solver"):
+        _processor("penalized", group_sparse_solver="unknown")
     assert not recovered[QC_KEY]["group_sparse_refit_attempted"]
     assert recovered[QC_KEY] == expected[QC_KEY]
     np.testing.assert_array_equal(recovered.data, expected.data)

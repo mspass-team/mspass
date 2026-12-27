@@ -1652,9 +1652,11 @@ void TimeDomainGIDDecon::process() {
       group_sparse_debiased_objective_final =
           GroupSparseObjective(r, spikes, group_sparse_lambda_used);
       group_sparse_debiased_fractional_improvement_final =
-          (group_sparse_objective_initial -
-           group_sparse_debiased_objective_final) /
-          max(1.0, group_sparse_objective_initial);
+          (group_sparse_objective_initial > 0.0)
+              ? (group_sparse_objective_initial -
+                 group_sparse_debiased_objective_final) /
+                    group_sparse_objective_initial
+              : 0.0;
       if (!lag_weights.empty()) {
         auto lwmax = max_element(lag_weights.begin(), lag_weights.end());
         lw_linf_prev = (lwmax != lag_weights.end()) ? *lwmax : 0.0;

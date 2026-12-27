@@ -138,6 +138,17 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
       throw MsPASSError(base_error +
                             "group_sparse_output_mode=penalized requires group_sparse",
                         ErrorSeverity::Invalid);
+    const string solver = mdgid.is_defined("group_sparse_solver")
+                              ? mdgid.get_string("group_sparse_solver")
+                              : "ista";
+    if (solver != "ista" && solver != "fista")
+      throw MsPASSError(base_error + "group_sparse_solver must be ista or fista",
+                        ErrorSeverity::Invalid);
+    if (solver == "fista" && decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error + "group_sparse_solver=fista requires group_sparse",
+                        ErrorSeverity::Invalid);
+    group_sparse_solver =
+        solver == "fista" ? GroupSparseSolver::FISTA : GroupSparseSolver::ISTA;
     dwin = TimeWindow(GetDoubleRequired(mdgid, "full_data_window_start"),
                       GetDoubleRequired(mdgid, "full_data_window_end"));
     outputwin = dwin;
@@ -1332,7 +1343,7 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
           refit_output ? group_sparse_active_threshold : 0.0,
           refit_output ? group_sparse_active_threshold_scale : 0.0,
           group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon",
-          lag_scales);
+          lag_scales, group_sparse_solver);
       spikes = gs.spikes;
       iter_count = gs.iterations;
       group_sparse_iterations = gs.iterations;
@@ -1378,9 +1389,11 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
           GroupSparseObjective(r, spikes, group_sparse_lambda_used,
                                lag_scales);
       group_sparse_debiased_fractional_improvement_final =
-          (group_sparse_objective_initial -
-           group_sparse_debiased_objective_final) /
-          max(1.0, group_sparse_objective_initial);
+          (group_sparse_objective_initial > 0.0)
+              ? (group_sparse_objective_initial -
+                 group_sparse_debiased_objective_final) /
+                    group_sparse_objective_initial
+              : 0.0;
       if (!lag_weights.empty()) {
         auto lwmax = max_element(lag_weights.begin(), lag_weights.end());
         lag_weight_linf_final = (lwmax != lag_weights.end()) ? *lwmax : 0.0;
@@ -2379,6 +2392,12 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_inverse_operator", string("ns_gid"));
     md.put("group_sparse_output_mode", group_sparse_output_mode);
     md.put("group_sparse_refit_attempted", group_sparse_refit_attempted);
+    const bool accelerated = group_sparse_solver == GroupSparseSolver::FISTA;
+    md.put("group_sparse_solver", string(accelerated ? "fista" : "ista"));
+    md.put("group_sparse_stopping_policy",
+           string(!accelerated ? "relative_objective_decrease"
+                  : (group_sparse_lambda_used > 0.0 ? "relative_duality_gap"
+                                                    : "relative_stationarity")));
     md.put("group_sparse_lambda_requested", group_sparse_lambda);
     md.put("group_sparse_lambda_scale", group_sparse_lambda_scale);
     md.put("group_sparse_lambda_used", group_sparse_lambda_used);

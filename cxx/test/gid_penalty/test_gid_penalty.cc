@@ -75,6 +75,32 @@ int main() {
   assert(zero.proximal_objective == 0.0);
   assert(zero.relative_duality_gap == 0.0);
 
+  // Two correlated legal columns. The signed optimum is [2, -1]
+  // and its residual [.12, 0, -.12] satisfies the weighted KKT equations.
+  for (const auto solver : {GroupSparseSolver::ISTA, GroupSparseSolver::FISTA}) {
+    int iterations = 0;
+    for (const double scale : {1.0, 1.0e-4}) {
+      mspass::seismic::CoreSeismogram correlated(3);
+      correlated.u.zero();
+      correlated.set_live();
+      correlated.u(1, 0) = 2.12 * scale;
+      correlated.u(1, 1) = scale;
+      correlated.u(1, 2) = -1.12 * scale;
+      const auto fit = SolveGroupSparseDecon(
+          correlated, {1.0, 1.0}, 0, 0.12 * scale, 80, 1.0e-10,
+          0.0, 0.0, 0.5, "correlated scale", {}, solver);
+      assert(fit.converged && fit.active_groups == 2);
+      if (solver == GroupSparseSolver::FISTA)
+        assert(fit.relative_duality_gap <= 1.0e-10);
+      assert(abs(fit.proximal_objective / (scale * scale) - 0.3744) < 1.e-9);
+      assert(abs(fit.spikes.front().u[1] / scale - 2.0) < 1.e-5);
+      assert(abs(fit.spikes.back().u[1] / scale + 1.0) < 1.e-5);
+      if (iterations != 0)
+        assert(fit.iterations == iterations);
+      iterations = fit.iterations;
+    }
+  }
+
   cout << "Testing GID adaptive-memory penalty saturation" << endl;
 
   vector<double> lag_weights(1, 1.0);

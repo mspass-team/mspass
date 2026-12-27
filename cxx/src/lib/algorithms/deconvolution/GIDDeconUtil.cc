@@ -346,6 +346,7 @@ void ValidateGIDLeafOperatorMetadata(const Metadata &md,
       "wavelet_window_start",
       "wavelet_window_end",
       "group_sparse_output_mode",
+      "group_sparse_solver",
       "group_sparse_lambda",
       "group_sparse_lambda_scale",
       "group_sparse_tolerance",
@@ -1316,7 +1317,8 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const int actual_o_0, const double lambda, const int max_iterations,
     const double tolerance, const double active_threshold,
     const double active_threshold_scale, const double active_threshold_quantile,
-    const string &caller, const vector<double> &lag_scales) {
+    const string &caller, const vector<double> &lag_scales,
+    const GroupSparseSolver solver) {
   if (target.dead() || target.npts() <= 0)
     throw MsPASSError(caller + ": target data are dead or empty",
                       ErrorSeverity::Invalid);
@@ -1456,62 +1458,21 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     }
 
   };
-  for (int iter = 1; iter <= max_iterations; ++iter) {
-    update_gradient();
-    const double base_shrink_threshold = lambda * step;
-    fill(xnew.begin(), xnew.end(), 0.0);
-    const double *x0 = x.data();
-    const double *x1 = x0 + npts;
-    const double *x2 = x1 + npts;
-    const double *grad0 = gradient.data();
-    const double *grad1 = grad0 + npts;
-    const double *grad2 = grad1 + npts;
-    double *xn0 = xnew.data();
-    double *xn1 = xn0 + npts;
-    double *xn2 = xn1 + npts;
+  auto max_group_gradient = [&]() {
+    double peak = 0.0;
     for (int j = 0; j < npts; ++j) {
-      if (!valid[j])
-        continue;
-      const double z0 = x0[j] - step * grad0[j];
-      const double z1 = x1[j] - step * grad1[j];
-      const double z2 = x2[j] - step * grad2[j];
-      const double znorm2 = z0 * z0 + z1 * z1 + z2 * z2;
-      const double znorm = sqrt(znorm2);
-      const double shrink_threshold = base_shrink_threshold * lag_scale(j);
-      if (znorm <= shrink_threshold || znorm <= 0.0)
-        continue;
-      const double scale = 1.0 - shrink_threshold / znorm;
-      xn0[j] = scale * z0;
-      xn1[j] = scale * z1;
-      xn2[j] = scale * z2;
+      const double norm =
+          hypot(gradient[j], gradient[npts + j], gradient[2 * npts + j]);
+      peak = max(peak, lambda > 0.0 ? norm / lag_scale(j) : norm);
     }
+    return peak;
+  };
 
-    const double current_objective = objective(xnew);
-    result.iterations = iter;
-    result.fractional_improvement_final =
-        (prev_objective - current_objective) / max(1.0, prev_objective);
-    x.swap(xnew);
-    if (fabs(prev_objective - current_objective) <=
-        tolerance * max(1.0, prev_objective)) {
-      result.converged = true;
-      prev_objective = current_objective;
-      break;
-    }
-    prev_objective = current_objective;
-  }
-
-  // Audit the last proximal iterate, before support thresholding or refit.
-  // objective(xnew) left residual = Kx - y for the iterate now in x.
   // With r = y - Kx, choose u = c r so each ||K_j' u|| is bounded by
   // lambda times its lag scale. Maximize y' u - ||u||^2 / 2 on that interval.
-  result.proximal_objective = prev_objective;
-  if (prev_objective > 0.0) {
-    update_gradient();
-    double max_correlation = 0.0;
-    for (int j = 0; j < npts; ++j)
-      max_correlation = max(max_correlation,
-                            hypot(gradient[j], gradient[npts + j],
-                                  gradient[2 * npts + j]) / lag_scale(j));
+  auto relative_gap = [&](const double primal, const double max_correlation) {
+    if (primal == 0.0)
+      return 0.0;
     long double rr = 0.0L, yr = 0.0L;
     for (int i = 0; i < ncoef; ++i) {
       const long double r = -residual[i];
@@ -1524,9 +1485,95 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       c = clamp(c, -bound, bound);
     }
     const long double dual = c * (yr - 0.5L * c * rr);
-    result.relative_duality_gap =
-        static_cast<double>(max(0.0L, 1.0L - dual / prev_objective));
+    return static_cast<double>(max(0.0L, 1.0L - dual / primal));
+  };
+
+  const bool accelerated = solver == GroupSparseSolver::FISTA;
+  vector<double> previous_x(accelerated ? ncoef : 0, 0.0);
+  vector<double> previous_gradient(accelerated ? ncoef : 0, 0.0);
+  auto proximal_step = [&](const double momentum) {
+    const double base_shrink_threshold = lambda * step;
+    fill(xnew.begin(), xnew.end(), 0.0);
+    for (int j = 0; j < npts; ++j) {
+      if (!valid[j])
+        continue;
+      auto trial = [&](const int i) {
+        if (momentum == 0.0)
+          return x[i] - step * gradient[i];
+        return x[i] + momentum * (x[i] - previous_x[i]) -
+               step * (gradient[i] +
+                       momentum * (gradient[i] - previous_gradient[i]));
+      };
+      const double z0 = trial(j);
+      const double z1 = trial(npts + j);
+      const double z2 = trial(2 * npts + j);
+      const double znorm = sqrt(z0 * z0 + z1 * z1 + z2 * z2);
+      const double shrink_threshold = base_shrink_threshold * lag_scale(j);
+      if (znorm <= shrink_threshold || znorm <= 0.0)
+        continue;
+      const double scale = 1.0 - shrink_threshold / znorm;
+      xnew[j] = scale * z0;
+      xnew[npts + j] = scale * z1;
+      xnew[2 * npts + j] = scale * z2;
+    }
+  };
+
+  if (!isfinite(prev_objective))
+    throw MsPASSError(caller + ": nonfinite group-sparse initial objective",
+                      ErrorSeverity::Invalid);
+  update_gradient();
+  const double initial_gradient =
+      (accelerated && lambda == 0.0) ? max_group_gradient() : 0.0;
+  double acceleration = 1.0;
+  for (int iter = 1; iter <= max_iterations; ++iter) {
+    double next_acceleration = 0.5 * (1.0 + hypot(1.0, 2.0 * acceleration));
+    const double momentum =
+        accelerated ? (acceleration - 1.0) / next_acceleration : 0.0;
+    // The gradient is affine, so extrapolating it with the coefficients
+    // needs no extra application of the convolution or its transpose.
+    proximal_step(momentum);
+    double current_objective = objective(xnew);
+    if (momentum > 0.0 &&
+        (!isfinite(current_objective) || current_objective > prev_objective)) {
+      next_acceleration = 1.0;
+      proximal_step(0.0);
+      current_objective = objective(xnew);
+    }
+    if (!isfinite(current_objective))
+      throw MsPASSError(caller + ": nonfinite group-sparse proximal objective",
+                        ErrorSeverity::Invalid);
+    result.iterations = iter;
+    if (accelerated) {
+      previous_x.swap(x);
+      previous_gradient.swap(gradient);
+    }
+    x.swap(xnew);
+    update_gradient();
+    if (!accelerated) {
+      // The plain support-selection trajectory stops on the change in
+      // objective relative to the preceding iterate. A zero objective
+      // can only satisfy the criterion if the next objective is also zero.
+      result.converged = fabs(prev_objective - current_objective) <=
+                         tolerance * prev_objective;
+    } else {
+      const double peak = max_group_gradient();
+      if (lambda > 0.0) {
+        result.relative_duality_gap = relative_gap(current_objective, peak);
+        result.converged = result.relative_duality_gap <= tolerance;
+      } else {
+        result.converged = peak == 0.0 ||
+                           (initial_gradient > 0.0 &&
+                            peak / initial_gradient <= tolerance);
+      }
+    }
+    prev_objective = current_objective;
+    acceleration = next_acceleration;
+    if (result.converged)
+      break;
   }
+  result.proximal_objective = prev_objective;
+  if (!accelerated || lambda == 0.0)
+    result.relative_duality_gap = relative_gap(prev_objective, max_group_gradient());
 
   vector<double> xnorm(npts, 0.0);
   vector<double> group_norms;
@@ -1559,8 +1606,10 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   }
   result.objective_final = objective(xactive);
   result.fractional_improvement_final =
-      (result.objective_initial - result.objective_final) /
-      max(1.0, result.objective_initial);
+      (result.objective_initial > 0.0)
+          ? (result.objective_initial - result.objective_final) /
+                result.objective_initial
+          : 0.0;
   result.residual = CoreSeismogram(target);
   const double *m0 = model.data();
   const double *m1 = m0 + npts;

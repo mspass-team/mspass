@@ -1436,12 +1436,45 @@ step on the data-misfit term and then applies group soft thresholding,
 The multiplier is interpreted as zero when
 :math:`\|\mathbf{z}_j\|_2 = 0`.
 
-The implementation uses a conservative step bound derived from the finite
-impulse response (FIR) resolution kernel and stops when the objective's
-relative change is below ``group_sparse_tolerance`` or when
-``group_sparse_max_iterations`` is reached.
-After support is selected, the engine runs the same final amplitude refit used
-by classic greedy GID and recomputes the reported residual metrics.
+Both time- and frequency-domain GID use a step bound derived from the
+finite impulse response (FIR) resolution kernel. The default solver is
+iterative shrinkage and thresholding (ISTA). It compares the absolute
+objective change with ``group_sparse_tolerance`` times the previous
+objective. Scaling the inverse-domain data and the penalty by the same
+positive factor leaves this stopping rule unchanged. For a previous
+objective of zero, the next objective must also be zero.
+
+Frequency-domain GID also offers accelerated proximal steps (FISTA).
+To request a bound on the optimization error of the penalized fit, use
+
+.. code-block:: python
+
+   from mspasspy.algorithms.rf_event import RFdecon_event
+
+   result = RFdecon_event(
+       event, method="group_sparse", source="local", min_p_snr=3.0,
+       gid_options={"gid_parameters": {
+           "group_sparse_solver": "fista",
+           "group_sparse_output_mode": "penalized",
+           "group_sparse_tolerance": 1.0e-4,
+           "group_sparse_max_iterations": 800,
+       }},
+   )
+
+FISTA restarts without momentum if an extrapolated step raises the
+objective. With a positive effective penalty, it stops when the relative
+duality gap reaches the tolerance. With a zero effective penalty, it uses
+the maximum gradient norm among valid lag groups relative to its initial
+value. A zero gradient satisfies the test immediately. The regularization
+parameter ``group_sparse_lambda=0`` normally requests automatic scaling, so
+inspect ``group_sparse_lambda_used`` to see which test applies.
+
+Both solvers honor ``group_sparse_max_iterations``. The event can return
+a live RF at the iteration limit. Inspect ``group_sparse_converged``
+and ``gid_stop_reason`` before interpreting it. Choose the solver
+independently of the output mode. Thresholding and amplitude refitting
+take place after the proximal solve when requested. A bound on the
+penalized objective does not transfer to the refitted coefficients.
 
 At convergence, the group-lasso Karush-Kuhn-Tucker conditions clarify the role
 of ``group_sparse_lambda``.  For inactive lags,
@@ -2039,9 +2072,9 @@ Useful first-pass fields are:
 * ``group_sparse_proximal_objective`` and ``group_sparse_relative_duality_gap``
   describe the last proximal iterate **before** support thresholding or
   amplitude refitting. Both time- and frequency-domain GID report these
-  fields for group-sparse solves. The existing convergence flag tests
-  the change in objective between iterations. A small change can occur
-  while the iterate still has room to improve.
+  fields for group-sparse solves. Frequency-domain QC records
+  ``group_sparse_solver`` and ``group_sparse_stopping_policy``.
+  A small change between ISTA iterations can coincide with a large gap.
 
   For data :math:`y`, kernel matrix :math:`K`, and coefficient groups
   :math:`x_j`, set :math:`r=y-Kx`. The primal objective is
@@ -2052,8 +2085,10 @@ Useful first-pass fields are:
   reduction of the objective, up to roundoff. A zero objective gives a
   zero gap. A large bound can be loose. Even a small bound cannot
   establish unique spike locations or reliable recovery of a weak
-  phase. Compare shaped waveforms and signed probes as well. This
-  diagnostic does not change the stopping rule.
+  phase. For lag weights :math:`s_j`, use :math:`\lambda s_j`
+  in each group's penalty and feasibility bound. Compare the shaped
+  waveforms and their independent images as well.
+
 * ``ns_gid_gain_max_actual``, ``ns_gid_noise_amplification``, and
   ``ns_gid_effective_bandwidth_fraction`` help audit inverse-operator stability
   for ``deconvolution_type ns_gid``.
