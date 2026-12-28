@@ -10,6 +10,7 @@ from mspasspy.ccore.seismic import (
     SeismogramEnsemble,
 )
 from mspasspy.ccore.utility import (
+    ErrorLogger,
     ErrorSeverity,
     MsPASSError,
     Metadata,
@@ -269,10 +270,35 @@ class Undertaker:
                 return mspass_object
         elif isinstance(mspass_object, (TimeSeriesEnsemble, SeismogramEnsemble)):
             if mspass_object.dead():
-                # if ensemble is marked dead make sure all the membes
-                # are marked dead - allows loop below to do its job also
-                for d in mspass_object.member:
-                    d.kill()
+                # create a master container to post to all members to 
+                # make it clear each datum was killed at the ensemble 
+                # level
+                elog = ErrorLogger(mspass_object.elog)
+                badlist = elog.worst_errors()
+                if elog.size()==0:
+                    message = "Something killed ensemble that contained this datum but left no message why it did so\n"
+                    message += "That behavior is a bug.  Please report to developers"
+                else:
+                    # testval is a LogData object (see C++ code base)
+                    testval = badlist[0]
+                    if testval.badness==ErrorSeverity.Invalid or testval.badness==ErrorSeverity.Fatal:
+                        message = 'Handling an ensemble marked dead.  Previous message was posted to ensemble\n'
+                        message += 'It normally should explain why the ensemble was killed'
+                    else:
+                        message = 'Handling an ensemble marked dead but found unexpected ensemble ErrorLogger content\n'
+                        message += f'Although killed the ensemble error log worst error posted has level {str(testval.badness)}\n'
+                        message += 'That is harmless but is a bug that should be reported to developers\n'
+                        message += 'The actual message posted appear before this one'
+                # now post whatever that message is to all members.   
+                # kill any live members and post an additional mssage to them
+                elog.log_error("Undertaker.bury",message,ErrorSeverity.Invalid)
+                for i in range(len(mspass_object.member)):
+                    mspass_object.member[i].elog += elog
+                    if mspass_object.member[i].live:
+                        mspass_object.member[i].kill()
+                        message = "This datum was inside an ensemble that was killed.  Preceding messages should explain why it was killed"
+                        mspass_object.member[i].elog.log_error("Undertaker.bury",
+                                                    message,ErrorSeverity.Invalid)
             # Note the indent here so all ensembles pass through this
             # loop.  Buries all dead members and returns a copy of the
             # ensembles with the bodies removed
@@ -290,7 +316,7 @@ class Undertaker:
                     "Undertaker.bury: Coding error - newens constructor section "
                     "has invalid type\nThat cannot happen unless the original code "
                     "was incorrectly changed",
-                    ErrorSeverity.Invalid,
+                    ErrorSeverity.Fatal,
                 )
             for x in mspass_object.member:
                 if x.live:
