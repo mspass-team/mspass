@@ -29,6 +29,15 @@ def test_reference_and_positive_ps_time():
     assert f["dt"][0, 1] > f["dt"][0, 0]
 
 
+def test_integer_reference_velocities_match_float_reference():
+    model = grid(0.0, 0.0)
+    args = (0.0, 0.0, 90.0, 0.06, [410.0, 660.0])
+    expected = trace_ps_legs(model, radial, *args)
+    actual = trace_ps_legs(model, lambda z, phase: radial(z, phase).astype(int), *args)
+    for key, value in expected.items():
+        np.testing.assert_array_equal(actual[key], value)
+
+
 def test_lateral_gradient_and_step_convergence():
     # A northward gradient in Vs bends the receiver S leg to the north.
     # With a fixed terminal slowness, the outgoing station momentum tilts

@@ -861,7 +861,6 @@ def prepare_rf_event(
             measured[i] = snr
             continue
         if window_detrend is not None or taper_fraction:
-            conditioned = np.array(array)
             cropped = _condition_rf_window(
                 array[:, data], window_detrend, taper_fraction
             )
@@ -870,6 +869,8 @@ def prepare_rf_event(
             ):
                 rejected[i] = "invalid_conditioned_window"
                 continue
+            if conditioned is None:
+                conditioned = array.copy()
             conditioned[:, data] = cropped
         zero = _nearest(-start / interval) - wave.start
         if not 0 <= zero < wave.stop - wave.start:
@@ -1004,16 +1005,18 @@ def estimate_rf_source_duration(
     in seconds. Its end is the upper median of the usable station
     endpoints plus 5 s, clamped to [20, 100] s. For example::
 
-        selection = estimate_rf_source_duration(ensemble, min_p_snr=2.0)
+        selection = estimate_rf_source_duration(ensemble, min_p_snr=3.0)
         if selection["status"] == "ok":
-            window = selection["window"]
+            start, end = selection["window"]
             rf = RFdecon_event(
                 ensemble,
-                method="ns_gid",
-                min_p_snr=2.0,
-                preprocessing="legacy",
-                wavelet_window=window,
-                gid_options={"gid_parameters": {"wavelet_window_end": window[1]}},
+                method="group_sparse",
+                source="local",
+                min_p_snr=3.0,
+                gid_options={"gid_parameters": {
+                    "wavelet_window_start": start,
+                    "wavelet_window_end": end,
+                }},
             )
 
     The solver checks its sample grid and windows separately. This
@@ -1493,12 +1496,14 @@ def RFdecon_event(
     unless they identify a matched preset or preprocessing="matched"
     is specified. Use preprocessing="legacy" for the former defaults.
 
-    The native ns_gid and group_sparse modes return a SeismogramEnsemble.
+    The returned dictionary contains a SeismogramEnsemble under "ensemble"
+    for the native ns_gid and group_sparse modes.
     Set gid_output="spikes" for the fitted three-component coefficients on
     the native lag grid, before output shaping. This preserves the same
     quality gates, input indices and retry policy. The default "shaped"
     returns the configured receiver function.
-    The array mode returns joint, unshaped SV in a TimeSeriesEnsemble.
+    For array mode, "ensemble" contains the joint, unshaped SV
+    TimeSeriesEnsemble.
     Supply array comparison times as a per-member metadata key or callable.
     Each vector gives strictly increasing, P-relative arrival times in the
     same conversion coordinates. If group_penalty is omitted, both array

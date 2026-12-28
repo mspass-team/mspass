@@ -112,11 +112,17 @@ rf_spike_power
 rf_preprocess
 -------------
 
+For calibration, rotation and the matched MTZ event workflow, see
+:ref:`rf-event-workflow`.
+
 .. automodule:: mspasspy.algorithms.rf_preprocess
    :members: preprocess_rf_event
 
 rf_event
 --------
+
+Start with :ref:`rf-event-workflow` for an example using a calibrated
+event ensemble and the Group Sparse preset.
 
 .. automodule:: mspasspy.algorithms.rf_event
    :members: audit_rf_input, prepare_rf_event, RFdecon_event, estimate_rf_source_duration, rf_event_precision
@@ -149,6 +155,9 @@ rf_bandwidth
 
 rf_fresnel_event
 ----------------
+
+See :ref:`rf-event-advanced` for native-lag weighting, multi-event
+inputs, Dask batching and signed support.
 
 .. automodule:: mspasspy.algorithms.rf_fresnel_event
    :members: RFdecon_fresnel_events, RFdecon_group_sparse_events, RFdecon_ns_gid_events, shape_spikes

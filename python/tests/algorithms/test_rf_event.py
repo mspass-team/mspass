@@ -865,9 +865,9 @@ def test_matched_resolution_support_roundtrip(method, monkeypatch):
     second = rf_event.RFdecon_event(event, engine=loads(dumps(proc)), **options)
     a, b = (r["ensemble"].member[0] for r in (first, second))
     np.testing.assert_array_equal(a.data, b.data)
-    spikes = rf_event.RFdecon_event(
-        event, engine=proc, gid_output="spikes", **options
-    )["ensemble"].member[0]
+    spikes = rf_event.RFdecon_event(event, engine=proc, gid_output="spikes", **options)[
+        "ensemble"
+    ].member[0]
     assert spikes["RF_gid_output"] == "spikes"
     assert spikes["sta"] == a["sta"]
     wavelet = proc.processor.output_shaping_wavelet()

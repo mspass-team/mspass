@@ -85,7 +85,9 @@ def spike_power(attributes, arrivals, positions, distance_edges, *, noise=None):
         or np.any(bands[:, 0] >= bands[:, 1])
         or np.any(bands[1:, 0] < bands[:-1, 1])
     ):
-        raise ValueError("bands must be positive, ordered and disjoint within the sampled bandwidth")
+        raise ValueError(
+            "bands must be positive, ordered and disjoint within the sampled bandwidth"
+        )
     edges = _real(distance_edges, "distance_edges")
     if (
         edges.ndim != 1
@@ -318,9 +320,7 @@ def fit_spike_power(summary, flat_reference=None):
     positive = distance[distance > 0]
     if len(distance) < 3 or len(positive) < 2 or len(obs) <= 3:
         return result
-    if flat_reference is not None and np.allclose(
-        obs, obs[0], rtol=1e-10, atol=0.0
-    ):
+    if flat_reference is not None and np.allclose(obs, obs[0], rtol=1e-10, atol=0.0):
         diagnostics["scale_status"] = "no_relative_turnover"
         return result
 

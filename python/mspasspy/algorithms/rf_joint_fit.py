@@ -262,10 +262,12 @@ def fit_event_wavefield(
             return result
         inverse_gain = np.divide(1.0, gain, out=np.zeros_like(gain), where=mask)
         phase = phase * inverse_gain
-    L = rfft(l, length)[:, bins]
-    H = rfft(h, length)[:, bins] * phase
+    l_fft, h_fft = rfft(l, length), rfft(h, length)
+    L = l_fft[:, bins]
+    H = h_fft[:, bins] * phase
     i0 = int(round(-t0 / dt))
-    full = irfft(rfft(l, length) * rfft(h, length), length)[:, i0 : i0 + size]
+    full = irfft(l_fft * h_fft, length)[:, i0 : i0 + size]
+    del l_fft, h_fft
     baseline = rfft(full, length)[:, bins] * inverse_gain * mask
     R = rfft(y, length)[:, bins] * mask - baseline
     B = _steer(x - x[active].mean(0), chosen, omega, mask)

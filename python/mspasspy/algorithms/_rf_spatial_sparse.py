@@ -105,16 +105,17 @@ def _solve(grams, data_dot, positive, negative, group, limit, tol):
         curvature = np.maximum(
             abs(subgram).sum(axis=-1).max(axis=0), np.finfo(float).tiny
         )
+        positive_step = plus / curvature
+        negative_step = minus / curvature
+        group_step = cost / curvature
         z = x[:, columns]
         y = z
         momentum = 1.0
         for _ in range(min(limit - done, 24)):
             trial = y - _gradient(subgram, dot, y) / curvature
-            signed = _soft(trial, plus / curvature, minus / curvature)
+            signed = _soft(trial, positive_step, negative_step)
             norm = np.linalg.norm(signed, axis=0)
-            ratio = np.divide(
-                cost / curvature, norm, out=np.ones_like(norm), where=norm > 0
-            )
+            ratio = np.divide(group_step, norm, out=np.ones_like(norm), where=norm > 0)
             update = signed * np.maximum(1 - ratio, 0)
             if np.sum((y - update) * (update - z) * curvature) > 0:
                 y = update

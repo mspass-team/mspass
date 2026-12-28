@@ -1788,10 +1788,6 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
           accepted = true;
           if (decon_type == NS_GID) {
             ns_candidate_accepted_history.back() = 1;
-            ns_candidate_post_residual_rms_ratio_history.back() =
-                (ns_noise_amplitude_rms > 0.0)
-                    ? EstimateThreeCColumnAmplitudeRMS(r) / ns_noise_amplitude_rms
-                    : 0.0;
             ns_candidate_stop_history.back() = "continue";
             ns_candidate_residual_l2_before_history.back() =
                 resid_l2_before_candidate;
@@ -1807,17 +1803,6 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
               this->update_residual_matrix(*sptr);
             ns_candidate_periodic_refit_applied_history.back() = 1;
             ns_support_dirty = false;
-          }
-          if (decon_type == NS_GID) {
-            const double post_refit_l2 = matrix_l2(r.u);
-            ns_candidate_post_refit_residual_l2_history.back() = post_refit_l2;
-            ns_candidate_state_fractional_improvement_history.back() =
-                (resid_l2_before_candidate - post_refit_l2) / resid_l2_initial;
-            ns_candidate_post_residual_rms_ratio_history.back() =
-                (ns_noise_amplitude_rms > 0.0)
-                    ? EstimateThreeCColumnAmplitudeRMS(r) /
-                          ns_noise_amplitude_rms
-                    : 0.0;
           }
         } else {
           if (!candidate_fractional_gate)
@@ -1899,6 +1884,15 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
       const double state_improvement =
           (resid_l2_prev - resid_l2_final) / resid_l2_initial;
       ns_fractional_improvement_state_final = state_improvement;
+      if (decon_type == NS_GID) {
+        ns_candidate_post_refit_residual_l2_history.back() = resid_l2_final;
+        ns_candidate_state_fractional_improvement_history.back() =
+            state_improvement;
+        ns_candidate_post_residual_rms_ratio_history.back() =
+            (ns_noise_amplitude_rms > 0.0)
+                ? ns_residual_rms_final / ns_noise_amplitude_rms
+                : 0.0;
+      }
       resid_l2_prev = resid_l2_final;
       if (decon_type == NS_GID && ns_noise_amplitude_rms > 0.0 &&
           (ns_residual_rms_final / ns_noise_amplitude_rms) <=
@@ -1976,6 +1970,7 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
     resid_l2_final = matrix_l2(r.u);
     resid_linf_final = matrix_linf(r.u);
     ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
+    vector<int> final_candidates;
     if (decon_type == NS_GID) {
       ns_final_scan_max_raw_candidate_amplitude = 0.0;
       ns_final_scan_max_raw_candidate_significance = 0.0;
@@ -2023,7 +2018,7 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
               ? ns_final_scan_existing_support_max_raw_amplitude /
                     ns_peak_threshold
               : 0.0;
-      const vector<int> final_candidates = OrderedNoiseSignificantGIDCandidates(
+      final_candidates = OrderedNoiseSignificantGIDCandidates(
           r.u, lag_weights, active_lags, ns_peak_threshold);
       ns_final_scan_significant_candidate_count =
           static_cast<int>(final_candidates.size());
@@ -2033,10 +2028,6 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
               : 0.0;
       ns_final_scan_raw_significant_candidate_remaining =
           !final_candidates.empty();
-      if (!final_candidates.empty()) {
-        /* Ordered score and raw-amplitude QC are deliberately distinct. */
-        (void)final_candidates.front();
-      }
       for (size_t i = ns_candidate_accepted_history.size(); i-- > 0;) {
         if (ns_candidate_accepted_history[i] != 0) {
           ns_candidate_post_refit_residual_l2_history[i] = resid_l2_final;
@@ -2109,13 +2100,7 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
         !ns_final_noise_floor && !ns_final_residual_ratio_floor &&
         iter_count < iter_max &&
         (ns_max_spikes <= 0 || static_cast<int>(spikes.size()) < ns_max_spikes)) {
-      vector<int> active_lags;
-      active_lags.reserve(spikes.size());
-      for (const auto &spike : spikes)
-        active_lags.push_back(spike.col);
-      const vector<int> candidates = OrderedNoiseSignificantGIDCandidates(
-          r.u, lag_weights, active_lags, ns_peak_threshold);
-      for (const int lag : candidates) {
+      for (const int lag : final_candidates) {
         // Apply the same pre-commit decision on the refitted residual.
         ThreeCSpike audit_spike(r.u, lag);
         this->rescale_spike(audit_spike);
@@ -2156,7 +2141,7 @@ void FrequencyDomainGIDDecon::process_with_lag_scales(
           }
         }
       }
-      if (!ns_resume_after_refit && candidates.empty()) {
+      if (!ns_resume_after_refit && final_candidates.empty()) {
         ns_stop_reason = "candidate_not_significant";
         ns_converged = true;
         gid_stop_reason = ns_stop_reason;

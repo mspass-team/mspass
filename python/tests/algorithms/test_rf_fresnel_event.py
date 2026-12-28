@@ -679,9 +679,7 @@ def test_native_sparse_combines_covariance_and_independent_signed_donors():
 
     separated = fit({**folds, "splits": ["tile", "tile", "other"]})
     np.testing.assert_array_equal(joint["indices"], separated["indices"])
-    assert all(
-        row["status"] == "unity" for row in separated["diagnostics"]["stations"]
-    )
+    assert all(row["status"] == "unity" for row in separated["diagnostics"]["stations"])
     for local, result in zip(
         separated["local_ensembles"], separated["ensembles"], strict=True
     ):

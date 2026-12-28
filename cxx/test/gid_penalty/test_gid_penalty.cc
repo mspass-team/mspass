@@ -74,6 +74,18 @@ int main() {
                                           0.0, 0.0, 0.5, "gap");
   assert(zero.proximal_objective == 0.0);
   assert(zero.relative_duality_gap == 0.0);
+  // Skipping zero coefficients must not hide a nonfinite dictionary.
+  for (const double bad : {numeric_limits<double>::quiet_NaN(),
+                           numeric_limits<double>::infinity()}) {
+    bool rejected = false;
+    try {
+      (void)SolveGroupSparseDecon(data, {bad}, 0, 0.0, 2, 1.e-8,
+                                  0.0, 0.0, 0.5, "nonfinite kernel");
+    } catch (const mspass::utility::MsPASSError &) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
 
   // Two correlated legal columns. The signed optimum is [2, -1]
   // and its residual [.12, 0, -.12] satisfies the weighted KKT equations.

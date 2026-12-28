@@ -265,6 +265,10 @@ def trace_ps_legs(
     all_s = []
     for phase in ("p", "s"):
         radial = np.asarray(reference(mids, phase))
+        # A valid reference model can return integer-valued speeds. The
+        # slowness power below requires a floating-point array.
+        if radial.dtype.kind in "iu":
+            radial = radial.astype(float)
         if (
             radial.shape != mids.shape
             or not np.isfinite(radial).all()

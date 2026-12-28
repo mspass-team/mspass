@@ -246,6 +246,36 @@ def test_wavelet_window_can_be_used_with_native_event_solver():
     assert len(result["indices"]) == 3
 
 
+def test_estimated_source_window_with_matched_group_sparse():
+    ensemble = _ensemble(
+        *[
+            _station(str(i), bins=((0, 2), (30, 7)), dt=0.05, start=-205.0, stop=130.0)
+            for i in range(3)
+        ]
+    )
+    start, end = estimate_rf_source_duration(ensemble, min_p_snr=0.0)["window"]
+    assert (start, end) == (-5.0, 40.0)
+    result = RFdecon_event(
+        ensemble,
+        method="group_sparse",
+        source="local",
+        min_p_snr=0.0,
+        gid_options={
+            "gid_parameters": {
+                "wavelet_window_start": start,
+                "wavelet_window_end": end,
+                "group_sparse_max_iterations": 2,
+            }
+        },
+    )
+    assert result["status"] == "ok"
+    assert len(result["indices"]) == 3
+    for rf in result["ensemble"].member:
+        qc = rf["RFdecon_properties"]
+        assert qc["gid_wavelet_t0"] == pytest.approx(start)
+        assert qc["gid_wavelet_samples"] == round((end - start) / rf.dt) + 1
+
+
 def test_early_fraction_uses_closed_event_window_and_ordinary_median():
     members = []
     for i, amplitude in enumerate((2, 3, 4, 5)):

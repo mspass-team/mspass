@@ -1539,8 +1539,12 @@ GroupSparseDeconResult SolveGroupSparseDecon(
   }
 
   double sumabs(0.0);
-  for (auto x : actual_o_fir)
+  for (auto x : actual_o_fir) {
+    if (!isfinite(x))
+      throw MsPASSError(caller + ": actual output FIR kernel must be finite",
+                        ErrorSeverity::Invalid);
     sumabs += fabs(x);
+  }
   const double lipschitz =
       max(1.0e-12, precision ? precision->lipschitz_bound() : sumabs * sumabs);
   const double step = 1.0 / lipschitz;
@@ -1568,9 +1572,11 @@ GroupSparseDeconResult SolveGroupSparseDecon(
       const double a0 = c0[j];
       const double a1 = c1[j];
       const double a2 = c2[j];
-      const int p_start = max(0, -col0);
-      const int p_end = min(nf, npts - col0);
-      for (int p = p_start; p < p_end; ++p) {
+      // Only complete FIR columns are valid. Penalized iterates are sparse;
+      // an all-zero group contributes nothing to the model.
+      if (a0 == 0.0 && a1 == 0.0 && a2 == 0.0)
+        continue;
+      for (int p = 0; p < nf; ++p) {
         const int sample = col0 + p;
         const double h = actual_o_fir[p];
         m0[sample] += h * a0;
