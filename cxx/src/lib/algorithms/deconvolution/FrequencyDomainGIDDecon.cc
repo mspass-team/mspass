@@ -126,6 +126,46 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
     AntelopePf md = mdtoplevel.get_branch("deconvolution_operator_type");
     AntelopePf mdgid = md.get_branch("frequency_domain_gid_deconvolution");
     decon_type = ParseGIDDeconType(mdgid, "FrequencyDomainGIDDecon");
+    group_sparse_output_mode = mdgid.is_defined("group_sparse_output_mode")
+                                   ? mdgid.get_string("group_sparse_output_mode")
+                                   : "refit";
+    if (group_sparse_output_mode != "refit" &&
+        group_sparse_output_mode != "penalized")
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode must be refit or penalized",
+                        ErrorSeverity::Invalid);
+    if (group_sparse_output_mode == "penalized" && decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error +
+                            "group_sparse_output_mode=penalized requires group_sparse",
+                        ErrorSeverity::Invalid);
+    group_sparse_noise_covariance =
+        GetBoolDefault(mdgid, "group_sparse_noise_covariance", false);
+    if (group_sparse_noise_covariance &&
+        (decon_type != GROUP_SPARSE || group_sparse_output_mode != "penalized"))
+      throw MsPASSError(base_error +
+                            "group_sparse_noise_covariance requires penalized group_sparse output",
+                        ErrorSeverity::Invalid);
+    const string solver = mdgid.is_defined("group_sparse_solver")
+                              ? mdgid.get_string("group_sparse_solver")
+                              : "ista";
+    if (solver != "ista" && solver != "fista")
+      throw MsPASSError(base_error + "group_sparse_solver must be ista or fista",
+                        ErrorSeverity::Invalid);
+    if (solver == "fista" && decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error + "group_sparse_solver=fista requires group_sparse",
+                        ErrorSeverity::Invalid);
+    group_sparse_solver =
+        solver == "fista" ? GroupSparseSolver::FISTA : GroupSparseSolver::ISTA;
+    gid_resolution_energy = GetDoubleDefault(mdgid, "gid_resolution_energy", 0.0);
+    if (!isfinite(gid_resolution_energy) || gid_resolution_energy < 0.0 ||
+        gid_resolution_energy > 1.0)
+      throw MsPASSError(base_error + "gid_resolution_energy must lie in [0, 1]",
+                        ErrorSeverity::Invalid);
+    if (gid_resolution_energy > 0.0 && decon_type != NS_GID &&
+        decon_type != GROUP_SPARSE)
+      throw MsPASSError(base_error +
+                            "gid_resolution_energy requires ns_gid or group_sparse",
+                        ErrorSeverity::Invalid);
     dwin = TimeWindow(GetDoubleRequired(mdgid, "full_data_window_start"),
                       GetDoubleRequired(mdgid, "full_data_window_end"));
     outputwin = dwin;
@@ -296,6 +336,18 @@ FrequencyDomainGIDDecon::FrequencyDomainGIDDecon(const AntelopePf &mdtoplevel)
         mdgid, "ns_gid_residual_noise_ratio_floor", 1.0);
     ValidateNonnegative(ns_residual_noise_ratio_floor,
                         "ns_gid_residual_noise_ratio_floor", base_error);
+    const string candidate_scan_policy =
+        mdgid.is_defined("ns_gid_candidate_scan_policy")
+            ? mdgid.get_string("ns_gid_candidate_scan_policy")
+            : "first_decreasing";
+    if (candidate_scan_policy != "first_decreasing" &&
+        candidate_scan_policy != "all_significant")
+      throw MsPASSError(base_error + "invalid ns_gid_candidate_scan_policy",
+                        ErrorSeverity::Fatal);
+    ns_scan_all_significant_candidates =
+        candidate_scan_policy == "all_significant";
+    ns_save_iteration_history =
+        GetBoolDefault(mdgid, "ns_gid_save_iteration_history", true);
     ns_max_spikes = GetIntDefault(mdgid, "ns_gid_max_spikes", 0);
     if (ns_max_spikes < 0)
       throw MsPASSError(base_error + "ns_gid_max_spikes must be nonnegative",
@@ -358,6 +410,8 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   lag_weight_linf_final = 0.0;
   lag_weight_l2_final = 0.0;
   actual_o_0 = 0;
+  gid_resolution_energy_achieved = 0.0;
+  gid_resolution_support_capped = false;
   gid_leaf_raw_zero_lag_gain = 0.0;
   gid_inverse_domain_amplitude_scale = 0.0;
   adaptive_penalty_last_confidence = 0.0;
@@ -414,6 +468,9 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   ns_final_scan_decision_trial_fractional_improvement = 0.0;
   ns_final_scan_decision = "not_evaluated";
   ns_final_scan_acceptable_candidate_remaining = false;
+  ns_assisted_lag_count = 0;
+  ns_assisted_stop_reason.clear();
+  ns_assisted_acceptances.clear();
   ns_noise_component_rms.clear();
   ns_candidate_lag_history.clear();
   ns_candidate_accepted_history.clear();
@@ -458,9 +515,13 @@ void FrequencyDomainGIDDecon::invalidate_processing_state() {
   group_sparse_lambda_used = 0.0;
   group_sparse_objective_initial = 0.0;
   group_sparse_objective_final = 0.0;
+  group_sparse_proximal_objective = 0.0;
+  group_sparse_relative_duality_gap = 0.0;
+  group_sparse_noise_covariance_segments = 0;
   group_sparse_fractional_improvement_final = 0.0;
   group_sparse_debiased_objective_final = 0.0;
   group_sparse_debiased_fractional_improvement_final = 0.0;
+  group_sparse_refit_attempted = false;
   group_sparse_refit_gram_condition_number = 0.0;
   group_sparse_refit_relative_ridge_beta = 0.0;
   group_sparse_refit_residual_l2_pre = 0.0;
@@ -754,6 +815,18 @@ int FrequencyDomainGIDDecon::load(const CoreSeismogram &draw, TimeWindow dwin,
   return iretn + iretd;
 }
 
+vector<double> FrequencyDomainGIDDecon::group_sparse_lag_times() const {
+  if (d_all.dead() || d_all.npts() <= 0)
+    throw MsPASSError("FrequencyDomainGIDDecon::group_sparse_lag_times: "
+                      "load a valid data window first",
+                      ErrorSeverity::Invalid);
+  const auto window = WindowData(d_all, fftwin);
+  vector<double> times(window.npts());
+  for (size_t i = 0; i < times.size(); ++i)
+    times[i] = window.time(i);
+  return times;
+}
+
 void FrequencyDomainGIDDecon::initialize_inverse_operator() {
   d_decon = WindowData(d_all, fftwin);
   dmatrix uwork(d_decon.u);
@@ -931,12 +1004,60 @@ void FrequencyDomainGIDDecon::initialize_inverse_operator() {
     actual_out = preprocessor->actual_output();
   int prezero_available =
       static_cast<int>(round((-fftwin.start) / d_decon.dt()));
-  int postzero_available = d_decon.npts() - prezero_available - 1;
-  int actual_zero = actual_out.sample_number(0.0);
-  int actual_postzero = actual_out.npts() - actual_zero - 1;
-  if ((actual_out.npts() > d_decon.npts() / 2) ||
-      (actual_zero > prezero_available) ||
-      (actual_postzero > postzero_available)) {
+  const int postzero_available =
+      static_cast<int>(d_decon.npts()) - prezero_available - 1;
+  const int actual_zero = actual_out.sample_number(0.0);
+  const int actual_postzero =
+      static_cast<int>(actual_out.npts()) - actual_zero - 1;
+  const bool noise_stable = decon_type == NS_GID || decon_type == GROUP_SPARSE;
+  const auto square = [](const long double sample) { return sample * sample; };
+  auto squared_energy = [&](const vector<double> &samples) {
+    long double energy = 0.0L;
+    for (const auto x : samples)
+      energy += square(x);
+    return energy;
+  };
+  const long double total = noise_stable ? squared_energy(actual_out.s) : 0.0L;
+  if (noise_stable && (!isfinite(total) || total <= 0.0L))
+    throw MsPASSError("FrequencyDomainGIDDecon: invalid full resolution energy",
+                      ErrorSeverity::Invalid);
+
+  if (gid_resolution_energy > 0.0) {
+    // The ratio is unchanged by the center-sample normalization below.
+    // Grow a centered symmetric subset; both sides must fit at zero lag.
+    const int max_half = min({prezero_available, postzero_available,
+                              actual_zero, actual_postzero});
+    if (max_half < 0)
+      throw MsPASSError(
+          "FrequencyDomainGIDDecon: zero lag is outside resolution support",
+          ErrorSeverity::Invalid);
+    int half = 0;
+    if (gid_resolution_energy == 1.0) {
+      // A rounded energy sum can hide a small nonzero tail. At exactly
+      // one, include every nonzero sample that symmetry and data permit.
+      for (int i = 0; i <= actual_zero + actual_postzero; ++i)
+        if (actual_out.s[i] != 0.0)
+          half = max(half, abs(i - actual_zero));
+      gid_resolution_support_capped = half > max_half;
+      half = min(half, max_half);
+    } else {
+      long double retained = square(actual_out.s[actual_zero]);
+      const long double target = gid_resolution_energy * total;
+      while (half < max_half && retained < target) {
+        ++half;
+        retained += square(actual_out.s[actual_zero - half]) +
+                    square(actual_out.s[actual_zero + half]);
+      }
+      gid_resolution_support_capped = retained < target;
+    }
+    // Slice on integer indices rather than extrapolating or rounding the
+    // source clock a second time. Keep the same normalized FIR dictionary.
+    actual_o_fir.assign(actual_out.s.begin() + actual_zero - half,
+                        actual_out.s.begin() + actual_zero + half + 1);
+    actual_o_0 = half;
+  } else if ((actual_out.npts() > d_decon.npts() / 2) ||
+             (actual_zero > prezero_available) ||
+             (actual_postzero > postzero_available)) {
     TimeWindow compact_kernel(
         max(-2.0, -static_cast<double>(prezero_available) * d_decon.dt()),
         min(2.0, static_cast<double>(postzero_available) * d_decon.dt()));
@@ -945,8 +1066,13 @@ void FrequencyDomainGIDDecon::initialize_inverse_operator() {
         ClipTimeWindowToSeries(actual_out, compact_kernel,
                                "FrequencyDomainGIDDecon"));
   }
-  actual_o_fir = actual_out.s;
-  actual_o_0 = actual_out.sample_number(0.0);
+  if (gid_resolution_energy == 0.0) {
+    actual_o_fir = actual_out.s;
+    actual_o_0 = actual_out.sample_number(0.0);
+  }
+  if (noise_stable)
+    gid_resolution_energy_achieved =
+        static_cast<double>(min(1.0L, squared_energy(actual_o_fir) / total));
   if (actual_o_0 < 0 || actual_o_0 >= static_cast<int>(actual_o_fir.size()))
     throw MsPASSError("FrequencyDomainGIDDecon: actual output zero-lag "
                       "sample is outside kernel",
@@ -993,7 +1119,8 @@ CoreTimeSeries FrequencyDomainGIDDecon::inverse_wavelet(double t0parent) {
   return preprocessor->inverse_wavelet(t0parent);
 }
 
-double FrequencyDomainGIDDecon::compute_ns_peak_threshold() {
+double FrequencyDomainGIDDecon::compute_ns_peak_threshold(
+    GroupSparseNoisePrecision *precision) {
   if (decon_type != NS_GID && decon_type != GROUP_SPARSE)
     return 0.0;
   CoreSeismogram nwork(n);
@@ -1020,6 +1147,8 @@ double FrequencyDomainGIDDecon::compute_ns_peak_threshold() {
   nwork.u = uwork;
   cblas_dscal(3 * nwork.npts(), gid_inverse_domain_amplitude_scale,
               nwork.u.get_address(0, 0), 1);
+  if (precision)
+    precision->estimate(nwork, d_decon.npts(), actual_o_fir);
   vector<double> noise_amps(ThreeCAmplitudes(nwork.u));
   sort(noise_amps.begin(), noise_amps.end());
   if (noise_amps.empty())
@@ -1164,6 +1293,29 @@ void FrequencyDomainGIDDecon::update_lag_weights(
 }
 
 void FrequencyDomainGIDDecon::process() {
+  this->process_with_lag_scales({});
+}
+
+void FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales(
+    const vector<double> &scales) {
+  if (decon_type != GROUP_SPARSE)
+    throw MsPASSError(
+        "FrequencyDomainGIDDecon::process_group_sparse_with_lag_scales: "
+        "requires group_sparse mode", ErrorSeverity::Invalid);
+  this->process_with_lag_scales(scales);
+}
+
+void FrequencyDomainGIDDecon::process_ns_gid_with_signed_support(
+    const vector<double> &evidence) {
+  if (decon_type != NS_GID)
+    throw MsPASSError(
+        "FrequencyDomainGIDDecon::process_ns_gid_with_signed_support requires ns_gid mode",
+        ErrorSeverity::Invalid);
+  this->process_with_lag_scales(evidence);
+}
+
+void FrequencyDomainGIDDecon::process_with_lag_scales(
+    const vector<double> &lag_scales) {
   const string base_error("FrequencyDomainGIDDecon::process: ");
   string process_stage("initialize inverse operator");
   this->invalidate_processing_state();
@@ -1195,9 +1347,23 @@ void FrequencyDomainGIDDecon::process() {
     gid_noise_samples_used = gid_noise_samples_loaded;
     gid_noise_truncated = false;
     this->initialize_inverse_operator();
+    if (decon_type == NS_GID && !lag_scales.empty() &&
+        (lag_scales.size() != static_cast<size_t>(d_decon.npts()) ||
+         any_of(lag_scales.begin(), lag_scales.end(), [](const double value) {
+           return !isfinite(value) || fabs(value) >= 1.0;
+         })))
+      throw MsPASSError(base_error + "NS-GID requires one finite signed evidence "
+                                    "value in (-1, 1) per native sample",
+                        ErrorSeverity::Invalid);
+    GroupSparseNoisePrecision noise_precision;
+    if (group_sparse_noise_covariance && (n.time_is_UTC() || n.endtime() >= 0.0))
+      throw MsPASSError(base_error + "SH/SV covariance requires pre-P relative noise",
+                        ErrorSeverity::Invalid);
     if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
-      process_stage = "compute NS-GID peak threshold";
-      ns_peak_threshold = this->compute_ns_peak_threshold();
+      process_stage = "compute NS-GID peak threshold and optional SH/SV precision";
+      ns_peak_threshold = this->compute_ns_peak_threshold(
+          group_sparse_noise_covariance ? &noise_precision : nullptr);
+      group_sparse_noise_covariance_segments = noise_precision.segments();
       adaptive_penalty_noise_amplitude =
           (ns_noise_amplitude_rms > 0.0) ? ns_noise_amplitude_rms
                                          : ns_peak_threshold;
@@ -1264,6 +1430,7 @@ void FrequencyDomainGIDDecon::process() {
       throw MsPASSError(base_error + "input data residual is zero",
                         ErrorSeverity::Invalid);
     if (decon_type == GROUP_SPARSE) {
+      const bool refit_output = group_sparse_output_mode == "refit";
       process_stage = "group-sparse regularized solve";
       if (ns_peak_threshold <= 0.0)
         ns_peak_threshold = this->compute_ns_peak_threshold();
@@ -1277,8 +1444,11 @@ void FrequencyDomainGIDDecon::process() {
       GroupSparseDeconResult gs = SolveGroupSparseDecon(
           d_decon, actual_o_fir, actual_o_0, group_sparse_lambda_used,
           group_sparse_max_iterations, group_sparse_tolerance,
-          group_sparse_active_threshold, group_sparse_active_threshold_scale,
-          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon");
+          refit_output ? group_sparse_active_threshold : 0.0,
+          refit_output ? group_sparse_active_threshold_scale : 0.0,
+          group_sparse_active_threshold_quantile, "FrequencyDomainGIDDecon",
+          lag_scales, group_sparse_solver,
+          noise_precision.segments() ? &noise_precision : nullptr);
       spikes = gs.spikes;
       iter_count = gs.iterations;
       group_sparse_iterations = gs.iterations;
@@ -1286,27 +1456,32 @@ void FrequencyDomainGIDDecon::process() {
       group_sparse_converged = gs.converged;
       group_sparse_objective_initial = gs.objective_initial;
       group_sparse_objective_final = gs.objective_final;
+      group_sparse_proximal_objective = gs.proximal_objective;
+      group_sparse_relative_duality_gap = gs.relative_duality_gap;
       group_sparse_fractional_improvement_final =
           gs.fractional_improvement_final;
       group_sparse_active_threshold_quantile_value =
           gs.active_threshold_quantile_value;
       group_sparse_active_threshold_used = gs.active_threshold_used;
-      process_stage = "refit group-sparse amplitudes";
-      SpikeRefitDiagnostics refit;
-      RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
-                           ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
-      group_sparse_refit_gram_condition_number = refit.gram_condition_number;
-      group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
-      group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
-      group_sparse_refit_residual_l2_post = refit.residual_l2_post;
-      group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
-      group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
-      group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
-      group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
-      group_sparse_refit_fallback_reason = refit.fallback_reason;
-      spikes.remove_if([this](const ThreeCSpike &spk) {
-        return spk.amp <= group_sparse_active_threshold_used;
-      });
+      if (refit_output) {
+        group_sparse_refit_attempted = true;
+        process_stage = "refit group-sparse amplitudes";
+        SpikeRefitDiagnostics refit;
+        RefitSpikeAmplitudes(spikes, d_decon, actual_o_fir, actual_o_0,
+                             ns_ridge_beta, &refit, 1.0e5, 1.0e-2);
+        group_sparse_refit_gram_condition_number = refit.gram_condition_number;
+        group_sparse_refit_relative_ridge_beta = refit.relative_ridge_beta;
+        group_sparse_refit_residual_l2_pre = refit.residual_l2_pre;
+        group_sparse_refit_residual_l2_post = refit.residual_l2_post;
+        group_sparse_refit_maximum_amplitude_pre = refit.maximum_amplitude_pre;
+        group_sparse_refit_maximum_amplitude_post = refit.maximum_amplitude_post;
+        group_sparse_refit_condition_guard_applied = refit.condition_guard_applied;
+        group_sparse_refit_fallback_to_pre_debias = refit.fallback_to_pre_debias;
+        group_sparse_refit_fallback_reason = refit.fallback_reason;
+        spikes.remove_if([this](const ThreeCSpike &spk) {
+          return spk.amp <= group_sparse_active_threshold_used;
+        });
+      }
       group_sparse_active_groups = static_cast<int>(spikes.size());
       process_stage = "recompute group-sparse final residual";
       r = d_decon;
@@ -1316,11 +1491,16 @@ void FrequencyDomainGIDDecon::process() {
       resid_linf_final = matrix_linf(r.u);
       ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
       group_sparse_debiased_objective_final =
-          GroupSparseObjective(r, spikes, group_sparse_lambda_used);
+          noise_precision.segments()
+              ? gs.objective_final
+              : GroupSparseObjective(r, spikes, group_sparse_lambda_used,
+                                     lag_scales);
       group_sparse_debiased_fractional_improvement_final =
-          (group_sparse_objective_initial -
-           group_sparse_debiased_objective_final) /
-          max(1.0, group_sparse_objective_initial);
+          (group_sparse_objective_initial > 0.0)
+              ? (group_sparse_objective_initial -
+                 group_sparse_debiased_objective_final) /
+                    group_sparse_objective_initial
+              : 0.0;
       if (!lag_weights.empty()) {
         auto lwmax = max_element(lag_weights.begin(), lag_weights.end());
         lag_weight_linf_final = (lwmax != lag_weights.end()) ? *lwmax : 0.0;
@@ -1608,10 +1788,6 @@ void FrequencyDomainGIDDecon::process() {
           accepted = true;
           if (decon_type == NS_GID) {
             ns_candidate_accepted_history.back() = 1;
-            ns_candidate_post_residual_rms_ratio_history.back() =
-                (ns_noise_amplitude_rms > 0.0)
-                    ? EstimateThreeCColumnAmplitudeRMS(r) / ns_noise_amplitude_rms
-                    : 0.0;
             ns_candidate_stop_history.back() = "continue";
             ns_candidate_residual_l2_before_history.back() =
                 resid_l2_before_candidate;
@@ -1627,17 +1803,6 @@ void FrequencyDomainGIDDecon::process() {
               this->update_residual_matrix(*sptr);
             ns_candidate_periodic_refit_applied_history.back() = 1;
             ns_support_dirty = false;
-          }
-          if (decon_type == NS_GID) {
-            const double post_refit_l2 = matrix_l2(r.u);
-            ns_candidate_post_refit_residual_l2_history.back() = post_refit_l2;
-            ns_candidate_state_fractional_improvement_history.back() =
-                (resid_l2_before_candidate - post_refit_l2) / resid_l2_initial;
-            ns_candidate_post_residual_rms_ratio_history.back() =
-                (ns_noise_amplitude_rms > 0.0)
-                    ? EstimateThreeCColumnAmplitudeRMS(r) /
-                          ns_noise_amplitude_rms
-                    : 0.0;
           }
         } else {
           if (!candidate_fractional_gate)
@@ -1669,10 +1834,11 @@ void FrequencyDomainGIDDecon::process() {
             ns_candidate_post_refit_residual_l2_history.back() =
                 resid_l2_before_candidate;
             ns_candidate_state_fractional_improvement_history.back() = 0.0;
-            /* A significant best candidate that reduces the residual but
-             * fails the fractional floor is the stopping decision.  Do not
-             * discard it and let a lower-ranked candidate bypass the floor. */
-            if (ns_found_fractional_floor_rejection)
+            /* Lag-weighted residual peaks need not rank candidates by FIR
+             * residual reduction. A failed trial can certify convergence
+             * only after the eligible scan is exhausted. */
+            if (!ns_scan_all_significant_candidates &&
+                ns_found_fractional_floor_rejection)
               break;
           }
           amps[imax] = 0.0;
@@ -1718,6 +1884,15 @@ void FrequencyDomainGIDDecon::process() {
       const double state_improvement =
           (resid_l2_prev - resid_l2_final) / resid_l2_initial;
       ns_fractional_improvement_state_final = state_improvement;
+      if (decon_type == NS_GID) {
+        ns_candidate_post_refit_residual_l2_history.back() = resid_l2_final;
+        ns_candidate_state_fractional_improvement_history.back() =
+            state_improvement;
+        ns_candidate_post_residual_rms_ratio_history.back() =
+            (ns_noise_amplitude_rms > 0.0)
+                ? ns_residual_rms_final / ns_noise_amplitude_rms
+                : 0.0;
+      }
       resid_l2_prev = resid_l2_final;
       if (decon_type == NS_GID && ns_noise_amplitude_rms > 0.0 &&
           (ns_residual_rms_final / ns_noise_amplitude_rms) <=
@@ -1795,6 +1970,7 @@ void FrequencyDomainGIDDecon::process() {
     resid_l2_final = matrix_l2(r.u);
     resid_linf_final = matrix_linf(r.u);
     ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
+    vector<int> final_candidates;
     if (decon_type == NS_GID) {
       ns_final_scan_max_raw_candidate_amplitude = 0.0;
       ns_final_scan_max_raw_candidate_significance = 0.0;
@@ -1842,7 +2018,7 @@ void FrequencyDomainGIDDecon::process() {
               ? ns_final_scan_existing_support_max_raw_amplitude /
                     ns_peak_threshold
               : 0.0;
-      const vector<int> final_candidates = OrderedNoiseSignificantGIDCandidates(
+      final_candidates = OrderedNoiseSignificantGIDCandidates(
           r.u, lag_weights, active_lags, ns_peak_threshold);
       ns_final_scan_significant_candidate_count =
           static_cast<int>(final_candidates.size());
@@ -1852,10 +2028,6 @@ void FrequencyDomainGIDDecon::process() {
               : 0.0;
       ns_final_scan_raw_significant_candidate_remaining =
           !final_candidates.empty();
-      if (!final_candidates.empty()) {
-        /* Ordered score and raw-amplitude QC are deliberately distinct. */
-        (void)final_candidates.front();
-      }
       for (size_t i = ns_candidate_accepted_history.size(); i-- > 0;) {
         if (ns_candidate_accepted_history[i] != 0) {
           ns_candidate_post_refit_residual_l2_history[i] = resid_l2_final;
@@ -1928,16 +2100,8 @@ void FrequencyDomainGIDDecon::process() {
         !ns_final_noise_floor && !ns_final_residual_ratio_floor &&
         iter_count < iter_max &&
         (ns_max_spikes <= 0 || static_cast<int>(spikes.size()) < ns_max_spikes)) {
-      vector<int> active_lags;
-      active_lags.reserve(spikes.size());
-      for (const auto &spike : spikes)
-        active_lags.push_back(spike.col);
-      const vector<int> candidates = OrderedNoiseSignificantGIDCandidates(
-          r.u, lag_weights, active_lags, ns_peak_threshold);
-      for (const int lag : candidates) {
-        /* Match the main loop: nonfinite and nondecreasing trials can be
-         * skipped, but the first decreasing sub-floor candidate is the
-         * terminal decision and cannot be bypassed by a lower-ranked lag. */
+      for (const int lag : final_candidates) {
+        // Apply the same pre-commit decision on the refitted residual.
         ThreeCSpike audit_spike(r.u, lag);
         this->rescale_spike(audit_spike);
         const double trial_l2 = trial_residual_l2(
@@ -1953,18 +2117,23 @@ void FrequencyDomainGIDDecon::process() {
         }
         if (!isfinite(trial_l2) || trial_l2 >= resid_l2_final)
           continue;
-        if (isfinite(improvement) &&
-            improvement > residual_improvement_floor) {
+        const bool clears_floor = isfinite(improvement) &&
+                                  improvement > residual_improvement_floor;
+        if (clears_floor) {
           ++ns_final_scan_global_acceptable_candidate_count;
           ns_final_scan_acceptable_candidate_remaining = true;
         }
-        if (!ns_audit_has_decreasing_trial) {
+        // In all_significant mode the first admissible candidate decides
+        // whether to resume. Keep the first decreasing failure for QC if
+        // every trial fails. The best trial is recorded independently.
+        if (!ns_audit_has_decreasing_trial ||
+            (ns_scan_all_significant_candidates && clears_floor &&
+             !ns_resume_after_refit)) {
           ns_audit_has_decreasing_trial = true;
           ns_final_scan_decision_candidate_lag = lag;
           ns_final_scan_decision_trial_residual_l2 = trial_l2;
           ns_final_scan_decision_trial_fractional_improvement = improvement;
-          if (isfinite(improvement) &&
-              improvement > residual_improvement_floor) {
+          if (clears_floor) {
             ns_final_scan_decision = "resume";
             ns_resume_after_refit = true;
           } else {
@@ -1972,7 +2141,7 @@ void FrequencyDomainGIDDecon::process() {
           }
         }
       }
-      if (!ns_resume_after_refit && candidates.empty()) {
+      if (!ns_resume_after_refit && final_candidates.empty()) {
         ns_stop_reason = "candidate_not_significant";
         ns_converged = true;
         gid_stop_reason = ns_stop_reason;
@@ -1996,6 +2165,10 @@ void FrequencyDomainGIDDecon::process() {
     }
     break;
     } /* refit-aware NS-GID epoch */
+    if (decon_type == NS_GID && !lag_scales.empty()) {
+      process_stage = "scan the independently supported NS-GID lags";
+      this->run_ns_gid_assisted_scan(lag_scales);
+    }
     processed = true;
   } catch (const MsPASSError &err) {
     throw MsPASSError(base_error + "failed during " + process_stage + "\n" +
@@ -2004,6 +2177,135 @@ void FrequencyDomainGIDDecon::process() {
   } catch (...) {
     throw;
   };
+}
+
+void FrequencyDomainGIDDecon::run_ns_gid_assisted_scan(
+    const vector<double> &evidence) {
+  const int last = r.npts() - static_cast<int>(actual_o_fir.size()) + actual_o_0;
+  vector<int> supported;
+  for (int lag = actual_o_0; lag <= last; ++lag)
+    if (evidence[lag] != 0.0)
+      supported.push_back(lag);
+  if (supported.empty())
+    return;
+
+  ns_assisted_lag_count = static_cast<int>(supported.size());
+  constexpr int sv = 1;
+  const double noise_rms = ns_noise_component_rms[sv];
+  if (!isfinite(noise_rms) || noise_rms <= 0.0) {
+    ns_assisted_stop_reason = "unavailable_sv_noise";
+    return;
+  }
+  const double column_norm =
+      cblas_dnrm2(actual_o_fir.size(), actual_o_fir.data(), 1);
+  if (!isfinite(column_norm) || column_norm <= 0.0)
+    throw MsPASSError("NS-GID assisted scanning requires a nonzero native FIR column",
+                      ErrorSeverity::Invalid);
+
+  vector<bool> active(r.npts(), false);
+  for (const auto &spike : spikes)
+    active[spike.col] = true;
+  vector<int> acceptance_index(r.npts(), -1);
+  const auto signed_amplitude = [&](const int lag, const double value) {
+    return copysign(1.0, evidence[lag]) * value;
+  };
+  const auto scale = [&](const int lag) { return 1.0 - fabs(evidence[lag]); };
+  const auto threshold = [&](const int lag) {
+    return max(noise_rms, scale(lag) * ns_peak_threshold);
+  };
+  const auto sv_l2 = [&] {
+    return cblas_dnrm2(r.npts(), r.u.get_address(sv, 0), 3);
+  };
+
+  // The whole-record floors stopped the nominal scan. Its dictionary and
+  // refitted residual are unchanged, and only signed supported lags may
+  // compete now. Keep the empirical gate in the same units as the residual.
+  ns_assisted_stop_reason = "no_acceptable_supported_candidate";
+  while (iter_count < iter_max &&
+         (ns_max_spikes == 0 || static_cast<int>(spikes.size()) < ns_max_spikes)) {
+    vector<pair<int, double>> candidates;
+    for (const int lag : supported) {
+      if (active[lag] || lag_weights[lag] <= 0.0 ||
+          signed_amplitude(lag, r.u(sv, lag)) < threshold(lag))
+        continue;
+      const double projection = signed_amplitude(
+          lag, FIRDataOverlap(actual_o_fir, r, sv, lag - actual_o_0)) / column_norm;
+      if (isfinite(projection) && projection > 0.0)
+        candidates.emplace_back(lag, projection * lag_weights[lag]);
+    }
+    stable_sort(candidates.begin(), candidates.end(),
+                [](const auto &a, const auto &b) { return a.second > b.second; });
+    const double before = resid_l2_final;
+    const double sv_before = sv_l2();
+    bool accepted = false;
+    for (const auto &candidate : candidates) {
+      const int lag = candidate.first;
+      const double floor = scale(lag) * residual_improvement_floor;
+      const double amplitude = r.u(sv, lag);
+      ThreeCSpike spike(r.u, lag);
+      this->rescale_spike(spike);
+      const auto improves = [&](const double value) {
+        return isfinite(value) && value < before &&
+               (before - value) / resid_l2_initial > floor;
+      };
+      const double trial = trial_residual_l2(r.u, before, spike, actual_o_fir,
+                                             actual_o_0);
+      if (!improves(trial) || signed_amplitude(lag, spike.u[sv]) <= 0.0)
+        continue;
+
+      auto fitted_spikes = spikes;
+      fitted_spikes.push_back(spike);
+      RefitSpikeAmplitudes(fitted_spikes, d_decon, actual_o_fir, actual_o_0,
+                           ns_ridge_beta);
+      const auto reversed = [&](const ThreeCSpike &fitted) {
+        const int col = fitted.col;
+        return (col == lag || acceptance_index[col] >= 0) &&
+               !(signed_amplitude(col, fitted.u[sv]) > 0.0);
+      };
+      if (any_of(fitted_spikes.begin(), fitted_spikes.end(), reversed))
+        continue;
+      const CoreSeismogram saved_residual(r);
+      r = d_decon;
+      for (const auto &fitted_spike : fitted_spikes)
+        this->update_residual_matrix(fitted_spike);
+      const double fitted = matrix_l2(r.u);
+      const double sv_fitted = sv_l2();
+      if (!improves(fitted) || !(sv_fitted < sv_before)) {
+        r = saved_residual;
+        continue;
+      }
+
+      spikes.swap(fitted_spikes);
+      active[lag] = true;
+      this->update_lag_weights(lag, spike.amp);
+      ++iter_count;
+      resid_l2_final = fitted;
+      resid_linf_final = matrix_linf(r.u);
+      ns_residual_rms_final = EstimateThreeCColumnAmplitudeRMS(r);
+      acceptance_index[lag] = static_cast<int>(ns_assisted_acceptances.size());
+      ns_assisted_acceptances.push_back(
+          {lag, evidence[lag], scale(lag), amplitude, threshold(lag), before,
+           trial, fitted, sv_before, sv_fitted, 0.0});
+      // Later refits are permitted to update earlier coefficient magnitudes,
+      // subject to the same signed constraints. Report final coefficients.
+      for (const auto &fitted_spike : spikes)
+        if (const int index = acceptance_index[fitted_spike.col]; index >= 0)
+          ns_assisted_acceptances[index].sv_coefficient = fitted_spike.u[sv];
+      accepted = true;
+      break;
+    }
+    if (!accepted)
+      break;
+  }
+  if (iter_count >= iter_max)
+    ns_assisted_stop_reason = "max_iterations";
+  else if (ns_max_spikes > 0 && static_cast<int>(spikes.size()) >= ns_max_spikes)
+    ns_assisted_stop_reason = "max_spikes";
+  if (!ns_assisted_acceptances.empty()) {
+    lag_weight_linf_final = *max_element(lag_weights.begin(), lag_weights.end());
+    lag_weight_l2_final =
+        cblas_dnrm2(lag_weights.size(), lag_weights.data(), 1);
+  }
 }
 
 CoreSeismogram FrequencyDomainGIDDecon::sparse_output() {
@@ -2293,6 +2595,17 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
    * explicit for consumers that compare engines. */
   md.put("gid_actual_o_fir_zero_lag_normalized",
          processed && !actual_o_fir.empty());
+  if (decon_type == NS_GID || decon_type == GROUP_SPARSE) {
+    md.put("gid_resolution_energy", gid_resolution_energy);
+    md.put("gid_resolution_energy_achieved", gid_resolution_energy_achieved);
+    md.put("gid_resolution_support_capped", gid_resolution_support_capped);
+    if (processed && !actual_o_fir.empty()) {
+      const int last = static_cast<int>(d_decon.npts()) -
+                       static_cast<int>(actual_o_fir.size()) + actual_o_0;
+      md.put("gid_resolution_valid_lag_start_time", d_decon.time(actual_o_0));
+      md.put("gid_resolution_valid_lag_end_time", d_decon.time(last));
+    }
+  }
   if (decon_type == GROUP_SPARSE) {
     md.put("group_sparse_enabled", true);
     const int valid_start = actual_o_0;
@@ -2313,6 +2626,19 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_boundary_candidates_rejected",
            max(0, static_cast<int>(d_decon.npts()) - valid_count));
     md.put("group_sparse_inverse_operator", string("ns_gid"));
+    md.put("group_sparse_output_mode", group_sparse_output_mode);
+    md.put("group_sparse_noise_covariance_requested", group_sparse_noise_covariance);
+    md.put("group_sparse_noise_covariance_applied",
+           group_sparse_noise_covariance_segments > 0);
+    md.put("group_sparse_noise_covariance_segments",
+           group_sparse_noise_covariance_segments);
+    md.put("group_sparse_refit_attempted", group_sparse_refit_attempted);
+    const bool accelerated = group_sparse_solver == GroupSparseSolver::FISTA;
+    md.put("group_sparse_solver", string(accelerated ? "fista" : "ista"));
+    md.put("group_sparse_stopping_policy",
+           string(!accelerated ? "relative_objective_decrease"
+                  : (group_sparse_lambda_used > 0.0 ? "relative_duality_gap"
+                                                    : "relative_stationarity")));
     md.put("group_sparse_lambda_requested", group_sparse_lambda);
     md.put("group_sparse_lambda_scale", group_sparse_lambda_scale);
     md.put("group_sparse_lambda_used", group_sparse_lambda_used);
@@ -2332,6 +2658,8 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
     md.put("group_sparse_active_groups", group_sparse_active_groups);
     md.put("group_sparse_objective_initial", group_sparse_objective_initial);
     md.put("group_sparse_objective_final", group_sparse_objective_final);
+    md.put("group_sparse_proximal_objective", group_sparse_proximal_objective);
+    md.put("group_sparse_relative_duality_gap", group_sparse_relative_duality_gap);
     md.put("group_sparse_fractional_improvement_final",
            group_sparse_fractional_improvement_final);
     md.put("group_sparse_refit_gram_condition_number",
@@ -2396,6 +2724,14 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
              nsmd.get_double("ns_gid_gain_max_requested"));
       md.put("group_sparse_inverse_gain_max_actual",
              nsmd.get_double("ns_gid_gain_max_actual"));
+      md.put("group_sparse_inverse_relative_limits",
+             nsmd.get_bool("ns_gid_relative_limits"));
+      if (nsmd.is_defined("ns_gid_gain_max_effective")) {
+        md.put("group_sparse_inverse_gain_max_effective",
+               nsmd.get_double("ns_gid_gain_max_effective"));
+        md.put("group_sparse_inverse_noise_floor_effective",
+               nsmd.get_double("ns_gid_noise_floor_effective"));
+      }
       md.put("group_sparse_inverse_mu_min", nsmd.get_double("ns_gid_mu_min"));
       md.put("group_sparse_inverse_alpha", nsmd.get_double("ns_gid_alpha"));
       md.put("group_sparse_inverse_noise_amplification",
@@ -2416,10 +2752,49 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
   }
   if (decon_type == NS_GID) {
     md.put("ns_gid_enabled", true);
-    md.put("ns_gid_stop_reason", ns_stop_reason);
+    if (ns_assisted_lag_count > 0) {
+      md.put("ns_gid_assisted_supported_lags", ns_assisted_lag_count);
+      md.put("ns_gid_assisted_stop_reason", ns_assisted_stop_reason);
+      md.put("ns_gid_assisted_number_spikes",
+             static_cast<int>(ns_assisted_acceptances.size()));
+      for (size_t i = 0; i < ns_assisted_acceptances.size(); ++i) {
+        const auto &acceptance = ns_assisted_acceptances[i];
+        const string prefix = "ns_gid_assisted_" + to_string(i) + "_";
+        md.put(prefix + "lag_time", r.time(acceptance.lag));
+        md.put(prefix + "evidence", acceptance.evidence);
+        md.put(prefix + "scale", acceptance.scale);
+        md.put(prefix + "amplitude", acceptance.amplitude);
+        md.put(prefix + "threshold", acceptance.threshold);
+        md.put(prefix + "residual_l2_before", acceptance.l2_before);
+        md.put(prefix + "trial_l2", acceptance.trial_l2);
+        md.put(prefix + "post_refit_l2", acceptance.fitted_l2);
+        md.put(prefix + "sv_l2_before", acceptance.sv_l2_before);
+        md.put(prefix + "sv_post_refit_l2", acceptance.sv_l2_fitted);
+        md.put(prefix + "sv_coefficient", acceptance.sv_coefficient);
+      }
+    }
+    md.put("ns_gid_candidate_scan_policy",
+           string(ns_scan_all_significant_candidates ? "all_significant"
+                                                     : "first_decreasing"));
+    // Candidate history covers the nominal search. The overall stop reason
+    // must also account for caps reached by the subsequent supported search.
+    const bool capped = !ns_assisted_acceptances.empty() &&
+                        (ns_assisted_stop_reason == "max_iterations" ||
+                         ns_assisted_stop_reason == "max_spikes");
+    if (ns_assisted_lag_count > 0) {
+      md.put("ns_gid_local_stop_reason", ns_stop_reason);
+      md.put("ns_gid_local_iterations",
+             iter_count - static_cast<int>(ns_assisted_acceptances.size()));
+    }
+    if (capped) {
+      md.put("gid_stop_reason", ns_assisted_stop_reason);
+      md.put("gid_converged", ns_assisted_stop_reason == "max_spikes");
+    }
+    md.put("ns_gid_stop_reason", capped ? ns_assisted_stop_reason : ns_stop_reason);
     md.put("ns_gid_provisional_stop_reason_before_final_refit",
            ns_provisional_stop_reason_before_final_refit);
-    md.put("ns_gid_converged", ns_converged);
+    md.put("ns_gid_converged",
+           capped ? ns_assisted_stop_reason == "max_spikes" : ns_converged);
     md.put("ns_gid_iterations", iter_count);
     md.put("ns_gid_number_spikes", static_cast<int>(spikes.size()));
     md.put("ns_gid_peak_threshold", ns_peak_threshold);
@@ -2514,7 +2889,10 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
            ns_initial_stationary_null_search_lag_count);
     md.put("ns_gid_initial_stationary_null_expected_noise_exceedances",
            ns_initial_stationary_null_expected_noise_exceedances);
-    for (size_t i = 0; i < ns_candidate_lag_history.size(); ++i) {
+    md.put("ns_gid_save_iteration_history", ns_save_iteration_history);
+    const size_t history_entries =
+        ns_save_iteration_history ? ns_candidate_lag_history.size() : 0;
+    for (size_t i = 0; i < history_entries; ++i) {
       const string prefix("ns_gid_iteration_" + to_string(i) + "_");
       md.put(prefix + "candidate_lag_samples", ns_candidate_lag_history[i]);
       md.put(prefix + "candidate_lag_time", ns_candidate_lag_time_history[i]);
@@ -2606,6 +2984,14 @@ Metadata FrequencyDomainGIDDecon::QCMetrics() {
              nsmd.get_double("ns_gid_gain_max_requested"));
       md.put("ns_gid_gain_max_actual",
              nsmd.get_double("ns_gid_gain_max_actual"));
+      md.put("ns_gid_relative_limits",
+             nsmd.get_bool("ns_gid_relative_limits"));
+      if (nsmd.is_defined("ns_gid_gain_max_effective")) {
+        md.put("ns_gid_gain_max_effective",
+               nsmd.get_double("ns_gid_gain_max_effective"));
+        md.put("ns_gid_noise_floor_effective",
+               nsmd.get_double("ns_gid_noise_floor_effective"));
+      }
       md.put("ns_gid_mu_min", nsmd.get_double("ns_gid_mu_min"));
       md.put("ns_gid_alpha", nsmd.get_double("ns_gid_alpha"));
       md.put("ns_gid_noise_amplification",

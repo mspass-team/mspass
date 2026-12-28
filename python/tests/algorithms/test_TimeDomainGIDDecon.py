@@ -2236,6 +2236,12 @@ def _assert_group_sparse_qc(qc):
         qc["gid_actual_o_fir_npts"] - 1
     )
     assert qc["group_sparse_objective_final"] <= qc["group_sparse_objective_initial"]
+    assert 0.0 <= qc["group_sparse_relative_duality_gap"] <= 1.0
+    assert (
+        0.0
+        <= qc["group_sparse_proximal_objective"]
+        <= qc["group_sparse_objective_initial"]
+    )
     assert qc["group_sparse_fractional_improvement_final"] >= 0.0
     assert np.isfinite(qc["group_sparse_debiased_objective_final"])
     assert np.isfinite(qc["group_sparse_debiased_fractional_improvement_final"])
@@ -3264,20 +3270,17 @@ def test_TimeDomainGIDDecon_binding_and_wrapper():
         float(np.linalg.norm(lag_weights))
     )
 
-    # This broad multi-arrival synthetic is a wrapper smoke test.  Strict
-    # vector-ratio validation is done below with the isolated single-spike
-    # synthetic, where the peak sample is mathematically unambiguous.
-    zrf = ExtractComponent(rf, 2)
-    peak_sample = int(np.argmax(np.abs(zrf.data)))
-    assert signal_window.start <= zrf.time(peak_sample) <= signal_window.end
-    assert np.isclose(
-        rf.data[0, peak_sample] / rf.data[2, peak_sample], -0.1, atol=2.0e-3
-    )
-    assert np.isclose(
-        rf.data[1, peak_sample] / rf.data[2, peak_sample],
-        10.0 / 150.0,
-        atol=1.0e-2,
-    )
+    # The longer output wavelet mixes nearby phases. Test the native RF
+    # against convolution on its exact clock.
+    sparse = engine.sparse_output()
+    pulse = np.asarray(output_shaping_wavelet.data)
+    origin = sparse.t0 + output_shaping_wavelet.t0
+    first = int(round((rf.t0 - origin) / rf.dt))
+    expected = [
+        np.convolve(component, pulse)[first : first + rf.npts]
+        for component in np.asarray(sparse.data)
+    ]
+    np.testing.assert_allclose(np.asarray(rf.data), expected, atol=1e-14)
 
 
 def test_TimeDomainGIDDecon_long_analysis_uses_short_wavelet_and_full_noise(tmp_path):

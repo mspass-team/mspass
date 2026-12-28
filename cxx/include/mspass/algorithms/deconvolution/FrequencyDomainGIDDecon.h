@@ -19,6 +19,8 @@
 #include <vector>
 
 namespace mspass::algorithms::deconvolution {
+enum class GroupSparseSolver;
+class GroupSparseNoisePrecision;
 /*! \brief Frequency-domain generalized iterative deconvolution.
 
 This engine shares the sparse GID iteration semantics of TimeDomainGIDDecon
@@ -27,6 +29,11 @@ requires both a loaded signal window and residual-domain noise window.  External
 PowerSpectrum noise is accepted by ns_gid and group_sparse because both use
 NS-GID inverse-operator regularization; it does not replace load(d, dwin, nwin)
 or loadnoise(d, nwin).
+
+For group_sparse, the optional constructor parameter group_sparse_output_mode
+defaults to refit.  Setting it to penalized emits all nonzero valid proximal
+groups with their penalized amplitudes and bypasses the additional support
+threshold and amplitude refit.
 */
 class FrequencyDomainGIDDecon : public ScalarDecon {
 public:
@@ -107,6 +114,10 @@ public:
   void clear_external_wavelet();
   /*! Clear externally loaded noise or noise spectrum and invalidate state. */
   void clear_external_noise();
+  /*! Return the physical spike lag in seconds for every deconvolution sample
+   * of the loaded record. The FIR support rule still masks edge samples.
+   */
+  std::vector<double> group_sparse_lag_times() const;
   /*! Return the configured deconvolution-window start time. */
   double deconvolution_window_start() const { return this->fftwin.start; };
   /*! Return the configured deconvolution-window end time. */
@@ -179,7 +190,19 @@ public:
   estimate.  The method resets prior processed products before computing a new
   inverse operator, sparse spike train, and QC state.
   */
-  void process();
+  void process() override;
+  /*! Process the loaded record with positive, sample-indexed group penalties.
+   * The scales apply to this call only. Use group_sparse_lag_times to obtain
+   * the input clock. The convolution dictionary and base lambda stay fixed.
+   */
+  void process_group_sparse_with_lag_scales(const std::vector<double> &scales);
+  /*! Run ordinary NS-GID, then test lags with independent signed SV
+   * evidence. Evidence is indexed by ns_gid_lag_times() and lies in (-1, 1);
+   * zero is neutral, the sign gives the expected SV polarity, and
+   * 1-abs(evidence) scales the local threshold. Evidence applies to this call.
+   */
+  void process_ns_gid_with_signed_support(const std::vector<double> &evidence);
+  std::vector<double> ns_gid_lag_times() const { return group_sparse_lag_times(); }
   /*! \brief Return the shaped deconvolution result.
 
   The sparse output is convolved with the configured shaping wavelet and
@@ -208,6 +231,16 @@ public:
   mspass::utility::Metadata QCMetrics();
 
 private:
+  void process_with_lag_scales(const std::vector<double> &lag_scales);
+  void run_ns_gid_assisted_scan(const std::vector<double> &evidence);
+  struct NSGIDAssistedAcceptance {
+    int lag;
+    double evidence, scale, amplitude, threshold, l2_before, trial_l2,
+        fitted_l2, sv_l2_before, sv_l2_fitted, sv_coefficient;
+  };
+  int ns_assisted_lag_count{0};
+  std::string ns_assisted_stop_reason;
+  std::vector<NSGIDAssistedAcceptance> ns_assisted_acceptances;
   mspass::seismic::CoreSeismogram d_all, d_decon, r, n;
   mspass::algorithms::TimeWindow dwin, outputwin, nwin, fftwin, waveletwin;
   int inverse_operator_nfft;
@@ -217,6 +250,8 @@ private:
   double target_dt;
   int ndwin, nnwin, noise_component;
   int actual_o_0, iter_count, iter_max;
+  double gid_resolution_energy, gid_resolution_energy_achieved;
+  bool gid_resolution_support_capped;
   double residual_ratio_floor, residual_improvement_floor;
   double resid_l2_initial, resid_l2_prev, resid_l2_final;
   double resid_linf_initial, resid_linf_final;
@@ -316,6 +351,7 @@ private:
   double ns_fractional_improvement_final,
       ns_fractional_improvement_state_final, ns_ridge_beta;
   int ns_max_spikes, ns_refit_interval;
+  bool ns_scan_all_significant_candidates, ns_save_iteration_history;
   /* Audit post-refit terminal scans and any continuation they unlock. */
   int ns_refit_epochs, ns_refit_resume_count;
   bool ns_use_empirical_noise_threshold, ns_converged;
@@ -333,6 +369,10 @@ private:
   double adaptive_penalty_noise_amplitude;
   double adaptive_penalty_memory_linf;
   double adaptive_penalty_memory_l2;
+  std::string group_sparse_output_mode;
+  bool group_sparse_noise_covariance;
+  int group_sparse_noise_covariance_segments;
+  GroupSparseSolver group_sparse_solver;
   double group_sparse_lambda, group_sparse_lambda_scale;
   double group_sparse_lambda_used, group_sparse_tolerance;
   double group_sparse_active_threshold, group_sparse_active_threshold_scale;
@@ -340,6 +380,7 @@ private:
   double group_sparse_active_threshold_quantile_value;
   double group_sparse_active_threshold_used;
   double group_sparse_objective_initial, group_sparse_objective_final;
+  double group_sparse_proximal_objective, group_sparse_relative_duality_gap;
   double group_sparse_fractional_improvement_final;
   double group_sparse_debiased_objective_final;
   double group_sparse_debiased_fractional_improvement_final;
@@ -351,7 +392,7 @@ private:
   int group_sparse_max_iterations, group_sparse_iterations;
   int group_sparse_active_groups;
   bool group_sparse_converged, group_sparse_refit_condition_guard_applied;
-  bool group_sparse_refit_fallback_to_pre_debias;
+  bool group_sparse_refit_attempted, group_sparse_refit_fallback_to_pre_debias;
   std::string group_sparse_refit_fallback_reason;
 
   void initialize_inverse_operator();
@@ -360,7 +401,7 @@ private:
                                     const int wavelet_npts,
                                     const int noise_npts);
   int actual_inverse_operator_size() const;
-  double compute_ns_peak_threshold();
+  double compute_ns_peak_threshold(GroupSparseNoisePrecision *precision = nullptr);
   void rescale_spike(ThreeCSpike &spk);
   void update_residual_matrix(const ThreeCSpike &spk);
   void update_lag_weights(const int col, const double candidate_amplitude);

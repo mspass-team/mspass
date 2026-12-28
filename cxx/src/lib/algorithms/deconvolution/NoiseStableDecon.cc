@@ -35,7 +35,7 @@ NoiseStableDecon::NoiseStableDecon()
       noise_floor(1.0e-12), gain_max(1.0e3), snr_taper_low(1.0),
       snr_taper_high(3.0), use_reliability_taper(false),
       noise_vector_loaded(false), noise_spectrum_loaded(false),
-      processed(false), max_gain_actual(0.0), noise_amplification(0.0),
+      processed(false), use_relative_limits(false), max_gain_actual(0.0), noise_amplification(0.0),
       effective_bandwidth_fraction(0.0) {}
 
 NoiseStableDecon::NoiseStableDecon(const Metadata &md)
@@ -73,6 +73,7 @@ int NoiseStableDecon::read_metadata(const Metadata &md) {
   snr_taper_high = get_double_default(md, "ns_gid_snr_taper_high", 3.0);
   use_reliability_taper =
       get_bool_default(md, "ns_gid_use_reliability_taper", false);
+  use_relative_limits = get_bool_default(md, "ns_gid_relative_limits", false);
   if (mu_min <= 0.0)
     throw MsPASSError(base_error + "ns_gid_mu_min must be positive",
                       ErrorSeverity::Fatal);
@@ -147,7 +148,12 @@ vector<double> NoiseStableDecon::noise_power_spectrum(const double dt) {
   if (noise_spectrum_loaded) {
     for (int k = 0; k < nfft; ++k) {
       double f = folded_frequency(k, nfft, dt);
-      pn[k] = max(0.0, noise_spectrum.power(f));
+      const double power = noise_spectrum.power(f);
+      if (use_relative_limits && (!isfinite(power) || power < 0.0))
+        throw MsPASSError("NoiseStableDecon: external noise power must be "
+                          "finite and nonnegative",
+                          ErrorSeverity::Invalid);
+      pn[k] = max(0.0, power);
     }
   } else if (noise_vector_loaded && !noise.empty()) {
     vector<double> noise_padded(noise);
@@ -201,23 +207,40 @@ void NoiseStableDecon::process() {
   for (int k = 0; k < nfft; ++k)
     spectral_power_peak = max(spectral_power_peak, norm(s_fft[k]));
   const double mu_floor = mu_min * spectral_power_peak;
+  effective_noise_floor = noise_floor;
+  effective_gain_cap = gain_max;
+  if (use_relative_limits) {
+    // Source and noise power, including a supplied spectrum, are in the
+    // same input amplitude units. Convert the two configured limits to
+    // those units before designing the inverse. The returned G is still
+    // a physical inverse to apply equally to data and pre-P noise.
+    effective_noise_floor *= spectral_power_peak;
+    effective_gain_cap /= sqrt(spectral_power_peak);
+    if (!isfinite(mu_floor) || mu_floor <= 0.0 ||
+        !isfinite(effective_noise_floor) || effective_noise_floor <= 0.0 ||
+        !isfinite(effective_gain_cap) || effective_gain_cap <= 0.0 ||
+        any_of(pn.begin(), pn.end(), [](double p) { return !isfinite(p); }))
+      throw MsPASSError(base_error + "source peak power does not define "
+                        "finite relative inverse limits or noise power",
+                        ErrorSeverity::Invalid);
+  }
   int usable_bins = 0;
   for (int k = 0; k < nfft; ++k) {
     Complex64 s = s_fft[k];
     double absS2 = norm(s);
     double absS = sqrt(absS2);
-    double snr = absS2 / (pn[k] + noise_floor);
+    double snr = absS2 / (pn[k] + effective_noise_floor);
     double mu_noise = alpha * absS2 / (snr + 1.0e-12);
-    double mu_gain = max(0.0, absS / gain_max - absS2);
+    double mu_gain = max(0.0, absS / effective_gain_cap - absS2);
     double mu = max({mu_floor, mu_noise, mu_gain});
     double b = this->reliability_taper(snr);
     Complex64 g(0.0, 0.0);
     if ((absS2 + mu) > 0.0)
       g = b * conj(s) / (absS2 + mu);
     double gain = abs(g);
-    if (gain > gain_max) {
-      g *= gain_max / gain;
-      gain = gain_max;
+    if (gain > effective_gain_cap) {
+      g *= effective_gain_cap / gain;
+      gain = effective_gain_cap;
     }
     double *ptr = winv.ptr(k);
     ptr[0] = g.real();
@@ -293,6 +316,13 @@ Metadata NoiseStableDecon::QCMetrics() {
   md.put("decon_operator_sample_shift", sample_shift);
   md.put("ns_gid_gain_max_requested", gain_max);
   md.put("ns_gid_gain_max_actual", max_gain_actual);
+  md.put("ns_gid_relative_limits", use_relative_limits);
+  // Requested means the configured cap; the two effective bounds are
+  // the processed operator's cap and floor in its physical input units.
+  if (processed) {
+    md.put("ns_gid_gain_max_effective", effective_gain_cap);
+    md.put("ns_gid_noise_floor_effective", effective_noise_floor);
+  }
   md.put("ns_gid_mu_min", mu_min);
   md.put("ns_gid_alpha", alpha);
   md.put("ns_gid_noise_amplification", noise_amplification);

@@ -60,6 +60,14 @@ RFDECON_PRESET_FILES = {
 }
 
 
+_FREQUENCY_DOMAIN_GID_PRESETS = {
+    "mtz_ns_gid_matched": ("RFdeconGIDMTZNSMatched.pf", "ns_gid"),
+    "mtz_group_sparse_matched": ("RFdeconGIDMTZGSMatched.pf", "group_sparse"),
+    "mtz_ns_gid_80s": ("RFdeconGIDMTZNS80.pf", "ns_gid"),
+    "mtz_group_sparse_65s": ("RFdeconGIDMTZGS65.pf", "group_sparse"),
+}
+
+
 def _resolve_scalar_preset(preset):
     try:
         return RFDECON_PRESET_FILES[preset]
@@ -342,7 +350,9 @@ def _find_pf_branch_line_range(lines, branch_name, context):
     )
 
 
-def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
+def _replace_pf_scalar_in_branch(
+    text, branch_name, key, value, context, *, allow_insert=False
+):
     lines = text.splitlines()
     start, end = _find_pf_branch_line_range(lines, branch_name, context)
     key_pattern = re.compile(r"^(\s*)" + re.escape(key) + r"\s+\S+(\s*(#.*)?)$")
@@ -354,6 +364,10 @@ def _replace_pf_scalar_in_branch(text, branch_name, key, value, context):
             matches.append((i, match))
         depth += lines[i].count("{")
         depth -= lines[i].count("}")
+    if not matches and allow_insert:
+        indent = re.match(r"\s*", lines[start]).group() + "    "
+        lines.insert(start + 1, f"{indent}{key} {_format_pf_value(value)}")
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
     if len(matches) != 1:
         raise MsPASSError(
             f"{context}: expected one scalar key {key!r} in {branch_name!r}, "
@@ -460,7 +474,18 @@ def make_gid_pf_text(
     branch_name = _gid_branch_name(canonical_alg)
     context = f"make_gid_pf_text({canonical_alg})"
     for key, value in overrides.items():
-        text = _replace_pf_scalar_in_branch(text, branch_name, key, value, context)
+        # This optional key can be enabled on existing FrequencyDomainGID PFs.
+        text = _replace_pf_scalar_in_branch(
+            text,
+            branch_name,
+            key,
+            value,
+            context,
+            allow_insert=(
+                canonical_alg == "FrequencyDomainGID"
+                and key == "group_sparse_noise_covariance"
+            ),
+        )
     return text
 
 
@@ -691,7 +716,23 @@ class RFdeconProcessor:
     ):
         self.algorithm = alg
         self.__is_3c_engine = False
-        if pf is None:
+        if pf is None and preset in _FREQUENCY_DOMAIN_GID_PRESETS:
+            if alg != "FrequencyDomainGID":
+                raise ValueError(
+                    f"RF preset {preset!r} requires alg='FrequencyDomainGID'"
+                )
+            pf_name, preset_mode = _FREQUENCY_DOMAIN_GID_PRESETS[preset]
+            requested = _normalize_gid_option_aliases(
+                deconvolution_type=deconvolution_type,
+                gid_mode=gid_mode,
+                lag_weight_penalty_function=lag_weight_penalty_function,
+                gid_penalty_function=gid_penalty_function,
+                gid_parameters=gid_parameters,
+            )
+            if requested.get("deconvolution_type", preset_mode) != preset_mode:
+                raise ValueError(f"RF preset {preset!r} requires {preset_mode!r} mode")
+            pf = _packaged_rf_preset_path(pf_name)
+        elif pf is None:
             if alg not in (
                 "GeneralizedIterative",
                 "TimeDomainGID",
@@ -1192,14 +1233,15 @@ class RFdeconProcessor:
         self.processor.process()
         return self.processor.getresult()
 
-    def apply_3c(self, d):
+    def apply_3c(self, d, *, group_sparse_lag_scales=None, ns_gid_signed_support=None):
         """
         Compute a three-component generalized iterative deconvolution result.
 
         The GID engines operate on a full `Seismogram` because the iteration
         picks vector spikes from all three components at once.  This method is
         intentionally separate from `apply`, which remains the scalar
-        component-wise interface for conventional RF methods.
+        component-wise interface for conventional RF methods. Optional
+        lag scales apply to this FrequencyDomainGID solve only.
         """
         if not self.__is_3c_engine:
             raise RuntimeError("apply_3c is only valid for GID algorithms")
@@ -1220,7 +1262,17 @@ class RFdeconProcessor:
                 ErrorSeverity.Invalid,
             )
         self._sync_gid_external_state_to_engine()
-        self.processor.process()
+        if ns_gid_signed_support is not None and group_sparse_lag_scales is not None:
+            raise ValueError("choose only one native spatial support array")
+        if ns_gid_signed_support is not None or group_sparse_lag_scales is not None:
+            if self.algorithm != "FrequencyDomainGID":
+                raise ValueError("lag scales require FrequencyDomainGID")
+        if ns_gid_signed_support is not None:
+            self.processor.process_ns_gid_with_signed_support(ns_gid_signed_support)
+        elif group_sparse_lag_scales is not None:
+            self.processor.process_group_sparse_with_lag_scales(group_sparse_lag_scales)
+        else:
+            self.processor.process()
         return Seismogram(self.processor.getresult())
 
     def actual_output(self):
@@ -1280,16 +1332,23 @@ class RFdeconProcessor:
 
     def inverse_filter(self):
         """
-        This method returns the actual inverse filter that if convolved with
-        the original data will produce the RF estimate.  Note the filter is
-        meaningful only if the source wavelet is minimum phase.  A standard
-        theorem from time series analysis shows that the inverse of mixed
-        phase wavelet is usually unstable and a maximum phase wavelet is always
-        unstable.   Fourier-based methods can still compute a stable solution
-        even with a mixed phase wavelet because of the implied circular
-        convolution.
+        Return the inverse-wavelet diagnostic from the underlying processor.
 
-        The result is returned as  TimeSeries object.
+        For a frequency-domain three-component GID engine using ``ns_gid`` or
+        ``group_sparse``, this is the time-domain kernel of the configured
+        NoiseStableDecon leaf inverse operator. It is computed without the
+        output shaping wavelet and is returned in FFT/circular order, with zero
+        lag at sample index 0. This inverse kernel is not peak-normalized. It
+        is not the sparse spike series, the actual output kernel obtained by
+        applying the inverse to the source wavelet, or the final receiver
+        function.
+
+        In ``group_sparse`` mode, the same leaf inverse operator is used before
+        the group-sparse solve. The final receiver function is formed from the
+        sparse output convolved with the configured shaping wavelet.
+
+        These frequency-domain GID modes return a ``CoreTimeSeries``. Other
+        processor types delegate to their own ``inverse_wavelet`` method.
         """
 
         if self.__is_3c_engine:
@@ -1532,6 +1591,8 @@ def RFdecon(
     wcomp=2,
     ncomp=2,
     QCdocument_key="RFdecon_properties",
+    _group_sparse_lag_scales=None,
+    _ns_gid_signed_support=None,
     object_history=False,
     alg_name="RFdecon",
     alg_id=None,
@@ -1619,11 +1680,11 @@ def RFdecon(
         explicitly labelled MTZ sensitivity PF.  Ignored if engine is used.
     :type pf:  string defining an absolute path for the file name, a path
         relative to a directory defined by PFPATH, or ``None``.
-    :param preset: Named scalar objective preset used only when ``pf`` is
-        omitted.  Choices are ``mtz_plane_wave_lowfreq`` (default),
-        ``mtz_plane_wave_highres``, ``crustal_plane_wave``, and
-        ``raw_decon_diagnostic``.  GID non-default profiles require an
-        explicit parameter file.
+    :param preset: Named preset used when ``pf`` is omitted. Scalar choices
+        are ``mtz_plane_wave_lowfreq`` (default), ``mtz_plane_wave_highres``,
+        ``crustal_plane_wave``, and ``raw_decon_diagnostic``.
+        Use ``mtz_ns_gid_80s`` or ``mtz_group_sparse_65s`` with
+        ``alg="FrequencyDomainGID"`` to select a solver-specific MTZ profile.
     :param deconvolution_type: optional GID inverse or solver mode override
         used only when ``alg`` selects ``GeneralizedIterative``,
         ``TimeDomainGID``, or ``FrequencyDomainGID``.  Common values are ``ns_gid``,
@@ -1763,6 +1824,10 @@ def RFdecon(
             gid_parameters=gid_parameters,
         )
 
+    if (
+        _group_sparse_lag_scales is not None or _ns_gid_signed_support is not None
+    ) and not processor.is_3c_engine:
+        raise ValueError("native lag scales require a 3-C GID engine")
     if processor.is_3c_engine:
         try:
             validate_gid_rf_lag_domain(d, "RFdecon")
@@ -1809,7 +1874,15 @@ def RFdecon(
                         "noisedata",
                     )
                     processor.loadnoise(nts, dtype="TimeSeries")
-            result = processor.apply_3c(d)
+            result = (
+                processor.apply_3c(d)
+                if _group_sparse_lag_scales is None and _ns_gid_signed_support is None
+                else processor.apply_3c(
+                    d,
+                    group_sparse_lag_scales=_group_sparse_lag_scales,
+                    ns_gid_signed_support=_ns_gid_signed_support,
+                )
+            )
             subdoc = processor.QCMetrics()
             subdoc["algorithm"] = processor.algorithm
             result[QCdocument_key] = subdoc

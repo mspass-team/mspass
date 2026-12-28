@@ -8,6 +8,7 @@
 #include "mspass/utility/AntelopePf.h"
 #include "mspass/utility/Metadata.h"
 #include "mspass/utility/dmatrix.h"
+#include <complex>
 #include <list>
 #include <limits>
 #include <string>
@@ -32,6 +33,8 @@ struct GroupSparseDeconResult {
   double active_threshold_quantile_value = 0.0; /*!< Value at the selected quantile. */
   double active_threshold_used = 0.0; /*!< Final threshold used by the solver. */
   double objective_initial = 0.0; /*!< Objective value before iteration. */
+  double proximal_objective = 0.0; /*!< Objective before thresholding. */
+  double relative_duality_gap = 0.0; /*!< Relative primal-dual gap before thresholding. */
   double objective_final = 0.0; /*!< Objective value after iteration. */
   double fractional_improvement_final = 0.0; /*!< Final fractional objective improvement. */
 };
@@ -105,11 +108,12 @@ std::vector<double> ThreeCAmplitudes(const mspass::utility::dmatrix &d);
 /*! Evaluate the group-sparse objective for a residual and spike list.
  *
  * The returned value is 0.5 times residual sum-of-squares plus lambda times
- * the sum of spike vector norms.
+ * the sum of spike vector norms, optionally scaled by sample-indexed weights.
  */
 double GroupSparseObjective(const mspass::seismic::CoreSeismogram &residual,
                             const std::list<ThreeCSpike> &spikes,
-                            const double lambda);
+                            const double lambda,
+                            const std::vector<double> &lag_scales = {});
 /*! Validate that a leaf inverse operator uses the enclosing GID window. */
 void ValidateGIDLeafWindow(const mspass::utility::AntelopePf &mdleaf,
                            const mspass::algorithms::TimeWindow &fftwin,
@@ -273,7 +277,37 @@ void RefitSpikeAmplitudes(
     SpikeRefitDiagnostics *diagnostics = nullptr,
     const double condition_limit = std::numeric_limits<double>::infinity(),
     const double condition_guard_relative_ridge = 0.0);
+/*! Hermitian SH/SV precision on a zero-padded FFT grid. L has unit weight. */
+class GroupSparseNoisePrecision {
+public:
+  void estimate(const mspass::seismic::CoreSeismogram &noise, int npts,
+                const std::vector<double> &kernel);
+  int segments() const { return segment_count; }
+  double lipschitz_bound() const { return weighted_convolution_bound; }
+  void apply(const std::vector<double> &residual,
+             std::vector<double> &weighted_residual);
+
+private:
+  struct Bin {
+    double sh = 0.0;
+    double sv = 0.0;
+    std::complex<double> cross = 0.0;
+  };
+  int segment_count = 0;
+  double weighted_convolution_bound = 0.0;
+  std::vector<Bin> precision;
+  std::vector<double> sh_fft, sv_fft;
+};
+
+enum class GroupSparseSolver { ISTA, FISTA };
+
 /*! Solve the group-sparse GID sparse-spike inverse problem.
+ *
+ * Positive lag scales multiply the group penalty on the existing spike
+ * dictionary. An empty vector uses unit scales. ISTA stops on the
+ * objective change relative to the preceding iterate. FISTA restarts
+ * on objective ascent and stops on the relative duality gap when lambda
+ * is positive or the relative gradient norm when lambda is zero.
  *
  * \return residual, selected spikes, convergence state, and QC diagnostics.
  */
@@ -282,6 +316,9 @@ GroupSparseDeconResult SolveGroupSparseDecon(
     const std::vector<double> &actual_o_fir, const int actual_o_0,
     const double lambda, const int max_iterations, const double tolerance,
     const double active_threshold, const double active_threshold_scale,
-    const double active_threshold_quantile, const std::string &caller);
+    const double active_threshold_quantile, const std::string &caller,
+    const std::vector<double> &lag_scales = {},
+    const GroupSparseSolver solver = GroupSparseSolver::ISTA,
+    GroupSparseNoisePrecision *precision = nullptr);
 } // namespace mspass::algorithms::deconvolution
 #endif

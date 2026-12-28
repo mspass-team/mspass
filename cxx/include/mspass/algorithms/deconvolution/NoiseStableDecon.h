@@ -17,7 +17,10 @@ namespace mspass::algorithms::deconvolution {
  *
  * with frequency-dependent damping from an optional noise spectrum and an
  * explicit gain cap.  The minimum damping parameter is scaled by peak wavelet
- * spectral power.  It is intended as the inverse operator used to form the GID
+ * spectral power. With ns_gid_relative_limits, the noise floor is a
+ * fraction of peak source FFT power and the gain cap is specified for
+ * a source with unit FFT amplitude. Absolute limits remain the default
+ * when the flag is omitted. It is intended as the inverse operator used to form the GID
  * peak-picking function.  As a standalone scalar deconvolution operator it
  * applies one stable inverse filter and returns the finite-bandwidth result;
  * it does not run sparse iteration and does not apply the GID output shaping
@@ -75,7 +78,7 @@ public:
   mspass::utility::Metadata QCMetrics();
   /*! Return the largest gain reached by the processed inverse filter. */
   double max_gain() const { return max_gain_actual; }
-  /*! Return the configured hard cap on inverse-filter gain. */
+  /*! Return the configured absolute or unit-source gain cap. */
   double gain_cap() const { return gain_max; }
 
 private:
@@ -87,9 +90,11 @@ private:
   bool use_reliability_taper;
   bool noise_vector_loaded, noise_spectrum_loaded;
   bool processed;
+  bool use_relative_limits;
   std::vector<double> noise;
   mspass::seismic::PowerSpectrum noise_spectrum;
   double max_gain_actual, noise_amplification, effective_bandwidth_fraction;
+  double effective_noise_floor=0.0, effective_gain_cap=0.0;
 };
 } // namespace mspass::algorithms::deconvolution
 #endif

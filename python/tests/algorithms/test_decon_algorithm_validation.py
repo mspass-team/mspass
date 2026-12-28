@@ -1774,7 +1774,15 @@ def test_gid_methods_recover_colored_multi_spike_rf_for_all_inverse_modes(
     plot_dt = None
     data, truth, _ = _make_complex_colored_validation_data(return_truth=True)
     for mode in modes:
-        pf = _pf_with_gid_mode(tmp_path, pfname, branch_name, mode)
+        # These closely spaced synthetic arrivals require a 1 Hz
+        # shaping wavelet for the direct-arrival component-ratio check.
+        pf = _pf_with_gid_mode_and_replacements(
+            tmp_path,
+            pfname,
+            branch_name,
+            mode,
+            {"shaping_wavelet_frequency 0.125": "shaping_wavelet_frequency 1.0"},
+        )
         engine = engine_class(pf)
         rf = wrapper(
             data,
@@ -1869,17 +1877,7 @@ def test_gid_output_shaping_wavelet_is_configurable_and_separate_from_sparse_sup
         pfname,
         branch_name,
         "ns_gid",
-        {
-            "lag_weight_function_width 5\n\n"
-            "        shaping_wavelet_dt 0.05\n"
-            "        shaping_wavelet_type ricker\n"
-            "        shaping_wavelet_frequency 1.0": (
-                "lag_weight_function_width 5\n\n"
-                "        shaping_wavelet_dt 0.05\n"
-                "        shaping_wavelet_type ricker\n"
-                "        shaping_wavelet_frequency 2.0"
-            )
-        },
+        {"shaping_wavelet_frequency 0.125": "shaping_wavelet_frequency 2.0"},
     )
 
     shaped_outputs = []

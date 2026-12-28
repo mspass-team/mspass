@@ -1058,6 +1058,53 @@ def test_noise_stable_rejects_invalid_power_spectrum(tmp_path):
         engine.loadnoise(dc_at_last_bin_spectrum)
 
 
+def test_noise_stable_relative_limits_preserve_response_across_velocity_units(tmp_path):
+    pf = _write_noise_stable_pf(tmp_path)
+    pf.put_bool("ns_gid_relative_limits", True)
+    # Both physical bounds affect these inputs, including noise with an
+    # independent clock and an external precomputed power spectrum.
+    pf.put_double("ns_gid_gain_max", 0.8)
+    pf.put_double("ns_gid_noise_floor", 0.2)
+    x = np.arange(64) - 20.0
+    source = np.exp(-((x / 6.0) ** 2)) * np.cos(0.6 * x)
+    data = np.roll(source, 9) - 0.2 * source
+    noise = 0.035 * np.random.default_rng(72).standard_normal(50)
+
+    def solve(scale, external):
+        op = NoiseStableDecon(pf)
+        if external:
+            ps = PowerSpectrum(
+                Metadata(),
+                _double_vector([0.4 * scale**2] * 65),
+                1.0 / 128,
+                "control",
+                0.0,
+                1.0,
+                50,
+            )
+            op.loadnoise(ps)
+        else:
+            op.loadnoise(_double_vector(scale * noise))
+        op.load(_double_vector(scale * source), _double_vector(scale * data))
+        op.process()
+        qc = op.QCMetrics()
+        assert qc["ns_gid_relative_limits"]
+        assert qc["ns_gid_gain_max_requested"] == 0.8
+        source_peak = np.max(np.abs(np.fft.rfft(scale * source, 128)))
+        assert qc["ns_gid_gain_max_effective"] == pytest.approx(0.8 / source_peak)
+        assert qc["ns_gid_noise_floor_effective"] == pytest.approx(
+            0.2 * source_peak**2, rel=1e-12, abs=0
+        )
+        assert qc["ns_gid_gain_max_actual"] <= qc["ns_gid_gain_max_effective"]
+        return np.asarray(op.getresult()), np.asarray(op.actual_output().data)
+
+    for external in (False, True):
+        for nm, metres in zip(
+            solve(1.0, external), solve(1.0e-9, external), strict=True
+        ):
+            np.testing.assert_allclose(nm, metres, rtol=1e-12, atol=2e-14)
+
+
 def test_noise_stable_metadata_constructor_can_process_without_explicit_noise(
     tmp_path,
 ):
